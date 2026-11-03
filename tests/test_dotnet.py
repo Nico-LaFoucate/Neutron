@@ -1,0 +1,234 @@
+"""Microsoft .NET Framework 4.8 as an opt-in step (`neutron programs dotnet`, C169): telling .NET Framework programs
+from native ones, telling Microsoft's .NET from Wine Mono, and what the install writes."""
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import struct
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest import mock
+
+_CLI = os.environ.get("NEUTRON_TEST_CLI") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
+
+
+def _load_cli(env):
+    with mock.patch.dict(os.environ, env):
+        spec = importlib.util.spec_from_loader(
+            "neutron_cli", importlib.machinery.SourceFileLoader("neutron_cli", _CLI))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def make_pe(clr_version=None, far=True):
+    """A minimal PE32+ exe. With clr_version, a CLR header and a metadata root naming that runtime, the metadata past the
+    first 64 KB (far) as in a large program."""
+    size = 0x30000
+    b = bytearray(size)
+    b[0:2] = b"MZ"
+    struct.pack_into("<I", b, 0x3c, 0x80)
+    b[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", b, 0x84, 0x8664, 1, 0, 0, 0, 240, 0x22)     # 1 section, 240-byte optional header
+    opt = 0x98
+    struct.pack_into("<H", b, opt, 0x20b)
+    va, raw = 0x1000, 0x400
+    struct.pack_into("<8sIIII", b, opt + 240, b".text", 0x2f000, va, 0x2f000, raw)
+    if clr_version:
+        cli_rva = 0x2000
+        meta_rva = 0x13000 if far else 0x3000
+        struct.pack_into("<II", b, opt + 112 + 14 * 8, cli_rva, 72)
+        struct.pack_into("<IHHII", b, cli_rva - va + raw, 72, 2, 5, meta_rva, 0x100)
+        meta = meta_rva - va + raw
+        name = clr_version.encode() + b"\0\0"
+        struct.pack_into("<IHHII", b, meta, 0x424A5342, 1, 1, 0, len(name))
+        b[meta + 16:meta + 16 + len(name)] = name
+    return bytes(b)
+
+
+class DotnetTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="neutron-dotnet-")
+        self.addCleanup(shutil.rmtree, self.home)
+        self.cli = _load_cli({"HOME": self.home, "XDG_DATA_HOME": os.path.join(self.home, "share")})
+        self.prefix = os.path.join(self.home, "prefix")
+        self.win = os.path.join(self.prefix, "drive_c", "windows")
+        for d in ("system32", "syswow64", "temp"):
+            os.makedirs(os.path.join(self.win, d))
+        self.reg(None)
+        self.mscoree(wine=True)
+
+    def file(self, rel, data):
+        p = os.path.join(self.prefix, "drive_c", *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def reg(self, release):
+        """system.reg with the NDP\\v4\\Full key (release None: no key), as Wine writes it."""
+        lines = ["WINE REGISTRY Version 2", ""]
+        if release is not None:
+            lines += [r"[Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full] 1793714852",
+                      "#time=1dd6b9cab18023a", '"Install"=dword:00000001', '"Release"=dword:%08x' % release,
+                      '"Version"="4.8.03761"', ""]
+        with open(os.path.join(self.prefix, "system.reg"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def mscoree(self, wine):
+        for d in ("system32", "syswow64"):
+            with open(os.path.join(self.win, d, "mscoree.dll"), "wb") as f:
+                f.write(b"MZ" + (b"\0" * 62) + (b"Wine builtin DLL" if wine else b"Microsoft shim  ") + b"\0" * 400)
+
+    # --- which programs need it -------------------------------------------------------------------------------
+
+    def test_a_dotnet_framework_exe_names_its_runtime_even_when_its_metadata_is_far_in(self):
+        p = self.file("Program Files/vMix/vMix64.exe", make_pe("v4.0.30319", far=True))
+        self.assertEqual(self.cli._exe_clr_version(p), "v4.0.30319")
+        self.assertEqual(self.cli._program_needs_dotnet({"path": p}), "4.8")
+
+    def test_a_native_exe_needs_nothing(self):
+        p = self.file("Program Files/VSDC/VideoEditor.exe", make_pe(None))
+        self.assertIsNone(self.cli._exe_clr_version(p))
+        self.assertIsNone(self.cli._program_needs_dotnet({"path": p}))
+        self.assertIsNone(self.cli._program_needs_dotnet({"path": None}))
+
+    def test_a_dotnet_2_exe_is_not_offered_4_8(self):
+        p = self.file("Program Files/Old/old.exe", make_pe("v2.0.50727", far=False))
+        self.assertEqual(self.cli._program_needs_dotnet({"path": p}), "3.5")
+
+    # --- Microsoft's .NET, not Wine Mono's claim ---------------------------------------------------------------
+
+    def test_wine_monos_release_value_is_not_microsofts_dotnet(self):
+        self.reg(533320)                         # what Wine Mono writes
+        self.assertFalse(self.cli.dotnet48_installed(self.prefix))
+
+    def test_microsofts_mscoree_and_release_are(self):
+        self.reg(528049)
+        self.mscoree(wine=False)
+        self.assertTrue(self.cli.dotnet48_installed(self.prefix))
+
+    def test_an_older_framework_is_not_4_8(self):
+        self.reg(378389)                         # 4.5
+        self.mscoree(wine=False)
+        self.assertFalse(self.cli.dotnet48_installed(self.prefix))
+
+    def test_provision_leaves_mono_out_of_a_prefix_with_microsofts_dotnet(self):
+        self.reg(528049)
+        self.mscoree(wine=False)
+        with mock.patch.object(self.cli, "_mono_gecko_versions", return_value=("10.0.0", "2.47.4")), \
+             mock.patch.object(self.cli, "_resolve_gecko_tree", return_value=None), \
+             mock.patch.object(self.cli.subprocess, "run", side_effect=AssertionError("Mono's installer ran")):
+            res = self.cli.install_mono_gecko("/rt/bin/wine", self.prefix)
+        self.assertEqual(res["mono"]["status"], "microsoft-dotnet")
+
+    # --- the install ------------------------------------------------------------------------------------------
+
+    def run_dotnet(self, running=(), finish=True, mono_left=()):
+        regs, runs, restored = [], [], []
+        self.restored = restored
+
+        def reg_import(wine, prefix, sections, tag="neutron"):
+            regs.append(sections)
+            return True
+
+        def wine_run(wine, prefix, argv, timeout=120, overrides=None):
+            runs.append((os.path.basename(argv[0]), tuple(argv[1:]), overrides))
+            if finish and os.path.basename(argv[0]).startswith("ndp48"):
+                self.reg(528049)
+                self.mscoree(wine=False)
+                for d in ("Framework", "Framework64"):
+                    self.file("windows/Microsoft.NET/%s/v4.0.30319/RegAsm.exe" % d, b"MZ")
+            return 0
+        out = io.StringIO()
+        with mock.patch.object(self.cli, "resolve_wine", return_value=("/rt/bin/wine", True)), \
+             mock.patch.object(self.cli, "stamp_mismatch", return_value=None), \
+             mock.patch.object(self.cli, "mudhut_busy", return_value=None), \
+             mock.patch.object(self.cli, "_running_app_ids", return_value=list(running)), \
+             mock.patch.object(self.cli, "_running_program_ids", return_value=[]), \
+             mock.patch.object(self.cli, "_fetch_dotnet", return_value=None), \
+             mock.patch.object(self.cli, "_ms_cached", side_effect=lambda sha: self.file("cache/" + sha, b"MZ")), \
+             mock.patch.object(self.cli, "_remove_wine_mono", return_value=["Wine Mono Windows Support"]), \
+             mock.patch.object(self.cli, "_wine_mono_entries", return_value=list(mono_left)), \
+             mock.patch.object(self.cli, "_restore_wine_mono", side_effect=lambda w, p: restored.append(p) or {"status": "installed"}), \
+             mock.patch.object(self.cli, "_wine_run", side_effect=wine_run), \
+             mock.patch.object(self.cli, "reg_import", side_effect=reg_import), \
+             mock.patch.object(self.cli, "wineserver_wait"), \
+             mock.patch.object(self.cli, "_reg_query_dword",
+                               side_effect=lambda w, p, k, n: self.cli._system_reg_value(p, self.cli.DOTNET_NDP_KEY, n)), \
+             redirect_stdout(out):
+            try:
+                rc = self.cli.main(["--json", "programs", "dotnet", "--prefix", self.prefix])
+            except SystemExit as e:
+                rc = e.code
+        lines = [json.loads(l) for l in out.getvalue().splitlines() if l.strip().startswith("{")]
+        return rc, lines[-1], regs, runs
+
+    def test_install_runs_4_0_then_4_8_as_winetricks_does(self):
+        rc, result, regs, runs = self.run_dotnet()
+        self.assertEqual((rc, result["ok"], result["status"]), (self.cli.EX_OK, True, "installed"))
+        self.assertEqual([(r[0], r[2]) for r in runs],
+                         [("dotNetFx40_Full_x86_x64.exe", "fusion=b"), ("ndp48-x86-x64-allos-enu.exe", "fusion=b")])
+        versions = [s[r"HKEY_CURRENT_USER\Software\Wine"]["Version"] for s in regs
+                    if r"HKEY_CURRENT_USER\Software\Wine" in s]
+        self.assertEqual(versions, ["winxp", "win7", None])        # back to the default afterwards
+
+    def test_install_writes_the_32_bit_onlyuselatestclr_where_it_is_read(self):
+        _rc, _result, regs, _runs = self.run_dotnet()
+        final = regs[-1]
+        self.assertEqual(final[r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\.NETFramework"],
+                         {"OnlyUseLatestCLR": 1})
+        self.assertEqual(final[r"HKEY_LOCAL_MACHINE\Software\Microsoft\.NETFramework"], {"OnlyUseLatestCLR": 1})
+        self.assertEqual(final[r"HKEY_CURRENT_USER\Software\Wine\DllOverrides"], {"mscoree": "native"})
+
+    def test_install_reports_a_failed_framework_and_puts_mono_back(self):
+        rc, result, _regs, _runs = self.run_dotnet(finish=False)
+        self.assertEqual((rc, result["ok"], result["status"]), (self.cli.EX_FAIL, False, "failed"))
+        self.assertIn("Wine Mono is back", result["reason"])
+        self.assertEqual(self.restored, [self.prefix])
+
+    def test_mono_still_listed_stops_before_microsofts_installers(self):
+        # They take Mono's NDP keys for an installed .NET and exit 0 having done nothing (lab, 11-03).
+        rc, result, _regs, runs = self.run_dotnet(mono_left=[("{6F51A098}", "Wine Mono Windows Support")])
+        self.assertEqual((rc, result["status"], runs), (self.cli.EX_FAIL, "failed", []))
+        self.assertEqual(self.restored, [self.prefix])
+
+    def test_the_mono_listing_is_read_from_stderr_where_uninstaller_writes_it(self):
+        listing = SimpleNamespace(stdout="", stderr="{6F51A098-3BDC-5018-8634-4728247AD42F}|||Wine Mono Windows Support\n"
+                                                    "{11111111-0000-0000-0000-000000000000}|||Something Else\n")
+        with mock.patch.object(self.cli.subprocess, "run", return_value=listing):
+            self.assertEqual(self.cli._wine_mono_entries("/rt/bin/wine", self.prefix),
+                             [("{6F51A098-3BDC-5018-8634-4728247AD42F}", "Wine Mono Windows Support")])
+
+    def test_the_check_after_install_asks_the_running_server(self):
+        # system.reg can lag the wineserver; a just-finished install read from it looked failed.
+        self.mscoree(wine=False)
+        answer = SimpleNamespace(stdout="\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full\n"
+                                        "    Release    REG_DWORD    0x80eb1\n", stderr="")
+        with mock.patch.object(self.cli.subprocess, "run", return_value=answer):
+            self.assertTrue(self.cli.dotnet48_installed(self.prefix, "/rt/bin/wine"))
+        self.assertFalse(self.cli.dotnet48_installed(self.prefix))   # system.reg has no key here
+
+    def test_wine_mscoree_stays_when_there_was_no_mono_to_take_out(self):
+        with mock.patch.object(self.cli, "_wine_mono_entries", return_value=[]):
+            self.assertEqual(self.cli._remove_wine_mono("/rt/bin/wine", self.prefix), [])
+        self.assertTrue(self.cli._is_wine_builtin(os.path.join(self.win, "system32", "mscoree.dll")))
+
+    def test_install_waits_for_the_apps_to_close(self):
+        rc, result, _regs, runs = self.run_dotnet(running=["photoshop"])
+        self.assertEqual((rc, result["running"], runs), (self.cli.EX_RUNNING, ["photoshop"], []))
+
+    def test_a_prefix_with_it_is_left_alone(self):
+        self.reg(528049)
+        self.mscoree(wine=False)
+        rc, result, regs, runs = self.run_dotnet()
+        self.assertEqual((rc, result["status"], regs, runs), (self.cli.EX_OK, "present", [], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

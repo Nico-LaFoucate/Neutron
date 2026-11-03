@@ -731,12 +731,15 @@ def _project_arg(project):
     return project
 
 
-def _program_dir(path):
+def _program_dir(path, start_in=None):
     """The folder Windows starts a program in: its own. Adobe's installer sets every Start-menu shortcut's "Start in" to
     the exe's folder, and a double-clicked installer starts in the folder it sits in. Without it a program inherits
     whatever Linux folder Neutron was started from (from the app menu, $HOME = Z:\\home\\<user>): a drive-less path
     ("\\users\\<user>\\...", built from HOMEPATH) then resolves on Z: and misses (Adobe's plugin installer agent), and
-    vkd3d-proton writes its shader cache into that folder."""
+    vkd3d-proton writes its shader cache into that folder. `start_in` is a shortcut's own "Start in" (a Linux path), which
+    Windows uses instead when the program is started from that shortcut."""
+    if start_in and os.path.isdir(start_in):
+        return start_in
     d = os.path.dirname(os.path.abspath(path))
     return d if os.path.isdir(d) else None
 
@@ -2476,13 +2479,17 @@ def register_webview2(wine, prefix, as_json=True):
             log(f"⚠️  WebView2 {version} is untested under neutron-wine (tested: "
                 + ", ".join(map(str, WEBVIEW2_TESTED_MAJORS)) + "). If Adobe's sign-in window stays "
                 "blank, please report it.")
-    # Register in both registry views so the 32-bit + 64-bit loaders find it.
-    reg_import(wine, prefix, {
-        rf"HKEY_LOCAL_MACHINE\{clients}\{WEBVIEW2_CLIENT_GUID}":
+    # Register in both registry views so the 32-bit + 64-bit loaders find it. ClientState "EBWebView" is the
+    # runtime's folder, as Microsoft's installer writes it: newer WebView2Loader.dll builds (FL Studio 2026's) find
+    # the runtime there and fail without it, and the app's own Evergreen installer then stops at "a more recent
+    # version is installed".
+    folder = rf"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\{version}"
+    sections = {}
+    for root in (r"Software\Microsoft\EdgeUpdate", r"Software\Wow6432Node\Microsoft\EdgeUpdate"):
+        sections[rf"HKEY_LOCAL_MACHINE\{root}\Clients\{WEBVIEW2_CLIENT_GUID}"] = \
             {"name": "Microsoft Edge WebView2 Runtime", "pv": version}
-        for clients in (r"Software\Microsoft\EdgeUpdate\Clients",
-                        r"Software\Wow6432Node\Microsoft\EdgeUpdate\Clients")},
-        tag="neutron-webview2")
+        sections[rf"HKEY_LOCAL_MACHINE\{root}\ClientState\{WEBVIEW2_CLIENT_GUID}"] = {"EBWebView": folder}
+    reg_import(wine, prefix, sections, tag="neutron-webview2")
     return version, source
 
 
@@ -2593,6 +2600,10 @@ def install_mono_gecko(wine, prefix):
     # wineboot puts that stub in EVERY prefix, so it reported Mono "present" where it never was.
     if _ms_installed(prefix, "Wine Mono Windows Support"):
         res["mono"] = {"version": mono_ver, "status": "present"}
+    elif dotnet48_installed(prefix):
+        # Microsoft's .NET Framework, added with `neutron programs dotnet`, answers instead: Windows has no Mono, and
+        # Mono's installer would register its own runtime over Microsoft's.
+        res["mono"] = {"version": mono_ver, "status": "microsoft-dotnet"}
     else:
         msi = _resolve_mono_support_msi(wine)
         if not msi:
@@ -4434,6 +4445,27 @@ def ensure_dxvk_gpl(conf_path, full_body=None):
         log(f"dxvk gpl workaround write failed (non-fatal): {e}")
 
 
+def _ensure_programs_dxvk_conf(conf_path):
+    """Bring a programs DXVK config made by an older CLI up to PROGRAMS_DXVK_CONF_BODY (beta.38 wrote only the GPL
+    line): the GPU key among the global lines, above any [section] (a key below one applies to that exe only), and the
+    WebView2 section at the end. Anything the user added stays."""
+    try:
+        with open(conf_path) as f:
+            lines = f.read().splitlines(keepends=True)
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        first_section = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
+        if not any(l.split("=")[0].strip().lower() == "dxgi.hidenvidiagpu" for l in lines[:first_section]):
+            at = next((i + 1 for i in range(first_section - 1, -1, -1) if lines[i].strip()), 0)
+            lines.insert(at, PROGRAMS_DXVK_GPU + "\n")
+        if not any(l.strip().lower() == "[msedgewebview2.exe]" for l in lines):
+            lines.append("\n" + PROGRAMS_DXVK_WEBVIEW2)
+        with open(conf_path, "w") as f:
+            f.write("".join(lines))
+    except OSError as e:
+        log(f"programs dxvk config not brought up to date (non-fatal): {e}")
+
+
 def _display_fix_value(content):
     """The display-fix key's current value ("true"/"false", lowercased), or None when the key is absent."""
     for raw in content.splitlines():
@@ -4680,20 +4712,27 @@ def _teardown_app(args, prefix, wine, env):
     import time as _t
 
     app_id = args.app
-    if app_id not in APP_PROFILES:
+    # A program (`program-<id>`, `neutron programs`): its processes are the ones run from its folder.
+    prog = _find_program(prefix, app_id) if app_id.startswith("program-") else None
+    if prog:
+        app_id = "program-" + prog["id"]
+        procs = lambda: _program_procs(prefix, prog)
+    elif app_id in APP_PROFILES:
+        procs = lambda: _app_procs(prefix, app_id)
+    else:
         die({"ok": False, "reason": f"unknown app '{app_id}'",
              "known": sorted(APP_PROFILES)}, EX_FAIL, args.json)
 
-    before = _app_procs(prefix, app_id)
+    before = procs()
     if not before:
         # Report finding nothing as FINDING NOTHING, not as a successful teardown, and say what we
         # matched on. The old message claimed torn_down:True with killed:0, so a token that matched
         # no process was indistinguishable from an app that was already closed -- which is exactly
         # how the 2025/2026 token bug stayed invisible.
         emit({"ok": True, "app": app_id, "torn_down": False, "already_clean": True, "killed": 0,
-              "matched_token": _app_dir_token(app_id, prefix),
+              "matched_token": prog["exe"] if prog else _app_dir_token(app_id, prefix),
               "note": "no live processes matched this app's install directory",
-              "still_running": _running_app_ids(prefix)}, args.json)
+              "still_running": _running_app_ids(prefix) + _running_program_ids(prefix)}, args.json)
         return
 
     # 1. graceful: WM_CLOSE via taskkill /IM so the app runs its own shutdown and writes prefs.
@@ -4711,13 +4750,13 @@ def _teardown_app(args, prefix, wine, env):
         if set(images) - sent:
             log(f"teardown[{app_id}]: no window to close, not waited for: {', '.join(sorted(set(images) - sent))}")
         for _ in range(args.grace):
-            if not [p for p in _app_procs(prefix, app_id) if _proc_win_exe(p[0]).rsplit("/", 1)[-1] in sent]:
+            if not [p for p in procs() if _proc_win_exe(p[0]).rsplit("/", 1)[-1] in sent]:
                 break
             _t.sleep(1)
 
     # 2. escalate on this app's pids ONLY.
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        left = _app_procs(prefix, app_id)
+        left = procs()
         if not left:
             break
         for pid, _comm in left:
@@ -4726,12 +4765,13 @@ def _teardown_app(args, prefix, wine, env):
             except Exception:
                 pass
         for _ in range(10):
-            if not _app_procs(prefix, app_id):
+            if not procs():
                 break
             _t.sleep(1)
 
-    left = _app_procs(prefix, app_id)
-    others = [a for a in _running_app_ids(prefix) if a != app_id]
+    left = procs()
+    # Programs count: they share the prefix's wine session, so the sweep below would close an open FL Studio too.
+    others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id]
 
     # 3. Last one out reaps the shared machinery. While ANY app is still up, Adobe's shared daemons
     #    are in use -- killing them is what wedges the next launch, so we only sweep when the
@@ -5895,7 +5935,8 @@ def stage_natives(wine, prefix):
     # (any row of this runtime, staged or not; the provision pins; Microsoft's) is never removed.
     listed = {f'{r["prefix_dir"]}/{r["dll"]}.dll' for r in rows}
     wanted = {k.lower() for r in rows for k in r["override"]}
-    wanted |= {k.lower() for k in (*PROVISION_DLL_OVERRIDES, *MS_OVERRIDES, *MS_OVERRIDES_VC2013)}
+    wanted |= {k.lower() for k in (*PROVISION_DLL_OVERRIDES, *MS_OVERRIDES, *MS_OVERRIDES_VC2013,
+                                   *DOTNET_REG[r"HKEY_CURRENT_USER\Software\Wine\DllOverrides"])}
     stale = {p: e for p, e in previous.items() if p not in listed}
     unrecorded = _unrecorded_natives(set(previous) | listed)
     removed, kept, gone, kept_keys = [], [], [], set()
@@ -5979,7 +6020,7 @@ def cmd_prefix_provision(args):
     # installing a pack) keeps the session too: closing it is the same wineserver -k as the last app's teardown.
     leftover = [_proc_win_exe(pid).rsplit("/", 1)[-1] or c
                 for pid, c, is_app in _prefix_procs(prefix) if is_app]
-    if leftover and not (_running_app_ids(prefix) or _third_party_names(prefix)):
+    if leftover and not (_running_app_ids(prefix) or _running_program_ids(prefix) or _third_party_names(prefix)):
         cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None),
                      _emitted=True)
         steps.append({"step": "closed_helpers", "ok": not _prefix_procs(prefix),
@@ -6324,7 +6365,7 @@ def cmd_prefix_provision(args):
     # complete Adobe prefix has them installed). NEVER suppress mscoree/mshtml on
     # the launch path; that leaves gecko missing and blanks Adobe's web sign-in.
     mg = install_mono_gecko(wine, prefix)
-    mono_ok = (mg["mono"] or {}).get("status") in ("present", "installed")
+    mono_ok = (mg["mono"] or {}).get("status") in ("present", "installed", "microsoft-dotnet")
     gecko_ok = any(s.endswith(("present", "installed"))
                    for s in (mg["gecko"] or {}).get("arches", []))
     event(args, event="progress", stage="mono_gecko", pct=91, msg="installed Wine Mono + Gecko")
@@ -7278,8 +7319,16 @@ def cmd_runtime_install(args):
 def cmd_launch(args):
     """Launch an app through the Neutron stack. Returns the spawned PID.
     Profile-driven: the per-app exe/env/overrides come from APP_PROFILES so the
-    whole suite launches through this ONE path (Premiere stays byte-identical)."""
-    profile = APP_PROFILES.get(args.app)
+    whole suite launches through this ONE path (Premiere stays byte-identical).
+    A program (`neutron programs launch`) arrives with its profile in args.program_profile: its exe, an absolute path
+    that no year is resolved in, its shortcut's arguments and its working folder."""
+    program = getattr(args, "program_profile", None)
+    if program is None and str(args.app).startswith("program-"):
+        # `neutron launch program-<id>`: Collider's card for a program launches it the way it launches an app.
+        _pp = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
+        if _pp:
+            program = args.program_profile = _program_launch_profile(args, _pp, args.app)
+    profile = program or APP_PROFILES.get(args.app)
     if not profile:
         die({"launched": False,
              "reason": f"unknown app '{args.app}' (known: {', '.join(sorted(APP_PROFILES))})"},
@@ -7310,7 +7359,7 @@ def cmd_launch(args):
              "reason": "software mode is not implemented; use --gpu (default)"},
             EX_DEP, args.json)
 
-    exe = _resolve_app_exe(prefix, profile["exe"])
+    exe = program["exe"] if program else _resolve_app_exe(prefix, profile["exe"])
     if not os.path.isfile(exe):
         die({"launched": False, "reason": f"{profile['name']} exe not found: {exe}"},
             EX_FAIL, args.json)
@@ -7370,8 +7419,7 @@ def cmd_launch(args):
 
     # The profile itself: ONE function computes it for this launch and for neutron-appenv.conf below.
     _applied = _apply_app_env(env, args.app, profile, prefix, dxvk_conf,
-                              protected=set(os.environ) | _from_flag,
-                              exe=_resolve_app_exe(prefix, profile["exe"]))
+                              protected=set(os.environ) | _from_flag, exe=exe)
     if _applied:
         log("neutron-env.conf: %s" % " ".join("%s=%s" % kv for kv in sorted(_applied.items())))
     env["WINEPREFIX"] = prefix
@@ -7518,8 +7566,10 @@ def cmd_launch(args):
             reg_set(wine, prefix, r"HKCU\Control Panel\Desktop", "LogPixels",
                     "REG_DWORD", str(logpixels))
         # Pass the app's full config so a first launch never leaves a one-line stub behind.
-        ensure_dxvk_gpl(dxvk_conf,
+        ensure_dxvk_gpl(dxvk_conf, PROGRAMS_DXVK_CONF_BODY if program else
                         PROVISION_DXVK_CONF_BODIES.get(profile.get("dxvk_conf")))
+        if program:
+            _ensure_programs_dxvk_conf(dxvk_conf)
         log(f"display: wayland | scale={scale} ({_scale_src or 'not detected'}) LogPixels={logpixels}")
     elif display_mode == "x11":
         # A real X11 session (session_display): Wine's X11 driver, experimental, every winewayland
@@ -7582,7 +7632,7 @@ def cmd_launch(args):
             import time as _t
             _t.sleep(4)
 
-    cmd = [wine, exe]
+    cmd = [wine, exe] + (program["args"] if program else [])
     if project:
         cmd.append(project)
 
@@ -7687,7 +7737,7 @@ def cmd_launch(args):
     try:
         # Detach so Collider supervises via PID, not via this process.
         proc = subprocess.Popen(
-            cmd, env=env, cwd=_program_dir(exe),
+            cmd, env=env, cwd=_program_dir(exe, program and program["cwd"]),
             # log file > the caller's terminal > nowhere. Never inherit a tty we are also
             # writing to, or the log and the terminal interleave the same bytes.
             stdout=log_fh if log_fh else (None if interactive else subprocess.DEVNULL),
@@ -7709,15 +7759,27 @@ def cmd_launch(args):
     # would make the name local for the WHOLE function and turn the strftime
     # call above into an UnboundLocalError.)
     time.sleep(0.5)
+    pid = proc.pid
     if proc.poll() is not None:
-        die({"launched": False, "pid": proc.pid,
-             "reason": f"process exited immediately (code {proc.returncode})"},
-            EX_FAIL, args.json)
+        # A program's Start-menu entry may be a launcher that starts the program and exits 0 (Filmora's), which
+        # Windows calls a successful start: supervise the program it started instead.
+        handed_off = None
+        if program and proc.returncode == 0:
+            for _ in range(20):
+                handed_off = _program_pids(prefix).get(args.app[len("program-"):])
+                if handed_off:
+                    break
+                time.sleep(0.25)
+        if not handed_off:
+            die({"launched": False, "pid": proc.pid,
+                 "reason": f"process exited immediately (code {proc.returncode})"},
+                EX_FAIL, args.json)
+        pid = handed_off
 
     # `log` is returned so Collider can surface "open log" in the UI and so a bug
     # report can name the exact file without the user hunting for it.
     emit({"ok": True, "launched": True, "app": args.app,
-          "pid": proc.pid, "gpu_mode": gpu_mode, "display": display_mode,
+          "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
           **({"notice": X11_NOTICE} if display_mode == "x11" else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
     return EX_OK
@@ -8467,6 +8529,20 @@ def refresh_desktop_caches(apps_dir):
     return result
 
 
+def _menu_runtime_version():
+    """The runtime menu entries pin (NEUTRON_WINE_VERSION): the one resolve_wine() picks right now, taken from its
+    path so it cannot drift from reality. Falls back to the CLI default only if unparseable."""
+    try:
+        _w, _is_neutron = resolve_wine()
+        if _is_neutron and _w:
+            _root = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(_w))))
+            if _root.startswith("neutron-wine-"):
+                return _root[len("neutron-wine-"):]
+    except Exception:
+        pass
+    return NEUTRON_WINE_VERSION
+
+
 def register_app_desktop_entries(prefix):
     """Give every installed app its OWN desktop identity: a .desktop entry + an icon.
 
@@ -8488,17 +8564,7 @@ def register_app_desktop_entries(prefix):
 
     Idempotent; safe to run on every provision. Returns a per-app summary.
     """
-    # The runtime these entries must pin: the one resolve_wine() picks right now, taken from its
-    # path so it cannot drift from reality. Falls back to the CLI default only if unparseable.
-    pinned_version = NEUTRON_WINE_VERSION
-    try:
-        _w, _is_neutron = resolve_wine()
-        if _is_neutron and _w:
-            _root = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(_w))))
-            if _root.startswith("neutron-wine-"):
-                pinned_version = _root[len("neutron-wine-"):]
-    except Exception:
-        pass
+    pinned_version = _menu_runtime_version()
 
     apps_dir = APPS_DIR
     icon_dir = os.path.join(DATA_HOME, "icons", "hicolor", "256x256", "apps")
@@ -8676,9 +8742,12 @@ def register_app_desktop_entries(prefix):
     superseded = retire_superseded_entries(apps_dir, [w["app"] for w in written], prefix)
     claimed = repair_mime_defaults(apps_dir, written)
     file_icons = install_file_type_icons(prefix, written) if written else []
-    caches = refresh_desktop_caches(apps_dir) if written else {}
+    # The programs' entries pin the runtime too: rewrite them with the apps', or a menu launch of a program would
+    # refuse (or re-stamp the prefix) after this provision moved it to a new runtime.
+    programs = register_program_desktop_entries(prefix, pinned_version, refresh=False) if prefix else []
+    caches = refresh_desktop_caches(apps_dir) if written or programs else {}
     return {"entries": written, "superseded": superseded, "claimed_types": claimed,
-            "file_icons": file_icons, "rewrote": changed, "caches": caches}
+            "file_icons": file_icons, "rewrote": changed, "caches": caches, "programs": programs}
 
 
 def _app_running_pid(exe, prefix=None):
@@ -8779,7 +8848,23 @@ def cmd_apps(args):
         })
     # Installed first, then alphabetical — a stable order for the widget grid.
     apps.sort(key=lambda a: (not a["installed"], a["name"]))
-    out = {"ok": True, "prefix": prefix or None, "apps": apps}
+    # The other Windows programs in the prefix (`neutron programs`), which Collider shows beneath the apps (C166).
+    # Same fields as an app; the id is what `launch` and `teardown --app` take.
+    programs = []
+    if prefix:
+        pids = _program_pids(prefix)
+        for prog in _load_programs(prefix):
+            now = _program_now(prefix, prog)
+            if not now["path"]:
+                continue
+            pid = pids.get(prog["id"])
+            programs.append({"id": "program-" + prog["id"], "name": prog["name"], "kind": "program",
+                             "accent": PROGRAM_ACCENT, "version": None, "export": False, "installed": True,
+                             "exe": now["path"], "running": bool(pid), "pid": pid,
+                             "icon": _program_icon_uri(prefix, now), "needs_dotnet": _program_needs_dotnet(now)})
+        programs.sort(key=lambda a: a["name"].lower())
+    out = {"ok": True, "prefix": prefix or None, "apps": apps, "programs": programs,
+           "dotnet48": bool(prefix) and dotnet48_installed(prefix)}
     if why:
         out.update(why)
     emit(out, args.json)
@@ -10373,8 +10458,44 @@ def _install_ccx(prefix, path):
     return out
 
 
-def _run_installer(args, prefix, path, wine):
-    """Run a vendor installer in the prefix and wait until it and everything it started has finished."""
+def _installer_stage(win_exe, installer_dirs):
+    """True for a process that is part of an install: one run from the installer's own folder (`installer_dirs`, its
+    lowercased forms) or from a temp folder (where installers unpack their later stages: Inno Setup's setup.tmp, a
+    bootstrapper's copy of itself), or Windows Installer. The program an installer starts when it finishes, and the
+    background programs it sets up (Microsoft Edge Update, from a WebView2 install), run from Program Files and are not
+    part of it."""
+    e = win_exe.replace("\\", "/").lower()
+    return (e.startswith(installer_dirs) or os.path.basename(e) == "msiexec.exe"
+            or re.match(r"^c:/(users/[^/]+/(appdata/local/)?|windows/)temp/", e) is not None)
+
+
+def _wait_installer_stages(prefix, before, path, timeout=3600):
+    """Wait until no process started after `before` (pids) is an installer stage (_installer_stage). True when that
+    happened, False after `timeout` seconds.
+
+    ⛔ Not `wineserver -w`, which waits for EVERY process in the prefix: an Adobe app left open (a program's installer
+    may run beside one, as on Windows), or Microsoft Edge Update, which FL Studio's installer sets up with WebView2 and
+    which stays running. Lab, 2026-11-03: after FL Studio's installer had closed, `plugins install` sat in
+    `wineserver -w` with only `MicrosoftEdgeUpdate.exe /c` left running in the prefix."""
+    # Its folder as Wine names it to a program the installer starts (C:\\... or Z:\\...), and as a Linux path: the
+    # process `wine <installer>` starts carries the path it was given (lab, 2026-11-03).
+    d = os.path.dirname(os.path.abspath(path))
+    installer_dirs = tuple((x.replace("\\", "/").rstrip("/") + "/").lower()
+                           for x in (_win_path(prefix, d) or "Z:" + d, d))
+    deadline, quiet = time.time() + timeout, 0
+    while time.time() < deadline:
+        live = [pid for pid, _comm, is_app in _prefix_procs(prefix)
+                if is_app and pid not in before and _installer_stage(_proc_win_exe(pid), installer_dirs)]
+        # Three quiet polls: one stage can exit a moment before the next one starts.
+        quiet = 0 if live else quiet + 1
+        if quiet >= 3:
+            return True
+        time.sleep(1)
+    return False
+
+
+def _run_installer(args, prefix, path, wine, kind="plugin"):
+    """Run a vendor installer in the prefix and wait until it and every later stage of it has finished."""
     mode = session_display()
     if not mode:
         return {"ok": False, "reason": "no desktop session: the installer needs one to show its "
@@ -10382,21 +10503,24 @@ def _run_installer(args, prefix, path, wine):
     env = dict(os.environ)
     env["WINEPREFIX"] = prefix
     apply_session_display(wine, prefix, mode, env)
-    # Wine's own menu entries call a bare `wine`, which can re-stamp this prefix; Neutron writes its own.
-    env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
+    # Wine's own menu entries call a bare `wine`, which can re-stamp this prefix; Neutron writes its own. A program's
+    # installer often starts the program when it finishes, so that copy gets the program's overrides too.
+    env["WINEDLLOVERRIDES"] = PROGRAMS_DLL_OVERRIDES if kind == "program" else "winemenubuilder.exe=d"
     env.setdefault("WINEDEBUG", "-all")
     os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
-    log_path = os.path.join(NEUTRON_LOGS_DIR, "plugin-install-%s-%s.log" % (stem, time.strftime("%Y%m%d-%H%M%S")))
+    log_path = os.path.join(NEUTRON_LOGS_DIR, "%s-install-%s-%s.log" % (kind, stem, time.strftime("%Y%m%d-%H%M%S")))
     cmd = [wine, "msiexec", "/i", path] if path.lower().endswith(".msi") else [wine, path]
     if not args.json:
         print("[neutron] Running %s. Follow the installer's window; this waits until it finishes."
               % os.path.basename(path), file=sys.stderr)
+    before = {pid for pid, _comm, _is_app in _prefix_procs(prefix)}
     with open(log_path, "wb") as logf:
         rc = subprocess.run(cmd, env=env, cwd=_program_dir(path), stdout=logf, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL).returncode
-    # Installers often hand the work to a child (msiexec, a bootstrapper's second stage) and exit.
-    wineserver_wait(wine, prefix, timeout=3600)
+    # Installers often hand the work to a later stage (msiexec, a bootstrapper's copy in %TEMP%) and exit.
+    if not _wait_installer_stages(prefix, before, path):
+        log("installer: a stage of %s was still running after an hour; not waiting for it" % os.path.basename(path))
     return {"ok": rc == 0, "exit_code": rc, "log": log_path,
             **({} if rc == 0 else {"reason": "the installer exited with code %d (log: %s)" % (rc, log_path)})}
 
@@ -10443,10 +10567,19 @@ def cmd_plugins_install(args):
                              "`neutron prefix provision %s` first" % _sh(prefix))
                 else:
                     vst3_before = set(_listdir(plugin_dir(prefix, "vst3")))
+                    shortcuts_before = _shortcut_state(prefix)
                     r.update(_run_installer(args, prefix, path, wine))
                     added = sorted(set(_listdir(plugin_dir(prefix, "vst3"))) - vst3_before)
                     if r.get("ok") and added:
                         r.update(vst3=added, note=VST_SCAN_NOTE)
+                    # A whole program run through the plugins path: say which command gives it a menu entry.
+                    progs = _programs_from_shortcuts(prefix, _changed_shortcuts(prefix, shortcuts_before))
+                    if progs:
+                        r["programs"] = [p["name"] for p in progs]
+                        r["note"] = ((r["note"] + " ") if r.get("note") else "") + (
+                            "This also installed %s, a program. Programs get a menu entry when they are installed with "
+                            "`neutron programs install`, so run that with this installer."
+                            % " and ".join(r["programs"]))
         elif kind == "cep":
             r.update(_install_zxp(prefix, path))
         else:
@@ -10602,6 +10735,888 @@ def cmd_plugins_folder(args):
         for k, v in folders.items():
             print("%-22s %s" % (k, v))
     return EX_OK
+
+
+# --- programs ------------------------------------------------------------------------------------
+# Other Windows programs (FL Studio, ...) in an Adobe prefix, beside the apps, as programs share one Windows install
+# (2026-11-03). `plugins install` runs a vendor installer too, but a program needs what a plugin does not: a menu entry
+# of its own, and a launch with Neutron's settings. The shortcuts its installer puts in the Start menu and on the desktop
+# say what it installed, as they do on Windows. Each one that starts a program becomes a record in
+# <prefix>/neutron-programs.json and a menu entry running `neutron programs launch`, which is `neutron launch` for that
+# program: the same runtime pin, display, scale, log and refusals.
+
+PROGRAMS_JSON = "neutron-programs.json"
+# DXVK's config for programs: DXVK_GPL_LINE, which every Direct3D program needs under the Wayland driver, and composition
+# swap chains for WebView2's GPU process. A WebView2 a program hosts in its window (FL Studio's Browser > SOUNDS) presents
+# through DirectComposition; without them CreateSwapChainForComposition fails, the GPU process restarts in a loop and the
+# page stays empty. The Adobe confs carry settings validated for Adobe's apps only, and already set it for every exe.
+# And the GPU as it is: DXVK's default reports an NVIDIA card with AMD's vendor id (as the Adobe confs found), which
+# Filmora 16 read as "Graphics card mismatches with driver" and ran without GPU acceleration; programs also get
+# dxvk-nvapi on NVIDIA (profile "nvapi"), which needs the card visible.
+PROGRAMS_DXVK_CONF = "neutron-programs-dxvk.conf"
+PROGRAMS_DXVK_GPU = "dxgi.hideNvidiaGpu = False"
+PROGRAMS_DXVK_WEBVIEW2 = "[msedgewebview2.exe]\ndxgi.enableDummyCompositionSwapchain = True\n"
+PROGRAMS_DXVK_CONF_BODY = DXVK_GPL_LINE + "\n" + PROGRAMS_DXVK_GPU + "\n\n" + PROGRAMS_DXVK_WEBVIEW2
+# Wine's own menu entries call a bare `wine`, which can re-stamp the prefix (see _run_installer); a program's own
+# updater would otherwise make them. And a program's own copy of the Visual C++ 2013 runtime comes first, as on Windows:
+# Wine prefers its builtin over an app-local DLL whose vendor is Microsoft, and its msvcr120 lacks parts of the
+# Concurrency Runtime (Filmora 16's environment test ran ofx_check.exe, which aborted on
+# _AsyncTaskCollection::_NewCollection, about 15 times a second and never finished). The same files winetricks' vcrun2013
+# sets (MS_OVERRIDES_VC2013); a program without its own copy gets Wine's builtin as before. Programs and their installers
+# only: the Adobe apps keep their validated defaults.
+PROGRAMS_DLL_OVERRIDES = ("winemenubuilder.exe=d;" + ",".join(sorted(n.lstrip("*") for n in MS_OVERRIDES_VC2013))
+                          + "=n,b")
+# The tint of a program's card in Collider: a neutral slate, since a program has no Adobe brand color.
+PROGRAM_ACCENT = "#8a94a6"
+
+# Microsoft .NET Framework 4.8, added to a prefix only when asked (`neutron programs dotnet`, his C169 "Make it opt in").
+# Windows 10 and 11 have it built in; Wine ships Wine Mono in its place, which cannot run every .NET program (vMix 29:
+# InvalidProgramException on its obfuscated code; its installer needs RegAsm.exe). Installed the way winetricks' dotnet48
+# does it: Wine Mono out, 4.0 first as Windows XP, then 4.8 as Windows 7, Wine's fusion for both, mscoree native. Fetched
+# only by that command, never by setup or provision (about 120 MB). Lab 2026-11-03: 2 to 3 minutes per prefix.
+DOTNET_DOWNLOADS = (
+    ("dotnet40", "https://download.microsoft.com/download/9/5/A/95A9616B-7A37-4AF6-BC36-D6EA96C8DAAE/dotNetFx40_Full_x86_x64.exe",
+     "65e064258f2e418816b304f646ff9e87af101e4c9552ab064bb74d281c38659f", 50449456, ("/q", "/c:install.exe /q"), "winxp"),
+    ("dotnet48", "https://download.visualstudio.microsoft.com/download/pr/7afca223-55d2-470a-8edc-6a1739ae3252/"
+                 "abd170b4b0ec15ad0222a809b761a036/ndp48-x86-x64-allos-enu.exe",
+     "95889d6de3f2070c07790ad6cf2000d33d9a1bdfc6a381725ab82ab1c314fd53", 72721568, ("/sfxlang:1027", "/q", "/norestart"),
+     "win7"),
+)
+DOTNET48_RELEASE = 528040          # NDP\v4\Full "Release" of .NET Framework 4.8 and later
+DOTNET_NDP_KEY = r"Software\Microsoft\NET Framework Setup\NDP\v4\Full"
+# With Microsoft's mscoree in place, every `wineboot -u` (each runtime change) ran wine.inf's 32-bit part through
+# rundll32 and the .NET shim answered "This application could not be started", twice. OnlyUseLatestCLR=1 stops it, but
+# only in the 32-bit view's real place, Wow6432Node\Microsoft\.NETFramework: winetricks writes Wow6432Node\.NETFramework,
+# which nothing reads (lab: 2 popups -> 0, 2 of 2).
+DOTNET_REG = {
+    r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": {"mscoree": "native"},
+    r"HKEY_LOCAL_MACHINE\Software\Microsoft\.NETFramework": {"OnlyUseLatestCLR": 1},
+    r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\.NETFramework": {"OnlyUseLatestCLR": 1},
+}
+
+
+def _read_lnk(path):
+    """A Windows shortcut (.lnk, [MS-SHLLINK]) as {target, relpath, args, workdir, icon, icon_index}, or None when the
+    file is not one. `target` is the Windows path in its LinkInfo, None when it has none; `relpath` is the target
+    relative to the shortcut's folder."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read(1 << 20)
+        if len(d) < 0x4C or struct.unpack_from("<I", d, 0)[0] != 0x4C:
+            return None
+        flags = struct.unpack_from("<I", d, 0x14)[0]
+        out = {"target": None, "relpath": "", "args": "", "workdir": "", "icon": "",
+               "icon_index": struct.unpack_from("<i", d, 0x38)[0]}
+        pos = 0x4C
+        if flags & 0x1:                                     # HasLinkTargetIDList
+            pos += 2 + struct.unpack_from("<H", d, pos)[0]
+        if flags & 0x2 and not flags & 0x100:               # HasLinkInfo, and not ForceNoLinkInfo
+            size, hsize, liflags, _vol, base, _net, suffix = struct.unpack_from("<7I", d, pos)
+            li = d[pos:pos + size]
+
+            def ansi(off):
+                end = li.find(b"\0", off)
+                return li[off:end if end >= 0 else len(li)].decode("cp1252", "replace")
+
+            def wide(off):
+                end = off
+                while end + 1 < len(li) and li[end:end + 2] != b"\0\0":
+                    end += 2
+                return li[off:end].decode("utf-16-le", "replace")
+
+            if liflags & 0x1:                               # VolumeIDAndLocalBasePath
+                if hsize >= 0x24:
+                    base_u, suffix_u = struct.unpack_from("<2I", li, 0x1C)
+                    out["target"] = wide(base_u) + wide(suffix_u)
+                else:
+                    out["target"] = ansi(base) + ansi(suffix)
+            pos += size
+        for key, bit in (("name", 0x4), ("relpath", 0x8), ("workdir", 0x10), ("args", 0x20), ("icon", 0x40)):
+            if flags & bit:
+                n = struct.unpack_from("<H", d, pos)[0]
+                w = 2 if flags & 0x80 else 1                # IsUnicode
+                # NSIS counts the terminating NUL (FL Studio's shortcuts); drop it.
+                out[key] = d[pos + 2:pos + 2 + n * w].decode("utf-16-le" if w == 2 else "cp1252",
+                                                             "replace").rstrip("\0")
+                pos += 2 + n * w
+        out.pop("name", None)
+        return out
+    except (OSError, struct.error):
+        return None
+
+
+def _prefix_unix_path(prefix, winpath):
+    """The Linux path of a C:\\ path in this prefix, or None when it is not on C: or does not exist. Matched without
+    regard to case, as Windows matches it: FL Cloud Plugins' shortcut opens `FL Cloud Plugins.EXE`, which is
+    `FL Cloud Plugins.exe` on disk."""
+    m = re.match(r"^[Cc]:[\\/]*(.*)$", winpath or "")
+    if not m:
+        return None
+    cur = os.path.join(prefix, "drive_c")
+    for part in (p for p in re.split(r"[\\/]+", m.group(1)) if p):
+        nxt = os.path.join(cur, part)
+        if not os.path.lexists(nxt):
+            try:
+                hit = next((n for n in os.listdir(cur) if n.lower() == part.lower()), None)
+            except OSError:
+                hit = None
+            if hit is None:
+                return None
+            nxt = os.path.join(cur, hit)
+        cur = nxt
+    return cur
+
+
+def _win_split_args(cmdline):
+    """A Windows command line (a shortcut's arguments) as a list, split the way CommandLineToArgvW splits it, so that
+    Wine builds the same command line again from the list."""
+    out, cur, quoted, started, i, n = [], [], False, False, 0, len(cmdline)
+    while i < n:
+        c = cmdline[i]
+        if c == "\\":
+            j = i
+            while j < n and cmdline[j] == "\\":
+                j += 1
+            if j < n and cmdline[j] == '"':
+                # 2n backslashes and a quote: n backslashes, and the quote opens or closes. 2n+1: n and a quote.
+                cur.append("\\" * ((j - i) // 2))
+                if (j - i) % 2:
+                    cur.append('"')
+                    j += 1
+            else:
+                cur.append("\\" * (j - i))
+            i, started = j, True
+        elif c == '"':
+            if quoted and cmdline[i + 1:i + 2] == '"':
+                cur.append('"')
+                i += 2
+            else:
+                quoted, started = not quoted, True
+                i += 1
+        elif c in " \t" and not quoted:
+            if started:
+                out.append("".join(cur))
+                cur, started = [], False
+            i += 1
+        else:
+            cur.append(c)
+            started = True
+            i += 1
+    if started:
+        out.append("".join(cur))
+    return out
+
+
+def _shortcut_dirs(prefix):
+    """The folders Windows shows shortcuts from, as (folder, recursive): the Start menu, for all users and for each
+    user, and the desktops. A user's Desktop is normally Wine's link to the Linux desktop, so only its top level."""
+    dc = os.path.join(prefix, "drive_c")
+    out = [(os.path.join(dc, "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"), True),
+           (os.path.join(dc, "users", "Public", "Desktop"), False)]
+    for u in sorted(glob.glob(os.path.join(dc, "users", "*"))):
+        if os.path.basename(u) != "Public":
+            out += [(os.path.join(u, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs"), True),
+                    (os.path.join(u, "Desktop"), False)]
+    return out
+
+
+def _shortcut_state(prefix):
+    """Every shortcut in those folders as {path: (mtime_ns, size)}, to tell which ones an installer wrote."""
+    out = {}
+    for d, recursive in _shortcut_dirs(prefix):
+        for root, _dirs, files in (os.walk(d) if recursive else [(d, [], _listdir(d))]):
+            for fn in files:
+                if fn.lower().endswith(".lnk"):
+                    p = os.path.join(root, fn)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    out[p] = (st.st_mtime_ns, st.st_size)
+    return out
+
+
+def _changed_shortcuts(prefix, before):
+    """The shortcuts written since `before` (_shortcut_state): new ones, and ones written again (a reinstall or an
+    update rewrites its shortcuts)."""
+    return sorted(p for p, st in _shortcut_state(prefix).items() if before.get(p) != st)
+
+
+def _programs_from_shortcuts(prefix, paths, taken=()):
+    """The programs these shortcuts start: [{id, name, exe, args, workdir, icon, icon_index, shortcut}], one per exe and
+    arguments, a Start-menu shortcut before a desktop one. A desktop shortcut to an exe the Start menu already starts is
+    that program, whatever its arguments (CapCut's two differ only in a --src tracking argument); two Start-menu
+    entries for one exe stay two. Not programs: shortcuts to a folder, a web page or a document, to anything outside
+    the prefix, and uninstallers. `taken` are ids already in use."""
+    out, seen, ids, in_start_menu = [], set(), set(taken), set()
+    for p in sorted(paths, key=lambda p: ("/Start Menu/" not in p, p)):
+        lnk = _read_lnk(p)
+        if not lnk:
+            continue
+        exe = _prefix_unix_path(prefix, lnk["target"]) if lnk["target"] else None
+        if not exe and lnk["relpath"]:
+            rel = os.path.join(os.path.dirname(p), lnk["relpath"].replace("\\", "/"))
+            exe = _prefix_unix_path(prefix, _win_path(prefix, rel))
+        name = os.path.splitext(os.path.basename(p))[0]
+        if not (exe and os.path.isfile(exe) and exe.lower().endswith(".exe")):
+            continue
+        if os.path.basename(exe).lower().startswith("unins") or "uninstall" in name.lower():
+            continue
+        key = (exe.lower(), lnk["args"])
+        if key in seen or ("/Start Menu/" not in p and exe.lower() in in_start_menu):
+            continue
+        seen.add(key)
+        if "/Start Menu/" in p:
+            in_start_menu.add(exe.lower())
+        base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "program"
+        pid, n = base, 2
+        while pid in ids:
+            pid, n = "%s-%d" % (base, n), n + 1
+        ids.add(pid)
+        out.append({"id": pid, "name": name, "exe": _win_path(prefix, exe), "args": lnk["args"],
+                    "workdir": lnk["workdir"], "icon": lnk["icon"], "icon_index": lnk["icon_index"],
+                    "shortcut": _win_path(prefix, p)})
+    return out
+
+
+def _load_programs(prefix):
+    """The programs recorded in this prefix (<prefix>/neutron-programs.json), [] when there are none."""
+    try:
+        with open(os.path.join(prefix, PROGRAMS_JSON)) as f:
+            progs = json.load(f).get("programs") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [p for p in progs if isinstance(p, dict) and p.get("id") and p.get("exe")]
+
+
+def _save_programs(prefix, progs):
+    """Write <prefix>/neutron-programs.json, atomically."""
+    dst = os.path.join(prefix, PROGRAMS_JSON)
+    tmp = dst + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"programs": progs}, f, indent=1)
+    os.replace(tmp, dst)
+
+
+def _program_now(prefix, prog):
+    """A recorded program as its shortcut says now (a program's own updater can point it at a new exe), else as
+    recorded, with `path`: the Linux path of its exe, None when the exe is gone."""
+    p = dict(prog)
+    sc = _prefix_unix_path(prefix, prog.get("shortcut") or "")
+    lnk = _read_lnk(sc) if sc else None
+    exe = _prefix_unix_path(prefix, lnk["target"]) if lnk and lnk["target"] else None
+    if exe and os.path.isfile(exe):
+        p.update(exe=_win_path(prefix, exe), args=lnk["args"], workdir=lnk["workdir"], icon=lnk["icon"],
+                 icon_index=lnk["icon_index"])
+    path = _prefix_unix_path(prefix, p["exe"])
+    p["path"] = path if path and os.path.isfile(path) else None
+    return p
+
+
+def _program_folder(exe):
+    """The folder a program's processes may run from, lowercased with forward slashes, or None for an exe right in a
+    top-level folder such as C:\\Program Files (which would claim everything else installed there)."""
+    folder = exe.replace("\\", "/").lower().rsplit("/", 1)[0] + "/"
+    return folder if folder.count("/") >= 3 else None
+
+
+def _program_pids(prefix):
+    """{recorded program id: pid} for the recorded programs running in this prefix (one /proc scan).
+
+    A process counts for the program whose exe it runs, else for the program with the deepest folder it runs from:
+    a Start-menu entry may be a launcher that starts the program from a folder below it and exits (Filmora's
+    "Wondershare Filmora Launcher.exe" starts 16.0.12.22388\\Wondershare Filmora.exe). A process two programs' folders
+    claim equally counts for neither: VSDC's five entries share a folder, and its Video Editor running is not its
+    Activation or Updater running. Entries for one exe count together, for the exe or anything below it (CapCut's
+    Start-menu and desktop entries differ only in a --src argument)."""
+    progs = []
+    for p in _load_programs(prefix):
+        exe = _program_now(prefix, p)["exe"].replace("\\", "/").lower()
+        progs.append((p["id"], exe, _program_folder(exe)))
+    out = {}
+    for pid, _comm, is_app in _prefix_procs(prefix):
+        if not is_app:
+            continue
+        running = _proc_win_exe(pid).lower()
+        exact = [i for i, exe, _f in progs if exe == running]
+        if exact:
+            for i in exact:
+                out[i] = pid                                  # the program's own exe wins over a helper's pid
+            continue
+        depth = {i: (len(f), e) for i, e, f in progs if f and running.startswith(f)}
+        if depth:
+            best = max(d for d, _e in depth.values())
+            owners = [(i, e) for i, (d, e) in depth.items() if d == best]
+            if len({e for _i, e in owners}) == 1:           # one program, maybe several entries (CapCut's two)
+                for i, _e in owners:
+                    out.setdefault(i, pid)
+    return out
+
+
+def _running_program_ids(prefix):
+    """The recorded programs running in this prefix, as `program-<id>` (the id `launch` and `teardown --app` take).
+    With _running_app_ids, what the user has open: a program shares the prefix's wine session with the apps, so a
+    prefix-wide teardown, provision or update would close it too."""
+    pids = _program_pids(prefix)
+    return ["program-" + p["id"] for p in _load_programs(prefix) if p["id"] in pids]
+
+
+def _program_procs(prefix, prog):
+    """Live pids in the prefix that belong to a recorded program: [(pid, comm)], every process run from its folder
+    (FL Studio starts helpers from its own tree). A program whose exe sits right in a top-level folder such as
+    C:\\Program Files matches its exe only, never everything else in that folder."""
+    exe = prog["exe"].replace("\\", "/").lower()
+    folder = _program_folder(exe)
+    return [(pid, comm) for pid, comm, is_app in _prefix_procs(prefix)
+            if is_app and (_proc_win_exe(pid).lower() == exe
+                           or (folder and _proc_win_exe(pid).lower().startswith(folder)))]
+
+
+def _find_program(prefix, name):
+    """A recorded program by its id (with or without `program-`) or its name, as _program_now gives it; else None."""
+    want = name.lower()
+    want = want[len("program-"):] if want.startswith("program-") else want
+    progs = _load_programs(prefix)
+    prog = (next((p for p in progs if p["id"] == want), None)
+            or next((p for p in progs if p["name"].lower() == name.lower()), None))
+    return _program_now(prefix, prog) if prog else None
+
+
+def _program_icon_uri(prefix, prog):
+    """A program's icon as a PNG `data:` URI for Collider's cards: its menu entry's icon when written, else extracted."""
+    import base64
+    png = None
+    menu_icon = os.path.join(DATA_HOME, "icons", "hicolor", "256x256", "apps",
+                             "neutron-program-%s-%s.png" % (prog["id"], _prefix_slug(prefix)))
+    try:
+        with open(menu_icon, "rb") as f:
+            png = f.read()
+    except OSError:
+        png = _program_icon_png(prefix, prog)
+    return "data:image/png;base64," + base64.b64encode(png).decode() if png else None
+
+
+def _ico_file_png(path):
+    """The largest image in an .ico file as PNG bytes, or None."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read(16 << 20)
+        reserved, kind, count = struct.unpack_from("<HHH", d, 0)
+        if reserved or kind != 1:
+            return None
+        best = None
+        for i in range(count):
+            size, off = struct.unpack_from("<II", d, 6 + i * 16 + 8)
+            got = _icon_decode(d[off:off + size])
+            if got and (not best or got[0] > best[0]):
+                best = got
+        return _icon_png(*best) if best else None
+    except (OSError, struct.error):
+        return None
+
+
+def _program_icon_png(prefix, prog):
+    """A program's icon as PNG bytes: its shortcut's icon (in an .exe, a .dll or an .ico), else its exe's."""
+    src = _prefix_unix_path(prefix, prog.get("icon") or "")
+    png = None
+    if src and src.lower().endswith(".ico"):
+        png = _ico_file_png(src)
+    elif src and src.lower().endswith((".exe", ".dll")):
+        pngs = _pe_icon_group_pngs(src, prog.get("icon_index") or 0)
+        png = pngs[max(pngs)] if pngs else None
+    return png or (_pe_extract_icon_png(prog["path"]) if prog.get("path") else None)
+
+
+def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
+    """A menu entry and an icon for each program recorded in the prefix, made the way register_app_desktop_entries
+    makes the apps' (the runtime pinned, an app_id per program and prefix), running `neutron programs launch`. A
+    program whose exe is gone was uninstalled: its record and its entry go. Returns [{program, name, file, icon}]."""
+    pinned_version = pinned_version or _menu_runtime_version()
+    slug = _prefix_slug(prefix)
+    icon_dir = os.path.join(DATA_HOME, "icons", "hicolor", "256x256", "apps")
+    stamp_dir = os.path.join(NEUTRON_DATA_DIR, "icon-stamps")
+    os.makedirs(APPS_DIR, exist_ok=True)
+    os.makedirs(icon_dir, exist_ok=True)
+    recorded = _load_programs(prefix)
+    keep, written, changed = [], [], False
+    for prog in recorded:
+        now = _program_now(prefix, prog)
+        if not now["path"]:
+            continue
+        keep.append(prog)
+        ident = "neutron-program-%s-%s" % (prog["id"], slug)
+        icon_path = os.path.join(icon_dir, ident + ".png")
+        stamp_path = os.path.join(stamp_dir, ident + ".v")
+        try:
+            cur_stamp = open(stamp_path).read().strip()
+        except OSError:
+            cur_stamp = ""
+        try:
+            if not (os.path.isfile(icon_path) and os.path.getmtime(icon_path) >= os.path.getmtime(now["path"])
+                    and cur_stamp == _ICON_EXTRACTOR_VERSION):
+                png = _program_icon_png(prefix, now)
+                if png:
+                    with open(icon_path, "wb") as f:
+                        f.write(png)
+                    os.makedirs(stamp_dir, exist_ok=True)
+                    with open(stamp_path, "w") as f:
+                        f.write(_ICON_EXTRACTOR_VERSION)
+        except OSError as e:
+            log("desktop entry: icon for %s failed: %s" % (prog["name"], e))
+        have_icon = os.path.isfile(icon_path)
+        entry_file = ident + ".desktop"
+        # Another prefix has this program too: name both apart, as the apps' entries do.
+        siblings = [f for f in glob.glob(os.path.join(APPS_DIR, "neutron-program-%s-*.desktop" % prog["id"]))
+                    if os.path.basename(f) != entry_file]
+        disp_name = ("%s (%s)" % (prog["name"], os.path.basename(os.path.normpath(prefix)))
+                     if siblings else prog["name"])
+        body = ("[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=%s\n"
+                "Comment=%s via Neutron\n"
+                "Exec=env %s %s %s neutron programs launch %s --prefix %s\n"
+                "Icon=%s\n"
+                "Terminal=false\n"
+                "StartupWMClass=%s\n"
+                "StartupNotify=false\n"
+                % (disp_name, prog["name"],
+                   desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
+                   desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
+                   desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
+                   desktop_exec_arg(prefix), ident if have_icon else "collider", ident))
+        desktop = os.path.join(APPS_DIR, entry_file)
+        try:
+            prev = ""
+            if os.path.isfile(desktop):
+                with open(desktop) as f:
+                    prev = f.read()
+            if prev != body:
+                with open(desktop, "w") as f:
+                    f.write(body)
+                os.chmod(desktop, 0o755)
+                changed = True
+            written.append({"program": prog["id"], "name": prog["name"], "file": entry_file, "icon": have_icon})
+        except OSError as e:
+            log("desktop entry: %s failed: %s" % (prog["name"], e))
+    # Entries for this prefix's programs that are no longer recorded (uninstalled) are ours to remove.
+    want = os.path.realpath(prefix)
+    live = {w["file"] for w in written}
+    for entry in glob.glob(os.path.join(APPS_DIR, "neutron-program-*.desktop")):
+        if os.path.basename(entry) in live or want not in (os.path.realpath(p) for p in _exec_prefixes(entry)):
+            continue
+        try:
+            os.remove(entry)
+            icon = os.path.join(icon_dir, os.path.basename(entry)[:-len(".desktop")] + ".png")
+            if os.path.isfile(icon):
+                os.remove(icon)
+            changed = True
+        except OSError as e:
+            log("desktop entry: removing %s failed: %s" % (entry, e))
+    if len(keep) != len(recorded):
+        _save_programs(prefix, keep)
+    if changed and refresh:
+        refresh_desktop_caches(APPS_DIR)
+    return written
+
+
+def _system_reg_value(prefix, key, name):
+    """A value of an HKLM key as system.reg holds it (`key` without the HKLM part, single backslashes): an int for a
+    dword, a str for a string, None when absent. The file can lag the running wineserver by a few seconds."""
+    want = "[" + key.replace("\\", "\\\\") + "]"
+    try:
+        with open(os.path.join(prefix, "system.reg"), encoding="utf-8", errors="replace") as f:
+            inside = False
+            for line in f:
+                if line.startswith("["):
+                    inside = line.split("]")[0] + "]" == want
+                elif inside and line.startswith('"%s"=' % name):
+                    v = line.split("=", 1)[1].strip()
+                    if v.startswith("dword:"):
+                        return int(v[6:], 16)
+                    return v.strip('"')
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _reg_query_dword(wine, prefix, key, name):
+    """A DWORD value read from the running wineserver (`wine reg query`), which system.reg lags; None when absent."""
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    env.setdefault("DISPLAY", ":0")
+    try:
+        out = subprocess.run([wine, "reg", "query", key, "/v", name], env=env, capture_output=True, text=True,
+                             timeout=120).stdout
+        m = re.search(r"REG_DWORD\s+0x([0-9a-fA-F]+)", out)
+        return int(m.group(1), 16) if m else None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def dotnet48_installed(prefix, wine=None):
+    """Whether Microsoft's .NET Framework 4.8 (or a later 4.x) is in the prefix. Wine Mono writes the same NDP\\v4\\Full
+    Release (533320), so that value alone proves nothing: Microsoft's own mscoree.dll must be in system32 too."""
+    mscoree = os.path.join(prefix, "drive_c", "windows", "system32", "mscoree.dll")
+    release = (_reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release") if wine
+               else _system_reg_value(prefix, DOTNET_NDP_KEY, "Release"))
+    return (os.path.isfile(mscoree) and not _is_wine_builtin(mscoree) and isinstance(release, int)
+            and release >= DOTNET48_RELEASE)
+
+
+def _exe_clr_version(path):
+    """The .NET runtime a program's exe was built for ("v4.0.30319", "v2.0.50727"), read from its CLR header and
+    metadata root; None for a native exe (and for a .NET Core apphost, whose exe is native)."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            data = f.read(64 << 10)                     # the headers; the CLR header and metadata are read in place
+
+            def at(off, n):
+                f.seek(off)
+                return f.read(n)
+            return _clr_version_from(data, at)
+    except (OSError, struct.error, TypeError, IndexError):
+        return None
+
+
+def _clr_version_from(data, at):
+    """_exe_clr_version's parse: `data` holds the file's start, at(offset, n) reads n bytes anywhere in it."""
+    import struct
+    try:
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return None
+        nsec, opt_size = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+        opt = pe + 24
+        dirs = opt + (112 if struct.unpack_from("<H", data, opt)[0] == 0x20b else 96)
+        cli_rva, cli_size = struct.unpack_from("<II", data, dirs + 14 * 8)
+        if not cli_rva or not cli_size:
+            return None
+        sections = [struct.unpack_from("<IIII", data, opt + opt_size + 40 * i + 8) for i in range(nsec)]
+
+        def offset(rva):
+            for vsize, va, rsize, raw in sections:
+                if va <= rva < va + max(vsize, rsize):
+                    return rva - va + raw
+            return None
+        meta = offset(struct.unpack_from("<I", at(offset(cli_rva), 16), 8)[0])
+        root = at(meta, 16)
+        if root[:4] != b"BSJB":
+            return None
+        n = struct.unpack_from("<I", root, 12)[0]
+        return at(meta + 16, min(n, 255)).split(b"\0")[0].decode("ascii", "replace")
+    except (OSError, struct.error, TypeError, IndexError):
+        return None
+
+
+def _program_needs_dotnet(prog):
+    """"4.8" for a recorded program (as _program_now gives it) built for .NET Framework 4, "3.5" for one built for 2.0
+    to 3.5 (not offered: 4.8 does not run those), else None."""
+    clr = _exe_clr_version(prog["path"]) if prog.get("path") else None
+    return "4.8" if clr and clr.startswith("v4") else ("3.5" if clr and clr.startswith("v2") else None)
+
+
+def _fetch_dotnet(as_json=True):
+    """Both .NET installers into Neutron's Microsoft cache, verified. Returns None, or why it could not."""
+    os.makedirs(os.path.join(MICROSOFT_DIR, "files"), exist_ok=True)
+    for key, url, sha, size, _args, _winver in DOTNET_DOWNLOADS:
+        if _ms_have(sha):
+            continue
+        part = _ms_cached(sha) + ".part"
+        try:
+            if not as_json:
+                log("downloading %s (%.0f MiB)" % (os.path.basename(url), size / (1 << 20)))
+            _http_get(url, part, as_json)
+            got = _sha256_file(part)
+            if got != sha:
+                raise RuntimeError("checksum mismatch (expected %s…, got %s…)" % (sha[:16], (got or "")[:16]))
+            os.replace(part, _ms_cached(sha))
+        except Exception as e:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return "could not download %s: %s" % (os.path.basename(url), e)
+    return None
+
+
+def _wine_run(wine, prefix, argv, timeout=120, overrides=None):
+    """Run one wine command in the prefix, output discarded. Returns its exit code, or None when it timed out."""
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    env.setdefault("DISPLAY", ":0")
+    env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d" + (";" + overrides if overrides else "")
+    try:
+        return subprocess.run([wine, *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=timeout, cwd=os.path.join(prefix, "drive_c", "windows", "temp")).returncode
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _wine_mono_entries(wine, prefix):
+    """[(guid, name)] of the Wine Mono entries in the prefix's Programs and Features. `uninstaller --list` writes
+    them to stderr."""
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    env.setdefault("DISPLAY", ":0")
+    try:
+        r = subprocess.run([wine, "uninstaller", "--list"], env=env, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return []
+    out = []
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        guid, _sep, name = line.partition("|||")
+        if name.strip().startswith("Wine Mono") and guid.strip().startswith("{"):
+            out.append((guid.strip(), name.strip()))
+    return out
+
+
+def _remove_wine_mono(wine, prefix):
+    """Take Wine Mono out of the prefix the way winetricks' remove_mono does, so Microsoft's installer can put its own
+    mscoree in place. Returns the names it uninstalled; Wine's own mscoree goes only with them, as in winetricks."""
+    removed = []
+    for guid, name in _wine_mono_entries(wine, prefix):
+        _wine_run(wine, prefix, ["uninstaller", "--remove", guid], timeout=300)
+        removed.append(name)
+    if removed:
+        for key in (r"HKLM\Software\Microsoft\NET Framework Setup\NDP\v3.5",
+                    r"HKLM\Software\Microsoft\NET Framework Setup\NDP\v4"):
+            _wine_run(wine, prefix, ["reg", "delete", key, "/f"])
+        win = os.path.join(prefix, "drive_c", "windows")
+        for scope in ("system32", "syswow64"):
+            dll = os.path.join(win, scope, "mscoree.dll")
+            if _is_wine_builtin(dll):
+                os.remove(dll)              # Wine's own mscoree, which would answer instead of Microsoft's
+    return removed
+
+
+def _restore_wine_mono(wine, prefix):
+    """Undo _remove_wine_mono after a .NET install that did not finish: Wine's own mscoree back where Microsoft's is
+    missing, then Wine Mono, as provision installs it."""
+    rt = os.path.dirname(os.path.dirname(os.path.realpath(wine)))
+    for scope, pedir in (("system32", "x86_64-windows"), ("syswow64", "i386-windows")):
+        dst = os.path.join(prefix, "drive_c", "windows", scope, "mscoree.dll")
+        src = os.path.join(rt, "lib", "wine", pedir, "mscoree.dll")
+        if not os.path.isfile(dst) and os.path.isfile(src):
+            shutil.copyfile(src, dst)
+    return install_mono_gecko(wine, prefix).get("mono")
+
+
+def install_dotnet48(wine, prefix, args):
+    """Add Microsoft's .NET Framework 4.8 to a prefix (see DOTNET_DOWNLOADS). Idempotent. Returns a result dict."""
+    if dotnet48_installed(prefix):
+        return {"ok": True, "status": "present"}
+    event(args, event="progress", stage="download", pct=2, msg="downloading Microsoft .NET Framework 4.0 and 4.8")
+    why = _fetch_dotnet(args.json)
+    if why:
+        return {"ok": False, "status": "download-failed", "reason": why}
+    event(args, event="progress", stage="mono", pct=10, msg="taking Wine Mono out of the prefix")
+    mono = _remove_wine_mono(wine, prefix)
+    if _wine_mono_entries(wine, prefix):
+        # Microsoft's installers take Mono's NDP keys for an installed .NET and exit 0 having done nothing.
+        return {"ok": False, "status": "failed", "removed": mono, "restored": _restore_wine_mono(wine, prefix),
+                "reason": "Wine Mono could not be taken out of the prefix, so .NET Framework was not installed"}
+    old_version = None
+    try:
+        with open(os.path.join(prefix, "user.reg"), encoding="utf-8", errors="replace") as f:
+            inside = False
+            for line in f:
+                if line.startswith("["):
+                    inside = line.startswith("[Software\\\\Wine]")
+                elif inside and line.startswith('"Version"='):
+                    old_version = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    codes = {}
+    tmp = os.path.join(prefix, "drive_c", "windows", "temp")
+    os.makedirs(tmp, exist_ok=True)
+    try:
+        for n, (key, url, sha, _size, iargs, winver) in enumerate(DOTNET_DOWNLOADS):
+            reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": winver}}, tag="neutron-dotnet")
+            event(args, event="progress", stage=key, pct=15 + 40 * n,
+                  msg="installing Microsoft .NET Framework %s" % ("4.0" if key == "dotnet40" else "4.8"))
+            exe = os.path.join(tmp, os.path.basename(url))
+            shutil.copyfile(_ms_cached(sha), exe)
+            try:
+                codes[key] = _wine_run(wine, prefix, [exe, *iargs], timeout=3600, overrides="fusion=b")
+            finally:
+                try:
+                    os.remove(exe)
+                except OSError:
+                    pass
+            if key == "dotnet40":
+                reg_import(wine, prefix, {**DOTNET_REG, "HKEY_LOCAL_MACHINE\\" + DOTNET_NDP_KEY:
+                                          {"Install": 1, "Version": "4.0.30319"}}, tag="neutron-dotnet")
+    finally:
+        reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": old_version}}, tag="neutron-dotnet")
+    reg_import(wine, prefix, DOTNET_REG, tag="neutron-dotnet")
+    wineserver_wait(wine, prefix, timeout=60)
+    regasm = [s for s in ("Framework", "Framework64")
+              if os.path.isfile(os.path.join(prefix, "drive_c", "windows", "Microsoft.NET", s, "v4.0.30319", "RegAsm.exe"))]
+    ok = dotnet48_installed(prefix, wine) and len(regasm) == 2      # live: system.reg lags the server
+    out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono,
+           "release": _reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release")}
+    if not ok:
+        out["restored"] = _restore_wine_mono(wine, prefix)
+        out["reason"] = ("Microsoft's .NET Framework installer did not finish (exit codes %s); Wine Mono is back in the "
+                         "prefix" % ", ".join("%s %s" % kv for kv in codes.items()))
+    return out
+
+
+def cmd_programs_dotnet(args):
+    """`neutron programs dotnet`: add Microsoft's .NET Framework 4.8 to the prefix, for the programs that need it."""
+    prefix = _program_prefix(args)
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    running = _running_app_ids(prefix) + _running_program_ids(prefix)
+    if running:
+        die({"ok": False, "running": running, "reason": "close %s first: .NET is added to the whole prefix, under "
+                                                       "everything running in it" % ", ".join(running)},
+            EX_RUNNING, args.json)
+    wine, _is_neutron = resolve_wine()
+    if not wine:
+        die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
+    if stamp_mismatch(prefix, wine):
+        die({"ok": False, "reason": "this runtime would re-stamp the prefix; run `neutron prefix provision %s` first"
+                                    % _sh(prefix)}, EX_FAIL, args.json)
+    r = install_dotnet48(wine, prefix, args)
+    out = {"ok": r["ok"], "prefix": prefix, **r}
+    if args.json:
+        emit(out, True)
+    elif r["status"] == "present":
+        print("[neutron] Microsoft .NET Framework 4.8 is already in this prefix.")
+    elif r["ok"]:
+        print("[neutron] Microsoft .NET Framework 4.8 is now in this prefix.")
+    else:
+        print("[neutron] " + r["reason"])
+    return EX_OK if r["ok"] else EX_FAIL
+
+
+def _program_prefix(args):
+    """The prefix a `programs` command acts on: --prefix, else the one selected in Collider."""
+    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
+    if not prefix:
+        die({"ok": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
+            EX_BADPREFIX, args.json)
+    return prefix
+
+
+def cmd_programs_install(args):
+    """`neutron programs install FILE`: run a program's installer in the prefix, then give each program it put in the
+    Start menu a menu entry (see the section comment). Unlike `plugins install` it does not ask for the Adobe apps to be
+    closed: a program's installer does not touch them, and the wait for it ignores them (_wait_installer_stages)."""
+    prefix = _program_prefix(args)
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    path = os.path.abspath(os.path.expanduser(args.file))
+    if not os.path.isfile(path):
+        die({"ok": False, "reason": "no such file: %s" % path}, EX_FAIL, args.json)
+    if not path.lower().endswith((".exe", ".msi")):
+        die({"ok": False, "reason": "%s is not an installer (.exe or .msi). Plugin files go in with "
+                                    "`neutron plugins install`." % os.path.basename(path)}, EX_FAIL, args.json)
+    wine, _is_neutron = resolve_wine()
+    if not wine:
+        die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
+    if stamp_mismatch(prefix, wine):
+        die({"ok": False, "reason": "this runtime would re-stamp the prefix; run `neutron prefix provision %s` first"
+                                    % _sh(prefix)}, EX_FAIL, args.json)
+
+    before = _shortcut_state(prefix)
+    r = _run_installer(args, prefix, path, wine, kind="program")
+    progs = _load_programs(prefix)
+    found = _programs_from_shortcuts(prefix, _changed_shortcuts(prefix, before), taken={p["id"] for p in progs})
+    # A reinstall or an update keeps the program's id, so its menu entry and dock pin stay.
+    by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
+    for f in found:
+        i = by_key.get((f["exe"].lower(), f["args"]))
+        if i is None:
+            progs.append(f)
+        else:
+            f["id"] = progs[i]["id"]
+            progs[i] = f
+    if found:
+        _save_programs(prefix, progs)
+    entries = register_program_desktop_entries(prefix)
+    names = [f["name"] for f in found]
+    out = {"ok": bool(found), "prefix": prefix, "file": path, "programs": found, "entries": entries,
+           "exit_code": r.get("exit_code"), "log": r.get("log")}
+    if not found:
+        out["reason"] = r.get("reason") or (
+            "the installer finished without putting a program in the Start menu, so there is nothing to add to the "
+            "app menu. Plugin installers go in with `neutron plugins install`.")
+    # The installer started the program when it finished: that copy runs with the installer's settings, not Neutron's.
+    pids = _program_pids(prefix)
+    opened = [f["name"] for f in found if f["id"] in pids]
+    if opened:
+        out["note"] = ("%s is open, started by its installer. Next time, open it from the app menu so it runs with "
+                       "Neutron's settings." % " and ".join(opened))
+    # A .NET Framework program needs Microsoft's .NET Framework, which Windows has built in and a prefix gets only on
+    # request (C169).
+    needs = sorted({f["name"] for f in found if _program_needs_dotnet(_program_now(prefix, f)) == "4.8"})
+    if needs and not dotnet48_installed(prefix):
+        out["needs_dotnet"] = needs
+        who = (" and ".join(needs) if len(needs) <= 3 else "%s and %d more" % (", ".join(needs[:2]), len(needs) - 2))
+        out["dotnet_note"] = ("%s %s Microsoft .NET Framework 4.8. Add it to this prefix with `neutron programs "
+                              "dotnet` (about 120 MB from Microsoft, a few minutes)."
+                              % (who, "needs" if len(needs) == 1 else "need"))
+    if args.json:
+        emit(out, True)
+    elif found:
+        print("[neutron] %s %s installed and in your app menu." % (" and ".join(names), "is" if len(names) == 1
+                                                                   else "are"))
+        for note in ("note", "dotnet_note"):
+            if out.get(note):
+                print("[neutron] " + out[note])
+    else:
+        print("[neutron] " + out["reason"][:1].upper() + out["reason"][1:])
+    return EX_OK if found else EX_FAIL
+
+
+def cmd_programs_list(args):
+    """`neutron programs list`: the programs `programs install` added to a prefix."""
+    prefix = _program_prefix(args)
+    progs, pids = [], _program_pids(prefix)
+    for p in _load_programs(prefix):
+        now = _program_now(prefix, p)
+        pid = pids.get(p["id"])
+        progs.append({"id": p["id"], "name": p["name"], "exe": now["exe"], "args": now.get("args") or "",
+                      "installed": bool(now["path"]), "running": bool(pid), "pid": pid})
+    if args.json:
+        emit({"ok": True, "prefix": prefix, "programs": progs}, True)
+        return EX_OK
+    if not progs:
+        print("No programs in this prefix. Install one with `neutron programs install INSTALLER`.")
+    for p in progs:
+        print("%-28s %s%s%s" % (p["id"], p["name"], "  (open)" if p["running"] else "",
+                                "" if p["installed"] else "  (not installed any more)"))
+    return EX_OK
+
+
+def _program_launch_profile(args, prefix, name):
+    """The profile cmd_launch starts a recorded program from (by id, `program-<id>` or name), with args.app and
+    args.prefix set to match. Dies when the prefix has no such program or its exe is gone."""
+    now = _find_program(prefix, name)
+    if not now:
+        die({"launched": False, "reason": "no program %r in this prefix (`neutron programs list` shows them)"
+                                          % name}, EX_FAIL, args.json)
+    if not now["path"]:
+        die({"launched": False, "reason": "%s is not installed in this prefix any more (no %s)"
+                                          % (now["name"], now["exe"])}, EX_FAIL, args.json)
+    args.app = "program-" + now["id"]
+    args.prefix = prefix
+    return {"name": now["name"], "exe": now["path"], "args": _win_split_args(now.get("args") or ""),
+            "cwd": _prefix_unix_path(prefix, now.get("workdir") or ""),
+            "dxvk_conf": PROGRAMS_DXVK_CONF, "overrides": PROGRAMS_DLL_OVERRIDES, "env": {}, "nvapi": True}
+
+
+def cmd_programs_launch(args):
+    """`neutron programs launch PROGRAM`: start a recorded program. cmd_launch does the launching, exactly as it
+    launches an app, from the profile built here. `neutron launch program-<id>` (what Collider runs) is the same."""
+    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
+    if not prefix:
+        die({"launched": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
+            EX_BADPREFIX, args.json)
+    args.program_profile = _program_launch_profile(args, prefix, args.name)
+    return cmd_launch(args)
 
 
 # --- report --------------------------------------------------------------------------------------
@@ -11571,7 +12586,7 @@ def _reprovision_prefixes(version, as_json):
         if not stamp_mismatch(p, newest):
             continue
         # A third-party program (a plugin's own app) is skipped the same way: provisioning would close its session.
-        running = _running_app_ids(p) + _third_party_names(p)
+        running = _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p)
         if running:
             skipped.append({"prefix": p, "running": running})
             continue
@@ -11684,7 +12699,7 @@ def cmd_uninstall(args):
                 print("    " + p)
             del_prefixes = input("[neutron] Delete them too? [y/N] ").strip().lower() in ("y", "yes")
     if del_prefixes:
-        busy = [p for p in prefixes if _running_app_ids(p) or _third_party_names(p)]
+        busy = [p for p in prefixes if _running_app_ids(p) or _running_program_ids(p) or _third_party_names(p)]
         if busy:
             die({"ok": False, "reason": "close the Adobe apps first; they are running in "
                  + ", ".join(busy)}, EX_RUNNING, args.json)
@@ -11899,6 +12914,32 @@ def build_parser():
     plf.add_argument("--prefix", default=None)
     plf.add_argument("--app", default=None)
     plf.set_defaults(func=cmd_plugins_folder)
+
+    pgm = sub.add_parser("programs", help="install other Windows programs into a prefix, beside the Adobe apps, "
+                                          "each with its own menu entry")
+    pgsub = pgm.add_subparsers(dest="subcmd", required=True)
+    pgi = pgsub.add_parser("install", help="run a program's installer (.exe or .msi) in the prefix, then add each "
+                                           "program it puts in the Start menu to your app menu")
+    pgi.add_argument("file", metavar="INSTALLER")
+    pgi.add_argument("--prefix", default=None)
+    pgi.set_defaults(func=cmd_programs_install)
+    pgl = pgsub.add_parser("list", help="the programs `programs install` added to a prefix")
+    pgl.add_argument("--prefix", default=None)
+    pgl.set_defaults(func=cmd_programs_list)
+    pgr = pgsub.add_parser("launch", help="start a program through Neutron, as its menu entry does")
+    pgr.add_argument("name", metavar="PROGRAM", help="its id or its name, as `programs list` shows them")
+    pgr.add_argument("project_file", nargs="?", default=None,
+                     help="optional file to open (a Linux path is translated to a Windows Z:\\ path)")
+    pgr.add_argument("--prefix", default=None)
+    pgr.add_argument("--log", action="store_true", help="always write a session log, as `launch --log`")
+    pgr.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
+    pgr.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
+    pgr.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
+    pgr.set_defaults(func=cmd_programs_launch, project=None, software=False, gpu=False, with_=None, without=None)
+    pgd = pgsub.add_parser("dotnet", help="add Microsoft .NET Framework 4.8 to the prefix, for programs that need it "
+                                          "(about 120 MB from Microsoft, a few minutes)")
+    pgd.add_argument("--prefix", default=None)
+    pgd.set_defaults(func=cmd_programs_dotnet)
 
     prp = sub.add_parser("report", help="everything a bug report needs, ready to paste, with your "
                                         "user name, home folder and sign-in details replaced")

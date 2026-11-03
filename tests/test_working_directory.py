@@ -53,7 +53,7 @@ class WorkingDirectory(unittest.TestCase):
             return SimpleNamespace(returncode=0)
         with mock.patch.object(N, "NEUTRON_LOGS_DIR", os.path.join(self.tmp, "logs")), \
              mock.patch.object(N.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(N, "wineserver_wait", return_value=None):
+             mock.patch.object(N, "_wait_installer_stages", return_value=True):
             r = N._run_installer(SimpleNamespace(json=True), os.path.join(self.tmp, "prefix"), setup, "/x/wine")
         self.assertTrue(r["ok"])
         self.assertEqual(seen["cwd"], downloads)
