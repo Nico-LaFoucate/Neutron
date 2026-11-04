@@ -54,6 +54,18 @@ class DefaultTheme(unittest.TestCase):
         self.assertLess(txt.index("Control Panel"), txt.index("ThemeManager"),
                         "colours must come before the visual-style switch")
 
+    def test_link_colors_follow_the_palette(self):
+        """.NET's LinkLabel draws in Internet Explorer's "Anchor Color", pure blue when unset: 1.6:1 on
+        the dark face, vMix's registration link unreadable. The theme writes the palette's own link
+        color (HotTrackingColor) there, for the default palette and for a custom one."""
+        txt = N.theme_reg_text()
+        self.assertIn(r"[HKEY_CURRENT_USER\Software\Microsoft\Internet Explorer\Settings]", txt)
+        self.assertIn('"Anchor Color"="48,150,250"', txt)
+        self.assertIn('"Anchor Color Visited"="48,150,250"', txt)
+        custom = N.theme_reg_text({"Window": "250 250 250", "HotTrackingColor": "0 102 204"})
+        self.assertIn('"Anchor Color"="0,102,204"', custom)
+        self.assertIn('"Anchor Color"="48,150,250"', N.theme_reg_text({"Window": "20 20 20"}))
+
     def test_crlf_line_endings(self):
         """.reg files are CRLF. regedit tolerates LF for simple cases, but mixed endings have
         bitten before, so assert every LF is preceded by a CR — no bare newlines."""

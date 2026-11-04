@@ -5378,6 +5378,9 @@ DEFAULT_THEME_COLORS = {
     "ButtonFace": "43 43 43", "ButtonHilight": "60 60 60", "ButtonLight": "50 50 50",
     "ButtonShadow": "30 30 30", "ButtonDkShadow": "16 16 16", "ButtonText": "224 224 224",
     "3DLight": "60 60 60", "3DDarkShadow": "20 20 20",
+    # hyperlinks (COLOR_HOTLIGHT: SysLink, and the IE link colors below). The value Neutron prefixes
+    # already had; stated here so the theme owns it.
+    "HotTrackingColor": "48 150 250",
 }
 
 
@@ -5390,6 +5393,14 @@ def theme_reg_text(colors=None):
            r"[HKEY_CURRENT_USER\Control Panel\Colors]"]
     for k in sorted(colors):
         out.append('"%s"="%s"' % (k, colors[k]))
+    # Links. .NET's LinkLabel (and anything else that asks for Internet Explorer's link colors) draws
+    # in IE's "Anchor Color", pure blue when unset -- 1.6:1 on this palette's face, so vMix's
+    # registration link was unreadable (2026-11-03). Links take the palette's own link color.
+    link = ",".join(colors.get("HotTrackingColor", DEFAULT_THEME_COLORS["HotTrackingColor"]).split())
+    out += ["",
+            r"[HKEY_CURRENT_USER\Software\Microsoft\Internet Explorer\Settings]",
+            '"Anchor Color"="%s"' % link,
+            '"Anchor Color Visited"="%s"' % link]
     out += ["",
             "; Wine's wine.inf turns its bundled Aero visual style on in every prefix, and",
             "; comctl32 v6 controls then paint from IT rather than the palette above.",
