@@ -10807,7 +10807,7 @@ DOTNET_REG = {
 
 
 def _read_lnk(path):
-    """A Windows shortcut (.lnk, [MS-SHLLINK]) as {target, relpath, args, workdir, icon, icon_index}, or None when the
+    """A Windows shortcut (.lnk, [MS-SHLLINK]) as {target, relpath, args, workdir, icon, icon_index, description}, or None when the
     file is not one. `target` is the Windows path in its LinkInfo, None when it has none; `relpath` is the target
     relative to the shortcut's folder."""
     try:
@@ -10817,7 +10817,7 @@ def _read_lnk(path):
             return None
         flags = struct.unpack_from("<I", d, 0x14)[0]
         out = {"target": None, "relpath": "", "args": "", "workdir": "", "icon": "",
-               "icon_index": struct.unpack_from("<i", d, 0x38)[0]}
+               "icon_index": struct.unpack_from("<i", d, 0x38)[0], "description": ""}
         pos = 0x4C
         if flags & 0x1:                                     # HasLinkTargetIDList
             pos += 2 + struct.unpack_from("<H", d, pos)[0]
@@ -10842,7 +10842,7 @@ def _read_lnk(path):
                 else:
                     out["target"] = ansi(base) + ansi(suffix)
             pos += size
-        for key, bit in (("name", 0x4), ("relpath", 0x8), ("workdir", 0x10), ("args", 0x20), ("icon", 0x40)):
+        for key, bit in (("description", 0x4), ("relpath", 0x8), ("workdir", 0x10), ("args", 0x20), ("icon", 0x40)):
             if flags & bit:
                 n = struct.unpack_from("<H", d, pos)[0]
                 w = 2 if flags & 0x80 else 1                # IsUnicode
@@ -10850,7 +10850,6 @@ def _read_lnk(path):
                 out[key] = d[pos + 2:pos + 2 + n * w].decode("utf-16-le" if w == 2 else "cp1252",
                                                              "replace").rstrip("\0")
                 pos += 2 + n * w
-        out.pop("name", None)
         return out
     except (OSError, struct.error):
         return None
@@ -10986,7 +10985,7 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
         ids.add(pid)
         out.append({"id": pid, "name": name, "exe": _win_path(prefix, exe), "args": lnk["args"],
                     "workdir": lnk["workdir"], "icon": lnk["icon"], "icon_index": lnk["icon_index"],
-                    "shortcut": _win_path(prefix, p)})
+                    "description": lnk.get("description", ""), "shortcut": _win_path(prefix, p)})
     return out
 
 
@@ -11138,6 +11137,41 @@ def _program_icon_png(prefix, prog):
     return png or (_pe_extract_icon_png(prog["path"]) if prog.get("path") else None)
 
 
+# A program's menu category (2026-11-04, the main session's call, his to override): one MAIN category by what the program
+# does, as the apps' entries have one (register_app_desktop_entries). Windows' Start menu has no categories, so the
+# programs Neutron is tested with are named here, and any other one is read from its shortcut's description, its name
+# and its exe; with nothing to go by it is a Utility. Audio, Video and 3DGraphics are the spec's own sub-categories of
+# AudioVideo and Graphics, listed with them.
+_PROGRAM_CATEGORIES_KNOWN = (
+    (("fl studio", "fl cloud plugins", "image-line"), "AudioVideo;Audio;"),
+    (("vsdc", "vmix", "filmora", "capcut"), "AudioVideo;Video;"),
+)
+_PROGRAM_CATEGORY_WORDS = (
+    (r"\b(3d|blender|cinema 4d|maya|zbrush|modell?er)\b", "Graphics;3DGraphics;"),
+    (r"\b(audio|music|daw|sound|synth\w*|sampler|recording studio)\b", "AudioVideo;Audio;"),
+    (r"\b(photo\w*|image (?:edit\w*|viewer)|paint\w*|draw\w*|illustrat\w*|raster|vector)\b", "Graphics;"),
+    (r"\b(video|movie|film|stream\w*|broadcast\w*|screen recorder|video capture)\b", "AudioVideo;Video;"),
+)
+
+
+def _program_categories(prefix, prog):
+    """The Categories value of a program's menu entry (see _PROGRAM_CATEGORIES_KNOWN)."""
+    exe = (prog.get("exe") or "").lower()
+    named = "%s %s" % ((prog.get("name") or "").lower(), exe)
+    for words, cats in _PROGRAM_CATEGORIES_KNOWN:
+        if any(w in named for w in words):
+            return cats
+    desc = prog.get("description")
+    if desc is None:                                        # recorded before descriptions were kept
+        lnk = _read_lnk(_prefix_unix_path(prefix, prog.get("shortcut") or "") or "")
+        desc = (lnk or {}).get("description", "")
+    text = " ".join((prog.get("name") or "", desc or "", exe.replace("\\", "/").rsplit("/", 1)[-1])).lower()
+    for pattern, cats in _PROGRAM_CATEGORY_WORDS:
+        if re.search(pattern, text):
+            return cats
+    return "Utility;"
+
+
 def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     """A menu entry and an icon for each program recorded in the prefix, made the way register_app_desktop_entries
     makes the apps' (the runtime pinned, an app_id per program and prefix), running `neutron programs launch`. A
@@ -11188,13 +11222,15 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                 "Exec=env %s %s %s neutron programs launch %s --prefix %s\n"
                 "Icon=%s\n"
                 "Terminal=false\n"
+                "Categories=%s\n"
                 "StartupWMClass=%s\n"
                 "StartupNotify=false\n"
                 % (disp_name, prog["name"],
                    desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
                    desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                    desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
-                   desktop_exec_arg(prefix), ident if have_icon else "collider", ident))
+                   desktop_exec_arg(prefix), ident if have_icon else "collider", _program_categories(prefix, prog),
+                   ident))
         desktop = os.path.join(APPS_DIR, entry_file)
         try:
             prev = ""

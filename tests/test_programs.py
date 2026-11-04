@@ -35,11 +35,12 @@ def _load_cli(env):
         return mod
 
 
-def make_lnk(target, args="", workdir="", icon="", icon_index=0, unicode=True, count_nul=False, idlist=True):
+def make_lnk(target, args="", workdir="", icon="", icon_index=0, unicode=True, count_nul=False, idlist=True,
+             description=""):
     """A shortcut as Windows' IShellLink writes it: a header, an ID list, a LinkInfo with the target, then the strings.
     `count_nul` counts each string's terminating NUL, as NSIS does (FL Studio's installer)."""
-    flags = (0x1 if idlist else 0) | 0x2 | (0x10 if workdir else 0) | (0x20 if args else 0) \
-        | (0x40 if icon else 0) | (0x80 if unicode else 0)
+    flags = (0x1 if idlist else 0) | 0x2 | (0x4 if description else 0) | (0x10 if workdir else 0) \
+        | (0x20 if args else 0) | (0x40 if icon else 0) | (0x80 if unicode else 0)
     header = struct.pack("<I16sIIQQQIiIHHII", 0x4C, b"\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0F", flags, 0x20,
                          0, 0, 0, 0, icon_index, 1, 0, 0, 0, 0)
     body = header
@@ -62,7 +63,7 @@ def make_lnk(target, args="", workdir="", icon="", icon_index=0, unicode=True, c
         extra = struct.pack("<II", base_u_off, suffix_u_off)
     size = hsize + len(tail)
     body += struct.pack("<IIIIIII", size, hsize, 1, vol_off, base_off, 0, suffix_off) + extra + tail
-    for s in (workdir, args, icon):
+    for s in (description, workdir, args, icon):
         if not s:
             continue
         s2 = s + ("\0" if count_nul else "")
@@ -124,7 +125,8 @@ class Programs(unittest.TestCase):
                           icon=r"C:\Program Files\X\x.exe", icon_index=2, count_nul=True)
         self.assertEqual(self.cli._read_lnk(p), {
             "target": r"C:\Program Files\X\x.exe", "relpath": "", "args": "/Reset",
-            "workdir": r"C:\Program Files\X", "icon": r"C:\Program Files\X\x.exe", "icon_index": 2})
+            "workdir": r"C:\Program Files\X", "icon": r"C:\Program Files\X\x.exe", "icon_index": 2,
+            "description": ""})
 
     def test_reads_an_ansi_shortcut(self):
         p = self.shortcut(self.start, "x", r"C:\Program Files\X\x.exe", args="-a", unicode=False, idlist=False)
@@ -269,6 +271,49 @@ class Programs(unittest.TestCase):
         self.assertIn("StartupWMClass=neutron-program-fl-studio-2026-adobe2026\n", body)
         # the prefix's menu entries name it, so `update` and `uninstall` find it as they find the apps'
         self.assertIn(os.path.realpath(self.prefix), self.cli.neutron_prefixes())
+
+    def test_menu_entries_have_one_main_category(self):
+        """Windows' Start menu has no categories; a Linux menu files an entry without one under "Other". Each program
+        gets one main category by what it does, as the apps' entries do (11-04)."""
+        self.install()
+        self.assertIn("Categories=AudioVideo;Audio;\n", self.entry("fl-studio-2026"))
+        self.assertIn("Categories=AudioVideo;Audio;\n", self.entry("fl-cloud-plugins"))
+        if shutil.which("desktop-file-validate"):
+            import subprocess
+            p = os.path.join(self.cli.APPS_DIR, "neutron-program-fl-studio-2026-adobe2026.desktop")
+            r = subprocess.run(["desktop-file-validate", p], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stdout)
+
+    def test_category_of_other_programs_from_their_shortcut(self):
+        cat = lambda **kw: self.cli._program_categories(self.prefix, dict({"exe": r"C:\Program Files\Q\q.exe",
+                                                                           "description": ""}, **kw))
+        self.assertEqual(cat(name="Filmora", exe=r"C:\Program Files\Wondershare\Filmora\filmora.exe"),
+                         "AudioVideo;Video;")
+        self.assertEqual(cat(name="Q", description="Edit and retouch your photos"), "Graphics;")
+        self.assertEqual(cat(name="Q Studio", description="Digital audio workstation"), "AudioVideo;Audio;")
+        self.assertEqual(cat(name="Q Live", description="Live streaming and recording"), "AudioVideo;Video;")
+        self.assertEqual(cat(name="Q", description="3D modeler"), "Graphics;3DGraphics;")
+        self.assertEqual(cat(name="Q Settings"), "Utility;")
+        self.assertEqual(cat(name="Q", description="Mount a disk image"), "Utility;")
+        self.assertEqual(cat(name="Q", description="Image editor"), "Graphics;")
+        # a record from before descriptions were kept: read from its shortcut
+        exe = r"C:\Program Files\Q\q.exe"
+        self.file(r"Program Files\Q\q.exe")
+        lnk = self.shortcut(self.start, "Q", exe, description="Paint and draw")
+        rec = {"name": "Q", "exe": exe, "shortcut": r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Q.lnk"}
+        self.assertTrue(os.path.isfile(lnk))
+        self.assertEqual(self.cli._program_categories(self.prefix, rec), "Graphics;")
+
+    def test_an_entry_written_without_a_category_gets_one(self):
+        self.install()
+        p = os.path.join(self.cli.APPS_DIR, "neutron-program-fl-studio-2026-adobe2026.desktop")
+        with open(p) as f:
+            old = f.read().replace("Categories=AudioVideo;Audio;\n", "")
+        with open(p, "w") as f:
+            f.write(old)
+        with mock.patch.object(self.cli, "refresh_desktop_caches", return_value={}):
+            self.cli.register_program_desktop_entries(self.prefix, "11.10-172")
+        self.assertIn("Categories=AudioVideo;Audio;\n", self.entry("fl-studio-2026"))
 
     def test_reinstall_keeps_the_id(self):
         self.install()
