@@ -104,6 +104,55 @@ class ProgramUrlSchemes(unittest.TestCase):
         self.install(writes=lambda: self.cavalry(user_reg=elsewhere))
         self.assertNotIn("MimeType=", self.entry("cavalry"))
 
+    def test_an_unquoted_command_with_spaces_starts_its_exe(self):
+        """Ableton Live 12's installer (InstallHelper --register, 11-05 lab PgI-ab1) writes the ableton: command without
+        quotes around an exe path with spaces. Windows' CreateProcess tries the space-delimited prefixes of such a command
+        as the program, so it starts Live, and Live's browser sign-in comes back on ableton:. A command for an exe that
+        only shares the start of the path is not the program's."""
+        live = r"C:\ProgramData\Ableton\Live 12 Trial\Program\Ableton Live 12 Trial.exe"
+        unquoted = CAVALRY_USER_REG.replace(r'\"C:\\Program Files\\Cavalry\\Cavalry.exe\" \"%1\"',
+                                            live.replace("\\", "\\\\") + r' \"%1\"')
+        self.assertIn(r'@="C:\\ProgramData\\Ableton\\Live 12 Trial\\Program\\Ableton Live 12 Trial.exe \"%1\""', unquoted)
+        classes = {"cavalry": {"URL Protocol": ""},
+                   "cavalry\\shell\\open\\command": {"": live + ' "%1"'}}
+        self.assertEqual(self.cli._program_url_schemes(classes, {"exe": live}), ["cavalry"])
+        classes["cavalry\\shell\\open\\command"][""] = live
+        self.assertEqual(self.cli._program_url_schemes(classes, {"exe": live}), ["cavalry"])
+        classes["cavalry\\shell\\open\\command"][""] = live[:-4] + " Helper.exe \"%1\""
+        self.assertEqual(self.cli._program_url_schemes(classes, {"exe": live}), [])
+        classes["cavalry\\shell\\open\\command"][""] = r"C:\ProgramData\Ableton\Live 12 Trial\Program\Ableton.exe"
+        self.assertEqual(self.cli._program_url_schemes(classes, {"exe": live}), [])
+        # Through `programs install`: the program at that path gets the scheme on its menu entry.
+        def writes():
+            self.file(live[3:])
+            self.shortcut(os.path.join(self.dc, "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"),
+                          "Ableton Live 12 Trial", live)
+            with open(os.path.join(self.prefix, "user.reg"), "w") as f:
+                f.write(unquoted)
+        rc, out = self.install(writes=writes)
+        self.assertEqual(rc, self.cli.EX_OK)
+        self.assertIn("MimeType=x-scheme-handler/cavalry;\n", self.entry("ableton-live-12-trial"))
+
+    def test_url_protocol_stored_as_an_empty_hex_value_counts(self):
+        """Ableton Live 12's installer writes "URL Protocol" empty with no terminator in HKLM; Wine saves it as `hex(1):`
+        (11-05 lab, PgI-ab2/system.reg). The value is there, so the scheme is a URL protocol, as on Windows."""
+        live = r"C:\ProgramData\Ableton\Live 12 Trial\Program\Ableton Live 12 Trial.exe"
+        esc = live.replace("\\", "\\\\")
+        system = ('[Software\\\\Classes\\\\ableton] 1\n@="URL:Live Protocol"\n"URL Protocol"=hex(1):\n\n'
+                  '[Software\\\\Classes\\\\ableton\\\\Shell\\\\open\\\\command] 1\n'
+                  '@="' + esc + ' \\"%1\\""\n')
+
+        def writes():
+            self.file(live[3:])
+            self.shortcut(os.path.join(self.dc, "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"),
+                          "Ableton Live 12 Trial", live)
+            with open(os.path.join(self.prefix, "system.reg"), "w") as f:
+                f.write("WINE REGISTRY Version 2\n\n" + system)
+        rc, out = self.install(writes=writes)
+        self.assertEqual(rc, self.cli.EX_OK)
+        self.assertEqual(self.cli._reg_classes(self.prefix)["ableton"].get("URL Protocol"), "")
+        self.assertIn("MimeType=x-scheme-handler/ableton;\n", self.entry("ableton-live-12-trial"))
+
     def test_web_and_mail_links_are_never_claimed(self):
         """A Windows browser in a prefix registers http/https/mailto; the desktop's own programs answer those."""
         reg = CAVALRY_USER_REG

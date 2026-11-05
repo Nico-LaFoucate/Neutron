@@ -8206,6 +8206,10 @@ def _reg_classes(prefix):
             vals = out.setdefault(head[len(root):].partition("]")[0].replace("\\\\", "\\").lower(), {})
             for n, v in re.findall(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"', body, re.M):
                 vals[_reg_unescape(n)] = _reg_unescape(v)
+            # A named value that is not a plain string still exists, as "" here: what counts for "URL Protocol" is
+            # that it is there. Ableton Live writes it empty with no terminator, which Wine saves as `hex(1):`.
+            for n in re.findall(r'^"((?:[^"\\]|\\.)*)"=(?:hex(?:\([0-9a-f]+\))?|dword|str\(\d+\)):', body, re.M):
+                vals.setdefault(_reg_unescape(n), "")
             for v in re.findall(r'^@="((?:[^"\\]|\\.)*)"', body, re.M):
                 vals[""] = _reg_unescape(v)
     return out
@@ -11211,6 +11215,15 @@ def _program_url_schemes(classes, prog):
         target = (m.group(1) or m.group(2)) if m else ""
         if exe and target.replace("/", "\\").lower() == exe:
             out.append(key)
+        # An UNQUOTED command whose exe path has spaces: Ableton Live's installer registers
+        # `C:\ProgramData\Ableton\Live 12 Trial\Program\Ableton Live 12 Trial.exe "%1"` for ableton:, the scheme its
+        # browser sign-in comes back on. Windows' CreateProcess takes the space-delimited prefixes of an unquoted command
+        # in turn as the program, so the command starts this exe when the exe's whole path is its start (11-05 lab: Wine's
+        # `start ableton://...` did start it and the running Live took the link).
+        elif exe and " " in exe and not cmd.startswith('"'):
+            low = cmd.replace("/", "\\").lower()
+            if low.startswith(exe) and (len(low) == len(exe) or low[len(exe)].isspace()):
+                out.append(key)
     return sorted(out)
 
 
