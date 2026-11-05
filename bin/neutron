@@ -10522,6 +10522,13 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
     log_path = os.path.join(NEUTRON_LOGS_DIR, "%s-install-%s-%s.log" % (kind, stem, time.strftime("%Y%m%d-%H%M%S")))
     cmd = [wine, "msiexec", "/i", path] if path.lower().endswith(".msi") else [wine, path]
+    msi_log = None
+    if path.lower().endswith(".msi"):
+        # Windows Installer's own verbose log: which action failed and what its custom actions reported. Without it a
+        # failed MSI leaves only an exit code (Topaz Photo, 2026-11-05: 1603, seen as 67, and the log named the failing
+        # custom action). Wine does not write the log a package asks for with its MsiLogging property.
+        msi_log = log_path[:-len(".log")] + "-msi.log"
+        cmd += ["/l*v", "Z:" + msi_log.replace("/", "\\")]
     if not args.json:
         print("[neutron] Running %s. Follow the installer's window; this waits until it finishes."
               % os.path.basename(path), file=sys.stderr)
@@ -10532,8 +10539,10 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     # Installers often hand the work to a later stage (msiexec, a bootstrapper's copy in %TEMP%) and exit.
     if not _wait_installer_stages(prefix, before, path):
         log("installer: a stage of %s was still running after an hour; not waiting for it" % os.path.basename(path))
-    return {"ok": rc == 0, "exit_code": rc, "log": log_path,
-            **({} if rc == 0 else {"reason": "the installer exited with code %d (log: %s)" % (rc, log_path)})}
+    if msi_log and not os.path.exists(msi_log):
+        msi_log = None
+    return {"ok": rc == 0, "exit_code": rc, "log": log_path, **({"msi_log": msi_log} if msi_log else {}),
+            **({} if rc == 0 else {"reason": "the installer exited with code %d (log: %s)" % (rc, msi_log or log_path)})}
 
 
 def cmd_plugins_install(args):
@@ -11632,7 +11641,7 @@ def cmd_programs_install(args):
     entries = register_program_desktop_entries(prefix)
     names = [f["name"] for f in found]
     out = {"ok": bool(found), "prefix": prefix, "file": path, "programs": found, "entries": entries,
-           "exit_code": r.get("exit_code"), "log": r.get("log")}
+           "exit_code": r.get("exit_code"), "log": r.get("log"), **({"msi_log": r["msi_log"]} if r.get("msi_log") else {})}
     if not found:
         out["reason"] = r.get("reason") or (
             "the installer finished without putting a program in the Start menu, so there is nothing to add to the "
