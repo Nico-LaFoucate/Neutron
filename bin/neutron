@@ -11145,6 +11145,7 @@ def _program_icon_png(prefix, prog):
 _PROGRAM_CATEGORIES_KNOWN = (
     (("fl studio", "fl cloud plugins", "image-line"), "AudioVideo;Audio;"),
     (("vsdc", "vmix", "filmora", "capcut"), "AudioVideo;Video;"),
+    (("cavalry",), "Graphics;2DGraphics;"),                 # 2D motion design, filed with Animate
 )
 _PROGRAM_CATEGORY_WORDS = (
     (r"\b(3d|blender|cinema 4d|maya|zbrush|modell?er)\b", "Graphics;3DGraphics;"),
@@ -11172,10 +11173,43 @@ def _program_categories(prefix, prog):
     return "Utility;"
 
 
+# A program's URL schemes (2026-11-05, Cavalry 2.8): a sign-in that finishes in the browser comes back as a link in the
+# program's own scheme. Cavalry opens Canva's sign-in in the default browser; Canva ends on a page that opens
+# cavalry://auth/callback?code=...&state=... On Windows the browser hands that link to the command registered under
+# Classes\<scheme>\shell\open\command (`"...\Cavalry.exe" "%1"`); the new Cavalry.exe passes it to the running one over a
+# named pipe and exits, and the running one finishes the sign-in. A Linux browser asks the desktop for the handler of
+# x-scheme-handler/<scheme>, so the program's menu entry says it handles each scheme registered to its exe, and takes the
+# link as %u: `programs launch` runs the exe with it in the prefix, as Windows' registered command does. Without this the
+# browser has no handler and the sign-in never comes back (lab: no handler for x-scheme-handler/cavalry before).
+# Schemes a desktop's own programs answer for are never claimed: a Windows browser or mail client in a prefix would
+# otherwise list itself for every web link and mail address on the desktop.
+_URL_SCHEMES_NEVER_CLAIMED = {"http", "https", "ftp", "ftps", "sftp", "file", "mailto", "news", "nntp", "snews",
+                              "telnet", "ssh", "data", "javascript", "about", "blob", "irc", "ircs", "tel", "sms",
+                              "callto", "webcal", "ldap", "smb", "nfs", "magnet", "steam", "geo"}
+
+
+def _program_url_schemes(classes, prog):
+    """The URL schemes registered (Classes\\<scheme> with a "URL Protocol" value; HKCU over HKLM, as on Windows) whose
+    open command starts this program's exe, lowercased and sorted. `classes` is _reg_classes(prefix)."""
+    exe = (prog.get("exe") or "").replace("/", "\\").lower()
+    out = []
+    for key, vals in classes.items():
+        if "\\" in key or "URL Protocol" not in vals or key in _URL_SCHEMES_NEVER_CLAIMED \
+                or key.startswith("ms-") or not re.fullmatch(r"[a-z][a-z0-9+.-]*", key):
+            continue
+        cmd = classes.get(key + "\\shell\\open\\command", {}).get("", "").strip()
+        m = re.match(r'"([^"]+)"|(\S+)', cmd)
+        target = (m.group(1) or m.group(2)) if m else ""
+        if exe and target.replace("/", "\\").lower() == exe:
+            out.append(key)
+    return sorted(out)
+
+
 def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     """A menu entry and an icon for each program recorded in the prefix, made the way register_app_desktop_entries
     makes the apps' (the runtime pinned, an app_id per program and prefix), running `neutron programs launch`. A
-    program whose exe is gone was uninstalled: its record and its entry go. Returns [{program, name, file, icon}]."""
+    program whose exe is gone was uninstalled: its record and its entry go. Returns [{program, name, file, icon, mime}],
+    `mime` being the x-scheme-handler types of its URL schemes (_program_url_schemes)."""
     pinned_version = pinned_version or _menu_runtime_version()
     slug = _prefix_slug(prefix)
     icon_dir = os.path.join(DATA_HOME, "icons", "hicolor", "256x256", "apps")
@@ -11184,12 +11218,17 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     os.makedirs(icon_dir, exist_ok=True)
     recorded = _load_programs(prefix)
     keep, written, changed = [], [], False
+    classes, schemes_taken = _reg_classes(prefix), set()
     for prog in recorded:
         now = _program_now(prefix, prog)
         if not now["path"]:
             continue
         keep.append(prog)
         ident = "neutron-program-%s-%s" % (prog["id"], slug)
+        # Its URL schemes, each on the first entry for its exe (CapCut has two entries for one exe).
+        schemes = [s for s in _program_url_schemes(classes, now) if s not in schemes_taken]
+        schemes_taken.update(schemes)
+        mimes = ["x-scheme-handler/" + s for s in schemes]
         icon_path = os.path.join(icon_dir, ident + ".png")
         stamp_path = os.path.join(stamp_dir, ident + ".v")
         try:
@@ -11219,18 +11258,20 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                 "Type=Application\n"
                 "Name=%s\n"
                 "Comment=%s via Neutron\n"
-                "Exec=env %s %s %s neutron programs launch %s --prefix %s\n"
+                "Exec=env %s %s %s neutron programs launch %s --prefix %s%s\n"
                 "Icon=%s\n"
                 "Terminal=false\n"
                 "Categories=%s\n"
+                "%s"
                 "StartupWMClass=%s\n"
                 "StartupNotify=false\n"
                 % (disp_name, prog["name"],
                    desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
                    desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                    desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
-                   desktop_exec_arg(prefix), ident if have_icon else "collider", _program_categories(prefix, prog),
-                   ident))
+                   desktop_exec_arg(prefix), " %u" if mimes else "", ident if have_icon else "collider",
+                   _program_categories(prefix, prog),
+                   ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "", ident))
         desktop = os.path.join(APPS_DIR, entry_file)
         try:
             prev = ""
@@ -11242,9 +11283,15 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                     f.write(body)
                 os.chmod(desktop, 0o755)
                 changed = True
-            written.append({"program": prog["id"], "name": prog["name"], "file": entry_file, "icon": have_icon})
+            written.append({"program": prog["id"], "name": prog["name"], "file": entry_file, "icon": have_icon,
+                            "mime": mimes})
         except OSError as e:
             log("desktop entry: %s failed: %s" % (prog["name"], e))
+    # The default handler of each URL scheme, where no live entry is the default already (a user's own choice, or the
+    # same program in another prefix, stays). The rule of the apps' file types: repair_mime_defaults.
+    if any(w["mime"] for w in written):
+        repair_mime_defaults(APPS_DIR, [{"app": "program-" + w["program"], "file": w["file"], "mime": w["mime"]}
+                                        for w in written if w["mime"]])
     # Entries for this prefix's programs that are no longer recorded (uninstalled) are ours to remove.
     want = os.path.realpath(prefix)
     live = {w["file"] for w in written}
@@ -11655,13 +11702,48 @@ def _program_launch_profile(args, prefix, name):
             "dxvk_conf": PROGRAMS_DXVK_CONF, "overrides": PROGRAMS_DLL_OVERRIDES, "env": {}, "nvapi": True}
 
 
+def _url_scheme(arg):
+    """The scheme of a link (`cavalry` for cavalry://auth/callback?...), lowercased; None for a path. One letter
+    before the colon is a drive (C:\\x), not a scheme."""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]+):", arg or "")
+    return m.group(1).lower() if m else None
+
+
+def _link_prefix(prefix, name, scheme):
+    """(prefix, program id) that a `scheme:` link for program `name` goes to. On Windows the one registered command
+    reaches the RUNNING program (a sign-in's callback must reach the copy that started the sign-in). A desktop has one
+    default handler per scheme, which names one prefix; with the program in two prefixes, the link goes to the one
+    where a program with the same exe and that scheme registered is running. Else this prefix, as asked."""
+    here = _find_program(prefix, name)
+    if not here or here["id"] in _program_pids(prefix):
+        return prefix, name
+    exe = here["exe"].lower()
+    for other in neutron_prefixes():
+        if os.path.realpath(other) == os.path.realpath(prefix):
+            continue
+        mine = [p for p in (_program_now(other, p) for p in _load_programs(other)) if p["exe"].lower() == exe]
+        if not mine or scheme not in _program_url_schemes(_reg_classes(other), mine[0]):
+            continue
+        running = _program_pids(other)
+        hit = next((p for p in mine if p["id"] in running), None)
+        if hit:
+            log("%s link: %s is running in %s, not in %s -- handing it the link" % (scheme, hit["name"], other, prefix))
+            return other, hit["id"]
+    return prefix, name
+
+
 def cmd_programs_launch(args):
     """`neutron programs launch PROGRAM`: start a recorded program. cmd_launch does the launching, exactly as it
-    launches an app, from the profile built here. `neutron launch program-<id>` (what Collider runs) is the same."""
+    launches an app, from the profile built here. `neutron launch program-<id>` (what Collider runs) is the same.
+    A link in one of its URL schemes (its menu entry's %u) is passed on as Windows' registered command passes it
+    (`"...\\Cavalry.exe" "%1"`): the program, already running, takes it over from the new copy."""
     prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
     if not prefix:
         die({"launched": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
             EX_BADPREFIX, args.json)
+    scheme = _url_scheme(getattr(args, "project_file", None))
+    if scheme:
+        prefix, args.name = _link_prefix(prefix, args.name, scheme)
     args.program_profile = _program_launch_profile(args, prefix, args.name)
     return cmd_launch(args)
 
