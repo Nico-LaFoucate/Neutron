@@ -2264,26 +2264,268 @@ def reg_set(wine, prefix, key, name, vtype, data):
         log(f"reg set {key}\\{name} failed (non-fatal): {e}")
 
 
-def wineserver_wait(wine, prefix, timeout=240):
-    """Block until the prefix's wineserver quiesces, so pending registry/file
-    writes are flushed to disk. wineboot/reg.exe detach work onto the server and
-    return early; without this the .reg files aren't updated yet. Best-effort."""
-    srv = os.path.join(os.path.dirname(wine), "wineserver")
-    if not os.path.isfile(srv):
-        srv = shutil.which("wineserver") or "wineserver"
+# --- Neutron's own work in a prefix, and the registry reaching disk -----------------------------------------------
+#
+# `wineserver -w` waits for EVERY process in the prefix to exit. A prefix whose programs set up background helpers never
+# gets there: Wondershare's NativePushService (Filmora) is an auto-start service that starts WsToastNotification as the
+# user at every session start, Microsoft Edge Update's delayed auto-start service leaves `MicrosoftEdgeUpdate.exe /c`
+# behind 120 s in, and neither exits. Every wait ran out its 240 s, and `prefix provision` took 4-9 min instead of
+# ~30 s (lab, 2026-11-06: runtime 182 5 of 5 runs, 183rc 4 of 5). Those waits wanted two things, kept apart here:
+#
+#  1. The work Neutron started has finished: the process it ran AND everything that process started (an installer's
+#     later stages, msiexec's custom-action servers). run_wine_work() tags the work: Wine starts
+#     every process with its creator's Unix environment (ntdll/unix/process.c spawn_process: fork, then execv), so
+#     NEUTRON_WINE_ROLE set on the command is carried by exactly what it started, and the wait is for those. The
+#     session itself (wineboot --init, services.exe, explorer.exe /desktop) is started by whichever process starts the
+#     session, and every auto-start service, delayed service and their children descend from it: so run_wine_work()
+#     first starts or joins the session from a process of its own (_SessionHold), and what the session starts by
+#     itself carries "session", never the work's tag. The helpers are known by what started them, not by name.
+#
+#  2. The registry has reached system.reg/user.reg, for the steps that read those files. wineserver keeps the registry
+#     in memory and writes it when it exits and every 30 s while it runs (the branches changed since the last save;
+#     server/registry.c save_period, periodic_save). RegFlushKey writes nothing (Wine's flush_key request is a no-op),
+#     and nothing else asks the server to save. registry_to_disk() waits for whichever comes first: the server's exit,
+#     or a periodic save after the work. Neither wait closes a program to get there; teardown alone does that.
+
+WINE_ROLE_VAR = "NEUTRON_WINE_ROLE"
+WINE_SESSION_ROLE = "session"
+# wineserver's periodic registry save (server/registry.c: save_period = 30 s).
+REGISTRY_SAVE_PERIOD = 30
+# A session nobody keeps up has ended by this long after its last program exited: the server waits its 3 s persistence,
+# then signals Wine's own system processes (services.exe, explorer.exe ...) to exit and kills what is left 2 s later,
+# and exits with them (server/process.c server_shutdown_timeout), writing the registry. A server still running after
+# this is kept up by a program that is still running.
+SESSION_END_GRACE = 6
+# Per prefix, the processes that were running when its session was found kept up: [(pid, start time)]. While every one
+# of them still runs, the one keeping it up does too, and a later wait need not give the session its grace again.
+_SESSION_KEPT_BY = {}
+
+
+def _proc_env_var(pid, name):
+    """The value of `name` in the environment a process was started with, or None."""
+    want = name.encode() + b"="
     try:
-        env = dict(os.environ)
-        env["WINEPREFIX"] = prefix
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            for entry in f.read().split(b"\0"):
+                if entry.startswith(want):
+                    return entry[len(want):].decode("utf-8", "replace")
+    except OSError:
+        pass
+    return None
+
+
+def _role_procs(prefix, role):
+    """Live processes of the prefix started under NEUTRON_WINE_ROLE=role: [(pid, comm)]."""
+    return [(pid, comm) for pid, comm, _is_app in _prefix_procs(prefix) if _proc_env_var(pid, WINE_ROLE_VAR) == role]
+
+
+class _SessionHold:
+    """Start or join the prefix's wine session from a process of Neutron's own, and keep the session up until close().
+
+    `wine cmd.exe /c "echo.>READY& set /p _="`: cmd runs only once the session is up (a process's start waits for
+    wineboot --init), writes READY, then waits for a line on its stdin; close() ends that stdin and cmd exits by itself.
+    It runs with the work's environment (the Mono/Gecko suppression of provision's wineboot, a prefix update's dialog
+    setting) because the session's first process is the one that runs a pending prefix update. Its output goes to
+    `logf`, the work's own file (never a pipe: the session's processes inherit it and outlive cmd), so a Wine that
+    cannot start leaves its last words where the work's would have been."""
+
+    def __init__(self, wine, prefix, env, timeout, logf=None):
+        self.proc, self.ready = None, False
+        name = "neutron-session-%d-%d.ready" % (os.getpid(), int(time.time() * 1000) % 10 ** 9)
+        self.path = os.path.join(prefix, "drive_c", "windows", "temp", name)
+        out = logf if logf is not None else subprocess.DEVNULL
+        try:
+            self.proc = subprocess.Popen(
+                [wine, "cmd.exe", "/c", "echo.>C:\\windows\\temp\\%s& set /p _=" % name],
+                env={**env, WINE_ROLE_VAR: WINE_SESSION_ROLE}, stdin=subprocess.PIPE, stdout=out, stderr=out,
+                cwd=prefix if os.path.isdir(prefix) else None)
+        except OSError as e:
+            log("session holder could not start (%s); running the work without it" % e)
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.proc.poll() is None:
+            if os.path.exists(self.path):
+                self.ready = True
+                return
+            time.sleep(0.1)
+        if self.proc.poll() is not None:
+            log("session holder exited with %s before the session was up; running the work without it"
+                   % self.proc.returncode)
+        else:
+            log("session holder: the session was not up after %ds; running the work anyway" % timeout)
+
+    def close(self, timeout=30):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                log("session holder %d did not exit after its input closed; stopping it" % self.proc.pid)
+                self.proc.kill()
+                self.proc.wait()
+            self.proc = None
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+
+def run_wine_work(cmd, wine, prefix, env, timeout, wait_timeout=240, logf=None, **kw):
+    """Run `cmd` (a wine command line) in the prefix as Neutron's own work and wait until it and every process it
+    started have exited, but not for what the prefix's session starts by itself (see the section comment).
+
+    Returns subprocess.run's CompletedProcess and raises subprocess.TimeoutExpired as it does (`timeout` is the
+    command's). `wait_timeout` caps the wait for what it started. `logf`: a file for its output (default: discarded);
+    other keywords go to subprocess.run."""
+    tag = "work-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9)
+    out = logf if logf is not None else subprocess.DEVNULL
+    hold = _SessionHold(wine, prefix, env, timeout, logf)
+    try:
+        r = subprocess.run(cmd, env={**env, WINE_ROLE_VAR: tag}, stdout=kw.pop("stdout", out),
+                           stderr=kw.pop("stderr", out), timeout=timeout, **kw)
+    finally:
+        hold.close()
+    deadline = time.time() + wait_timeout
+    while True:
+        left = _role_procs(prefix, tag)
+        if not left:
+            break
+        if time.time() >= deadline:
+            log("%s: %s still running after %ds; not waiting for it"
+                   % (os.path.basename(str(cmd[1] if len(cmd) > 1 else cmd[0])),
+                      ", ".join(sorted({c for _p, c in left})), wait_timeout))
+            break
+        time.sleep(0.25)
+    return r
+
+
+class _ServerExit:
+    """`wineserver -w` as a background client: Wine's own way to learn that the prefix's server has exited (it finds
+    the server by the prefix's socket, whatever spelling of the path started it). exited() polls it; close() ends the
+    client (only the client: the server is not touched)."""
+
+    def __init__(self, wine, prefix):
+        srv = os.path.join(os.path.dirname(wine), "wineserver")
+        if not os.path.isfile(srv):
+            srv = shutil.which("wineserver") or "wineserver"
+        env = {**os.environ, "WINEPREFIX": prefix}
         env.setdefault("DISPLAY", ":0")
-        subprocess.run([srv, "-w"], env=env, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=timeout)
+        try:
+            self.proc = subprocess.Popen([srv, "-w"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log("wineserver -w failed (non-fatal): %s" % e)
+            self.proc = None
+
+    def exited(self):
+        return self.proc is None or self.proc.poll() is not None
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def _proc_start(pid):
+    """A process's start time (clock ticks since boot), which tells a pid apart from a later process given the same
+    pid; None when it is gone (or exited and not yet reaped)."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            st = f.read().rsplit(")", 1)[1].split()
+        return None if st[0] == "Z" else int(st[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _session_kept_up(prefix, since, grace=None):
+    """Whether the prefix's live wine session is kept up by programs Neutron did not start, once Neutron's own work
+    there ended at `since`. True when the processes that kept it up the last time all still run, or when the server is
+    still running SESSION_END_GRACE after `since` (callers check the server first) with a program other than Wine's
+    own system processes running. Records who was running."""
+    key = os.path.realpath(prefix)
+    kept = _SESSION_KEPT_BY.get(key)
+    if kept and all(_proc_start(pid) == st for pid, st in kept):
         return True
-    except subprocess.TimeoutExpired:
-        log(f"wineserver -w: still running after {timeout}s; registry files may lag")
+    if time.time() < since + (SESSION_END_GRACE if grace is None else grace):
         return False
-    except Exception as e:
-        log(f"wineserver -w failed (non-fatal): {e}")
+    procs = [x for x in _prefix_procs(prefix) if x[1] != "wineserver"]   # the server, and our `wineserver -w`
+    names = sorted({c for _p, c, is_app in procs if is_app})
+    if not names:
+        # Only Wine's own system processes left: the session is ending, just slowly (a loaded machine: 6.7 s in the
+        # lab, 2026-11-06). Let it end, as before.
         return False
+    _SESSION_KEPT_BY[key] = [(pid, _proc_start(pid)) for pid, _c, _a in procs]
+    log("the wine session stays up for %s, which this step did not start; not waiting for it to end (the server "
+        "writes the registry to disk every 30 s while it runs)" % ", ".join(names))
+    return True
+
+
+def wineserver_wait(wine, prefix, timeout=240):
+    """After Neutron's work in the prefix, let the session end as `wineserver -w` waited for it -- unless programs
+    Neutron did not start keep it up (a program's background helpers, an app the user has open): then stop waiting
+    once a session nobody keeps up would have ended (SESSION_END_GRACE), instead of sitting out `timeout`.
+
+    True when the server exited, False when the session stays up or after `timeout`. Ending the session also writes
+    the registry to disk; a step that reads system.reg/user.reg uses registry_to_disk(), which covers both cases."""
+    start, srv = time.time(), _ServerExit(wine, prefix)
+    try:
+        while True:
+            if srv.exited():
+                _SESSION_KEPT_BY.pop(os.path.realpath(prefix), None)
+                return True
+            if _session_kept_up(prefix, start):
+                return False
+            if time.time() >= start + timeout:
+                log(f"wineserver -w: still running after {timeout}s; registry files may lag")
+                return False
+            time.sleep(0.25)
+    finally:
+        srv.close()
+
+
+def registry_to_disk(wine, prefix, since=None, timeout=REGISTRY_SAVE_PERIOD + 20):
+    """Wait until every registry write made before `since` (default: now) is in the prefix's .reg files, for a step
+    that reads system.reg/user.reg. Returns "exited" (the server saved it as it exited), "saved" (the session stays up
+    and a periodic save ran after `since`) or None (timed out).
+
+    A session that is ending gets to end, as before. One that programs keep up is never ended: the server writes every
+    changed branch at each periodic save, in one pass, so once a .reg file is newer than `since` -- or a whole save
+    period has passed -- every write before `since` is on disk."""
+    since = time.time() if since is None else since
+    start, srv = time.time(), _ServerExit(wine, prefix)
+    files = [os.path.join(prefix, n) for n in ("system.reg", "user.reg", "userdef.reg")]
+
+    def newest():
+        m = 0.0
+        for f in files:
+            try:
+                m = max(m, os.stat(f).st_mtime)
+            except OSError:
+                pass
+        return m
+
+    try:
+        while True:
+            if srv.exited():
+                _SESSION_KEPT_BY.pop(os.path.realpath(prefix), None)
+                return "exited"
+            now = time.time()
+            if _session_kept_up(prefix, max(start, since)) and (newest() >= since
+                                                                 or now >= since + REGISTRY_SAVE_PERIOD + 3):
+                return "saved"
+            if now >= start + timeout:
+                log("registry: not on disk %ds after the work; system.reg/user.reg may lag" % timeout)
+                return None
+            time.sleep(0.25)
+    finally:
+        srv.close()
 
 
 def resolve_webview2():
@@ -2617,10 +2859,9 @@ def install_mono_gecko(wine, prefix):
                 # this is the install path, never the launch path.
                 env.pop("WINEDLLOVERRIDES", None)
                 winpath = "z:" + msi.replace("/", "\\")
-                subprocess.run([wine, "msiexec", "/i", winpath, "/qn"],
-                               env=env, cwd=_program_dir(msi), stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=240)
-                wineserver_wait(wine, prefix)
+                run_wine_work([wine, "msiexec", "/i", winpath, "/qn"], wine, prefix, env, timeout=240,
+                              cwd=_program_dir(msi))
+                registry_to_disk(wine, prefix)   # judged from system.reg just below
                 res["mono"] = {"version": mono_ver,
                                "status": "installed" if _ms_installed(prefix, "Wine Mono Windows Support")
                                else "ran"}
@@ -2653,9 +2894,8 @@ def register_mshtml(wine, prefix):
            "WINEDLLOVERRIDES": "winemenubuilder.exe=d"}   # mshtml itself must be ENABLED here
     env.setdefault("DISPLAY", ":0")
     try:
-        subprocess.run([wine, "regsvr32", "/s", "mshtml.dll"], env=env, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=120)
-        wineserver_wait(wine, prefix)   # the registry reaches system.reg when wineserver exits
+        run_wine_work([wine, "regsvr32", "/s", "mshtml.dll"], wine, prefix, env, timeout=120)
+        registry_to_disk(wine, prefix)   # judged from system.reg just below
     except Exception as e:
         return {"status": "error", "ok": False, "detail": str(e)}
     ok = bool(_mshtml_protocols_registered(prefix))
@@ -4015,9 +4255,10 @@ def repair_prefix_fonts(wine, prefix):
     # and only writes system.reg when it shuts down. The first version of this function re-read
     # the file inside that window and reported "Adobe Clean not registered -- Photoshop's menu
     # bar will be blank" right after a repair that had just registered it (throwaway prefix,
-    # 2026-09-13). Only system processes can be alive here (an app makes the caller refuse), so
-    # the server exits on its own; the timeout is a safety net, not an expected path.
-    settled = wineserver_wait(wine, prefix, timeout=30)
+    # 2026-09-13). No Adobe app is open here (an app makes the caller refuse), but a program's
+    # background helper can keep the session up; then the server's periodic save, within 30 s,
+    # is what puts the registration on disk (registry_to_disk).
+    settled = registry_to_disk(wine, prefix)
     if not settled:
         steps.append({"step": "registry_flush", "ok": False,
                       "detail": "a wine session is still live in this prefix, so system.reg "
@@ -5731,8 +5972,7 @@ def _run_ms_installer(wine, prefix, key, args=("/q",)):
     env.setdefault("DISPLAY", ":0")
     env.pop("WINEDLLOVERRIDES", None)
     try:
-        r = subprocess.run([wine, exe, *args], env=env, cwd=_program_dir(exe), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=600)
+        r = run_wine_work([wine, exe, *args], wine, prefix, env, timeout=600, cwd=_program_dir(exe))
         wineserver_wait(wine, prefix)
     finally:
         try:
@@ -6072,10 +6312,20 @@ def cmd_prefix_provision(args):
         # descriptor and outlive it, so a pipe would hold run() open until the timeout.
         os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
         wineboot_log = os.path.join(NEUTRON_LOGS_DIR, "wineboot-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+        # wineboot's work ends with its own process: it waits for each of the update's rundll32 steps and runs the
+        # RunOnce entries synchronously (programs/wineboot/wineboot.c update_wineprefix, ProcessRunKeys(RunOnce, ...,
+        # TRUE)). So no session holder here, and the session starts exactly as it always did: with a holder first
+        # (cmd.exe), the session-start update's own steps stalled for 20-60 s in 5 of 7 lab runs against 4 of 12 without
+        # (2026-11-06). Then let the session end as before -- unless the prefix's own services keep it up
+        # (wineserver_wait). A new prefix's system.reg is first written when the server saves, and the check below
+        # reads it.
         with open(wineboot_log, "wb") as wl:
             wineboot_rc = subprocess.run([wine, "wineboot", "-u", "-r"], env=env,
                                          stdout=wl, stderr=wl, timeout=240).returncode
-        wineserver_wait(wine, prefix)   # wineboot detaches; wait so system.reg lands
+        if fresh:
+            registry_to_disk(wine, prefix)
+        else:
+            wineserver_wait(wine, prefix)
     except Exception as e:
         wineboot_error = str(e)
         log(f"wineboot failed: {e}")
@@ -6088,7 +6338,7 @@ def cmd_prefix_provision(args):
     # with Wine's own last words.
     if not os.path.isfile(sysreg) and wineboot_error:
         # a slow first boot that ran past the timeout may still be writing: let the wineserver finish first
-        wineserver_wait(wine, prefix)
+        registry_to_disk(wine, prefix, timeout=240)
         steps[-1]["ok"] = os.path.isfile(sysreg)
     if not os.path.isfile(sysreg):
         tail = []
@@ -6388,7 +6638,9 @@ def cmd_prefix_provision(args):
     event(args, event="progress", stage="mshtml", pct=92, msg="registering Wine's browser engine")
     steps.append({"step": "mshtml_register", **register_mshtml(wine, prefix)})
 
-    wineserver_wait(wine, prefix)   # flush the reg.exe writes to user.reg on disk
+    # Let the session end, which writes the reg.exe writes to user.reg on disk. A session that a program's background
+    # helpers keep up is left up: the server's periodic save puts them on disk within 30 s (wineserver_wait).
+    wineserver_wait(wine, prefix)
 
     # The DEFAULT NEUTRON THEME. Applied here, by the engine, so a prefix is themed whether it is
     # ever launched through Collider or not — the CLI owns the default; the GUI owns customizing it.
@@ -11826,6 +12078,10 @@ def cmd_programs_install(args):
             progs[i] = f
     if found:
         _save_programs(prefix, progs)
+    # The menu entries read the URL schemes and file types the installer registered from system.reg/user.reg, which
+    # the wine session may not have written yet (it stays up while the program the installer started, or a helper it
+    # set up, runs).
+    registry_to_disk(wine, prefix)
     entries = register_program_desktop_entries(prefix)
     names = [f["name"] for f in found]
     out = {"ok": bool(found), "prefix": prefix, "file": path, "programs": found, "entries": entries,
