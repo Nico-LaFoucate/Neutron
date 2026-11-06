@@ -404,6 +404,7 @@ class Programs(unittest.TestCase):
              mock.patch.object(self.cli, "NEUTRON_LOGS_DIR", logs), \
              mock.patch.object(self.cli.subprocess, "Popen", side_effect=popen), \
              mock.patch.object(self.cli.time, "sleep"), \
+             mock.patch.object(self.cli, "_start_program_scheme_watch") as self.scheme_watch, \
              mock.patch.object(self.cli, "_prefix_procs", return_value=[(pid, "x.exe", True) for pid, _e in procs]), \
              mock.patch.object(self.cli, "_proc_win_exe", side_effect=lambda pid: exes.get(pid, "")), \
              redirect_stdout(io.StringIO()) as out:
@@ -560,9 +561,11 @@ class Programs(unittest.TestCase):
         self.assertEqual(rc, self.cli.EX_OK)
         with open(conf_path) as f:
             conf = f.read()
-        # The GPU key lands among the global lines, above the user's section, which keeps its own key.
+        # The GPU and composition keys land among the global lines, above the user's section, which keeps its own key.
         self.assertEqual(conf, self.cli.DXVK_GPL_LINE + "\nd3d11.maxFeatureLevel = 12_1\ndxgi.hideNvidiaGpu = False\n"
-                         "[game.exe]\ndxgi.syncInterval = 1\n\n" + self.cli.PROGRAMS_DXVK_WEBVIEW2)
+                         "dxgi.enableDummyCompositionSwapchain = True\n"
+                         "[game.exe]\ndxgi.syncInterval = 1\n\n" + self.cli.PROGRAMS_DXVK_WEBVIEW2 + "\n"
+                         + self.cli.PROGRAMS_DXVK_CEF)
 
     def test_launch_repairs_a_programs_conf_from_before_the_webview2_section(self):
         self.install()

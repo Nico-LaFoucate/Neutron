@@ -919,6 +919,8 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
             env[k] = v
             applied[k] = v
     env["DXVK_CONFIG_FILE"] = dxvk_conf
+    if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_COMPOSITION") == "0":
+        env["DXVK_CONFIG"] = ";".join(filter(None, (env.get("DXVK_CONFIG"), PROGRAMS_DXVK_COMPOSITION_OFF)))
     # NVIDIA's API only where Windows has it (GitHub Neutron#18). DXVK_ENABLE_NVAPI=1 and nvapi64=n
     # exist for an NVIDIA GPU: DXVK reports a fake AMD card in its place unless NVAPI is on (or the
     # app's dxvk conf says hideNvidiaGpu = False), and nvapi64 is dxvk-nvapi. Windows on a machine
@@ -4688,19 +4690,24 @@ def ensure_dxvk_gpl(conf_path, full_body=None):
 
 def _ensure_programs_dxvk_conf(conf_path):
     """Bring a programs DXVK config made by an older CLI up to PROGRAMS_DXVK_CONF_BODY (beta.38 wrote only the GPL
-    line): the GPU key among the global lines, above any [section] (a key below one applies to that exe only), and the
-    WebView2 section at the end. Anything the user added stays."""
+    line, 11.10-183's CLI no composition key): the GPU and composition keys among the global lines, above any [section]
+    (a key below one applies to that exe only), and the WebView2 and CEF sections at the end. Anything the user added
+    stays, a global composition key of their own too."""
     try:
         with open(conf_path) as f:
             lines = f.read().splitlines(keepends=True)
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
-        first_section = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
-        if not any(l.split("=")[0].strip().lower() == "dxgi.hidenvidiagpu" for l in lines[:first_section]):
-            at = next((i + 1 for i in range(first_section - 1, -1, -1) if lines[i].strip()), 0)
-            lines.insert(at, PROGRAMS_DXVK_GPU + "\n")
+        for key, line in (("dxgi.hidenvidiagpu", PROGRAMS_DXVK_GPU),
+                          ("dxgi.enabledummycompositionswapchain", PROGRAMS_DXVK_COMPOSITION)):
+            first_section = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
+            if not any(l.split("=")[0].strip().lower() == key for l in lines[:first_section]):
+                at = next((i + 1 for i in range(first_section - 1, -1, -1) if lines[i].strip()), 0)
+                lines.insert(at, line + "\n")
         if not any(l.strip().lower() == "[msedgewebview2.exe]" for l in lines):
             lines.append("\n" + PROGRAMS_DXVK_WEBVIEW2)
+        if not any(l.strip().lower() == "[cephtmlengine.exe]" for l in lines):
+            lines.append("\n" + PROGRAMS_DXVK_CEF)
         with open(conf_path, "w") as f:
             f.write("".join(lines))
     except OSError as e:
@@ -8045,6 +8052,8 @@ def cmd_launch(args):
           "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
           **({"notice": X11_NOTICE} if display_mode == "x11" else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
+    if program and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0":
+        _start_program_scheme_watch(prefix, args.app[len("program-"):], pid)
     return EX_OK
 
 
@@ -11029,10 +11038,22 @@ PROGRAMS_JSON = "neutron-programs.json"
 # And the GPU as it is: DXVK's default reports an NVIDIA card with AMD's vendor id (as the Adobe confs found), which
 # Filmora 16 read as "Graphics card mismatches with driver" and ran without GPU acceleration; programs also get
 # dxvk-nvapi on NVIDIA (profile "nvapi"), which needs the card visible.
+# Composition swap chains for every program (2026-11-06, Mister Horse Product Manager 3.7.7): on Windows any program may
+# call CreateSwapChainForComposition, and JUCE 8 programs draw only through one. Without it the call failed (9,557 times
+# in one session) and Product Manager's window stayed blank. They were WebView2's alone because DXVK's composition chain
+# presented to its own hidden window, whose frames never completed, so the frame latency object was never released and
+# a program waiting on it drew one frame; external/patches/dxvk 0007 completes such a Present as DXGI does. CEF keeps the
+# exclusion the Adobe confs carry. NEUTRON_PROGRAMS_COMPOSITION=0 at launch: WebView2's alone again.
 PROGRAMS_DXVK_CONF = "neutron-programs-dxvk.conf"
 PROGRAMS_DXVK_GPU = "dxgi.hideNvidiaGpu = False"
+PROGRAMS_DXVK_COMPOSITION = "dxgi.enableDummyCompositionSwapchain = True"
 PROGRAMS_DXVK_WEBVIEW2 = "[msedgewebview2.exe]\ndxgi.enableDummyCompositionSwapchain = True\n"
-PROGRAMS_DXVK_CONF_BODY = DXVK_GPL_LINE + "\n" + PROGRAMS_DXVK_GPU + "\n\n" + PROGRAMS_DXVK_WEBVIEW2
+PROGRAMS_DXVK_CEF = "[CEPHtmlEngine.exe]\ndxgi.enableDummyCompositionSwapchain = False\n"
+PROGRAMS_DXVK_CONF_BODY = (DXVK_GPL_LINE + "\n" + PROGRAMS_DXVK_GPU + "\n" + PROGRAMS_DXVK_COMPOSITION + "\n\n"
+                           + PROGRAMS_DXVK_WEBVIEW2 + "\n" + PROGRAMS_DXVK_CEF)
+# The kill switch, as DXVK_CONFIG (read after the file, a [section] line included): the conf before 11-06.
+PROGRAMS_DXVK_COMPOSITION_OFF = ("dxgi.enableDummyCompositionSwapchain = False;[msedgewebview2.exe];"
+                                 "dxgi.enableDummyCompositionSwapchain = True")
 # Wine's own menu entries call a bare `wine`, which can re-stamp the prefix (see _run_installer); a program's own
 # updater would otherwise make them. And a program's own copy of the Visual C++ 2013 runtime comes first, as on Windows:
 # Wine prefers its builtin over an app-local DLL whose vendor is Microsoft, and its msvcr120 lacks parts of the
@@ -11620,6 +11641,154 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     if changed and refresh:
         refresh_desktop_caches(APPS_DIR)
     return written
+
+
+# A scheme a program registers while it runs (2026-11-06, Mister Horse Product Manager 3.7.7): its installer registers
+# none; the program writes HKCU\Software\Classes\misterhorsepm the moment "Log in with browser" is clicked, then opens
+# the sign-in page, which ends on misterhorsepm://oauth2redirect?code=... Windows' browser finds the handler in the live
+# registry. Here the desktop needs the program's menu entry to say it handles x-scheme-handler/misterhorsepm, and only
+# `programs install` and `prefix provision` said so: the link had no handler and the sign-in never came back. So while
+# a program `launch` started runs, a detached watch re-makes the prefix's program entries when the registry on disk
+# gives its programs schemes their entries do not list, and looks once more after the program exits. Cheap: two stats
+# every _SCHEME_WATCH_POLL s; the registry is read only after it changed. wineserver writes the registry to disk every
+# 30 s (server/registry.c save_period), so a scheme reaches the desktop up to ~30 s after the program wrote it.
+# Kill switch NEUTRON_PROGRAM_SCHEME_WATCH=0.
+_SCHEME_WATCH_POLL = 2.0
+_SCHEME_WATCH_AFTER_EXIT = 45      # one wineserver save period and some: the session may outlive the program
+
+
+def _prefix_program_schemes(prefix):
+    """{program id: [scheme, ...]} the registry on disk gives the recorded programs, each scheme on the first entry for
+    its exe, as register_program_desktop_entries assigns them."""
+    classes, taken, out = _reg_classes(prefix), set(), {}
+    for prog in _load_programs(prefix):
+        now = _program_now(prefix, prog)
+        if not now["path"]:
+            continue
+        schemes = [s for s in _program_url_schemes(classes, now) if s not in taken]
+        taken.update(schemes)
+        out[prog["id"]] = schemes
+    return out
+
+
+def _program_entry_path(prefix, prog_id):
+    return os.path.join(APPS_DIR, "neutron-program-%s-%s.desktop" % (prog_id, _prefix_slug(prefix)))
+
+
+def _program_entry_schemes(prefix, prog_id):
+    """The schemes a program's menu entry lists (its MimeType), sorted; None when it has no entry."""
+    try:
+        with open(_program_entry_path(prefix, prog_id)) as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"^MimeType=(.*)$", text, re.M)
+    return sorted(t[len("x-scheme-handler/"):] for t in (m.group(1).split(";") if m else [])
+                  if t.startswith("x-scheme-handler/"))
+
+
+def _program_entry_pin(prefix, prog_id):
+    """The runtime a program's menu entry pins (NEUTRON_WINE_VERSION in its Exec line), or None."""
+    try:
+        with open(_program_entry_path(prefix, prog_id)) as f:
+            m = re.search(r"NEUTRON_WINE_VERSION=([^\s'\"]+)", f.read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def refresh_program_schemes(prefix, prog_id):
+    """Re-make the prefix's program entries when the registry gives a program with an entry other schemes than the
+    entry lists; the runtime stays the one the entry pins. Returns the program entries made, or [] when none changed."""
+    want = _prefix_program_schemes(prefix)
+    stale = [i for i, schemes in want.items()
+             if _program_entry_schemes(prefix, i) not in (None, sorted(schemes))]
+    if not stale:
+        return []
+    log("program URL schemes changed (%s): menu entries re-made" % ", ".join(stale))
+    return register_program_desktop_entries(prefix, _program_entry_pin(prefix, prog_id))
+
+
+def _proc_start_time(pid):
+    """A process's start time (/proc/<pid>/stat field 22), which tells it from a later process with its pid; None when
+    it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            stat = f.read()
+        return stat[stat.rindex(")") + 2:].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_exit=_SCHEME_WATCH_AFTER_EXIT):
+    """While the program (pid, or the copy it handed over to) runs: refresh_program_schemes whenever user.reg or
+    system.reg changed on disk; after it exits, once more when the registry is next written, or after `after_exit` s."""
+    regs = [os.path.join(prefix, n) for n in ("user.reg", "system.reg")]
+
+    def stamp():
+        out = []
+        for r in regs:
+            try:
+                out.append(os.stat(r).st_mtime_ns)
+            except OSError:
+                out.append(0)
+        return out
+    seen, started, ended = stamp(), _proc_start_time(pid), None
+    refresh_program_schemes(prefix, prog_id)
+    while True:
+        time.sleep(poll)
+        if ended is None and (started is None or _proc_start_time(pid) != started):
+            pid = _program_pids(prefix).get(prog_id)       # a launcher's program, or the copy that took a link
+            started = _proc_start_time(pid) if pid else None
+            if started is None:
+                ended = time.monotonic()
+        now = stamp()
+        if now != seen:
+            seen = now
+            refresh_program_schemes(prefix, prog_id)
+            if ended is not None:
+                return
+        if ended is not None and time.monotonic() - ended > after_exit:
+            refresh_program_schemes(prefix, prog_id)
+            return
+
+
+def _start_program_scheme_watch(prefix, prog_id, pid):
+    """watch_program_schemes in a detached child, one per program and prefix (a second launch, e.g. the copy a link
+    starts, finds the first one's lock). The caller returns at once: a menu launch or Collider never waits for it."""
+    import fcntl
+    if _proc_start_time(pid) is None:                       # nothing running to watch
+        return
+    try:
+        lock_dir = os.path.join(NEUTRON_DATA_DIR, "run")
+        os.makedirs(lock_dir, exist_ok=True)
+        fd = os.open(os.path.join(lock_dir, "scheme-watch-%s-%s.lock" % (_prefix_slug(prefix), prog_id)),
+                     os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        log("program URL scheme watch not started: %s" % e)
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        child = os.fork()
+    except OSError as e:
+        os.close(fd)
+        log("program URL scheme watch not started: %s" % e)
+        return
+    if child:
+        os.close(fd)
+        return
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for i in (0, 1, 2):
+            os.dup2(null, i)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        watch_program_schemes(prefix, prog_id, pid)
+    except BaseException:
+        pass
+    finally:
+        os._exit(0)
 
 
 def _system_reg_value(prefix, key, name):
