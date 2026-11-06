@@ -159,6 +159,7 @@ class DotnetTest(unittest.TestCase):
              mock.patch.object(self.cli, "_wine_run", side_effect=wine_run), \
              mock.patch.object(self.cli, "reg_import", side_effect=reg_import), \
              mock.patch.object(self.cli, "wineserver_wait"), \
+             mock.patch.object(self.cli, "_dotnet48_winrt_missing", return_value=[]), \
              mock.patch.object(self.cli, "_reg_query_dword",
                                side_effect=lambda w, p, k, n: self.cli._system_reg_value(p, self.cli.DOTNET_NDP_KEY, n)), \
              redirect_stdout(out):

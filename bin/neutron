@@ -10818,6 +10818,41 @@ DOTNET_REG = {
     r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\.NETFramework": {"OnlyUseLatestCLR": 1},
 }
 
+# Windows 10's built-in .NET Framework 4.8 has two assemblies that the downlevel (Windows 7) install above leaves out:
+# System.Runtime.WindowsRuntime and System.Runtime.WindowsRuntime.UI.Xaml, the WindowsRuntimeSystemExtensions .NET
+# programs use to await Windows Runtime calls. Without them a program that touches the Windows Runtime dies with
+# FileNotFoundException (lab 11-05: Affinity 3.3's Canva sign-in, the moment the browser hands the login back). They come
+# from the same package (DOTNET_DOWNLOADS' ndp48): its Windows 10 1809 update cab x64-Windows10.0-KB4486153-x64.cab,
+# placed where that cab's own manifests put them -- the msil components into the GAC (<gac clrversion="4.0">, a file in
+# GAC_MSIL, nothing in the registry) and Framework\v4.0.30319, the amd64 "NetFx4-" components into
+# Framework64\v4.0.30319 (the cab carries no registry values for them; its <ngen> queue is a speed-up only). The
+# cab is stored, not compressed, so Python reads the two files out of it; Microsoft's own self-extractor gets the cab out
+# of the package under Wine (`/x:`), as the install itself unpacks it. The sha256 values are the ones the manifests give.
+DOTNET48_WINRT_CAB = "x64-Windows10.0-KB4486153-x64.cab"
+DOTNET48_WINRT = (
+    # (member of the cab, sha256, size, where it goes under drive_c\windows)
+    (r"msil_system.runtime.windowsruntime_b77a5c561934e089_4.0.15744.161_none_6013826172a1f4c8"
+     r"\system.runtime.windowsruntime.dll",
+     "1e1e6b4ac4e758fe1066e315f7928c393e1216dbe55c318803dd107123e1a8e3", 160160,
+     ("Microsoft.NET/assembly/GAC_MSIL/System.Runtime.WindowsRuntime/v4.0_4.0.0.0__b77a5c561934e089/"
+      "System.Runtime.WindowsRuntime.dll",
+      "Microsoft.NET/Framework/v4.0.30319/System.Runtime.WindowsRuntime.dll")),
+    (r"amd64_netfx4-system.runtime.windowsruntime_b03f5f7f11d50a3a_4.0.15744.161_none_103ab9fba02b0fd3"
+     r"\system.runtime.windowsruntime.dll",
+     "1e1e6b4ac4e758fe1066e315f7928c393e1216dbe55c318803dd107123e1a8e3", 160160,
+     ("Microsoft.NET/Framework64/v4.0.30319/System.Runtime.WindowsRuntime.dll",)),
+    (r"msil_system.runtime.windowsruntime.ui.xaml_b77a5c561934e089_4.0.15744.161_none_378b5424dcde5254"
+     r"\system.runtime.windowsruntime.ui.xaml.dll",
+     "8e035a8667213e5a87b69757251a00c7c5f72c5b1b8f7578ec20688629b189e1", 72096,
+     ("Microsoft.NET/assembly/GAC_MSIL/System.Runtime.WindowsRuntime.UI.Xaml/v4.0_4.0.0.0__b77a5c561934e089/"
+      "System.Runtime.WindowsRuntime.UI.Xaml.dll",
+      "Microsoft.NET/Framework/v4.0.30319/System.Runtime.WindowsRuntime.UI.Xaml.dll")),
+    (r"amd64_netfx4-system.runti..dowsruntime.ui.xaml_b03f5f7f11d50a3a_4.0.15744.161_none_8c838296501bc5a7"
+     r"\system.runtime.windowsruntime.ui.xaml.dll",
+     "8e035a8667213e5a87b69757251a00c7c5f72c5b1b8f7578ec20688629b189e1", 72096,
+     ("Microsoft.NET/Framework64/v4.0.30319/System.Runtime.WindowsRuntime.UI.Xaml.dll",)),
+)
+
 
 def _read_lnk(path):
     """A Windows shortcut (.lnk, [MS-SHLLINK]) as {target, relpath, args, workdir, icon, icon_index, description}, or None when the
@@ -11515,10 +11550,140 @@ def _restore_wine_mono(wine, prefix):
     return install_mono_gecko(wine, prefix).get("mono")
 
 
+def _cab_read_stored(path, members):
+    """{member: bytes} of the named files of a Microsoft cabinet whose folders are stored, not compressed (as the
+    .NET 4.8 update cabs are). Raises ValueError for anything else: a compressed folder, a missing member."""
+    import struct
+    want, out = set(members), {}
+    with open(path, "rb") as f:
+        head = f.read(36)
+        if len(head) < 36 or head[:4] != b"MSCF":
+            raise ValueError("not a cabinet")
+        files_off, nfolders, nfiles, flags = (struct.unpack_from("<I", head, 16)[0],
+                                              *struct.unpack_from("<HHH", head, 26))
+        res_folder = res_data = 0
+        if flags & 4:
+            res_head, res_folder, res_data = struct.unpack("<HBB", f.read(4))
+            f.seek(res_head, 1)
+        if flags & 3:
+            raise ValueError("a cabinet set (previous/next cabinet)")
+        folders = []
+        for _ in range(nfolders):
+            first, ndata, kind = struct.unpack("<IHH", f.read(8))
+            f.seek(res_folder, 1)
+            folders.append((first, ndata, kind))
+        f.seek(files_off)
+        entries = []
+        for _ in range(nfiles):
+            size, uoff, ifolder = struct.unpack("<IIH", f.read(10))
+            f.seek(6, 1)
+            name = bytearray()
+            while (c := f.read(1)) not in (b"\0", b""):
+                name += c
+            name = name.decode("latin-1")
+            if name in want:
+                entries.append((name, size, uoff, ifolder))
+        missing = want - {e[0] for e in entries}
+        if missing:
+            raise ValueError("not in the cabinet: %s" % ", ".join(sorted(missing)))
+        blocks = {}
+        for name, size, uoff, ifolder in entries:
+            first, ndata, kind = folders[ifolder]
+            if kind & 0x0f:
+                raise ValueError("%s is compressed (type %d)" % (name, kind & 0x0f))
+            if ifolder not in blocks:
+                spans, pos = [], 0
+                f.seek(first)
+                for _ in range(ndata):
+                    _csum, cb, cbu = struct.unpack("<IHH", f.read(8))
+                    f.seek(res_data, 1)
+                    spans.append((pos, f.tell(), cb))
+                    f.seek(cb, 1)
+                    pos += cbu
+                blocks[ifolder] = spans
+            data = bytearray()
+            for pos, at, cb in blocks[ifolder]:
+                lo, hi = max(pos, uoff), min(pos + cb, uoff + size)
+                if lo < hi:
+                    f.seek(at + lo - pos)
+                    data += f.read(hi - lo)
+            if len(data) != size:
+                raise ValueError("%s is cut short" % name)
+            out[name] = bytes(data)
+    return out
+
+
+def _dotnet48_winrt_missing(prefix):
+    """The places under drive_c\\windows of DOTNET48_WINRT that do not hold Microsoft's file yet."""
+    win = os.path.join(prefix, "drive_c", "windows")
+    return [rel for _member, sha, _size, places in DOTNET48_WINRT for rel in places
+            if _sha256_file(os.path.join(win, *rel.split("/"))) != sha]
+
+
+def add_dotnet48_winrt(wine, prefix, args):
+    """Put Windows 10's System.Runtime.WindowsRuntime(.UI.Xaml) into a prefix that has .NET Framework 4.8 (see
+    DOTNET48_WINRT). Idempotent; also repairs a prefix that got .NET 4.8 before Neutron added them. Returns a result
+    dict: status "present", "added", or "failed" with a reason."""
+    if not _dotnet48_winrt_missing(prefix):
+        return {"ok": True, "status": "present"}
+    key, url, sha = next((k, u, s) for k, u, s, *_rest in DOTNET_DOWNLOADS if k == "dotnet48")
+    if not _ms_have(sha):
+        why = _fetch_dotnet(args.json)
+        if why:
+            return {"ok": False, "status": "failed", "reason": why}
+    event(args, event="progress", stage="winrt", pct=95, msg="adding the .NET Windows Runtime support of Windows 10")
+    tmp = os.path.join(prefix, "drive_c", "windows", "temp")
+    os.makedirs(tmp, exist_ok=True)
+    exe = os.path.join(tmp, os.path.basename(url))
+    unpacked = os.path.join(tmp, "neutron-ndp48")
+    shutil.rmtree(unpacked, ignore_errors=True)
+    try:
+        shutil.copyfile(_ms_cached(sha), exe)
+        code = _wine_run(wine, prefix, [exe, "/x:C:\\windows\\temp\\neutron-ndp48", "/q"], timeout=900)
+        cab = os.path.join(unpacked, DOTNET48_WINRT_CAB)
+        if not os.path.isfile(cab):
+            return {"ok": False, "status": "failed",
+                    "reason": "Microsoft's .NET package did not unpack (exit code %s)" % code}
+        try:
+            files = _cab_read_stored(cab, [m for m, *_rest in DOTNET48_WINRT])
+        except (OSError, ValueError) as e:
+            return {"ok": False, "status": "failed", "reason": "could not read %s: %s" % (DOTNET48_WINRT_CAB, e)}
+        import hashlib
+        for member, want, size, _places in DOTNET48_WINRT:
+            if len(files[member]) != size or hashlib.sha256(files[member]).hexdigest() != want:
+                return {"ok": False, "status": "failed",
+                        "reason": "checksum mismatch for %s in %s" % (member.rsplit("\\", 1)[-1], DOTNET48_WINRT_CAB)}
+        win = os.path.join(prefix, "drive_c", "windows")
+        placed = []
+        for member, _sha, _size, places in DOTNET48_WINRT:
+            for rel in places:
+                dst = os.path.join(win, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst + ".neutron-part", "wb") as f:
+                    f.write(files[member])
+                os.replace(dst + ".neutron-part", dst)
+                placed.append(rel)
+        return {"ok": True, "status": "added", "placed": placed}
+    finally:
+        for p in (exe,):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        shutil.rmtree(unpacked, ignore_errors=True)
+
+
 def install_dotnet48(wine, prefix, args):
     """Add Microsoft's .NET Framework 4.8 to a prefix (see DOTNET_DOWNLOADS). Idempotent. Returns a result dict."""
     if dotnet48_installed(prefix):
-        return {"ok": True, "status": "present"}
+        # A prefix that got .NET 4.8 before Neutron added its Windows 10 parts gets them now (re-running the command).
+        winrt = add_dotnet48_winrt(wine, prefix, args)
+        out = {"ok": winrt["ok"], "status": "present" if winrt["status"] == "present" else
+               ("repaired" if winrt["ok"] else "failed"), "winrt": winrt["status"]}
+        if not winrt["ok"]:
+            out["reason"] = ".NET Framework 4.8 is in the prefix, but its Windows Runtime support could not be added: " \
+                            + winrt["reason"]
+        return out
     event(args, event="progress", stage="download", pct=2, msg="downloading Microsoft .NET Framework 4.0 and 4.8")
     why = _fetch_dotnet(args.json)
     if why:
@@ -11569,6 +11734,14 @@ def install_dotnet48(wine, prefix, args):
     ok = dotnet48_installed(prefix, wine) and len(regasm) == 2      # live: system.reg lags the server
     out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono,
            "release": _reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release")}
+    if ok:
+        winrt = add_dotnet48_winrt(wine, prefix, args)
+        out["winrt"] = winrt["status"]
+        if not winrt["ok"]:
+            # .NET itself is in and stays; running the command again adds the rest (see the "present" branch).
+            out.update(ok=False, status="failed", reason=".NET Framework 4.8 is in the prefix, but its Windows Runtime "
+                                                         "support could not be added: " + winrt["reason"])
+        return out
     if not ok:
         out["restored"] = _restore_wine_mono(wine, prefix)
         out["reason"] = ("Microsoft's .NET Framework installer did not finish (exit codes %s); Wine Mono is back in the "
@@ -11599,6 +11772,8 @@ def cmd_programs_dotnet(args):
         emit(out, True)
     elif r["status"] == "present":
         print("[neutron] Microsoft .NET Framework 4.8 is already in this prefix.")
+    elif r["status"] == "repaired":
+        print("[neutron] Microsoft .NET Framework 4.8 was already in this prefix; added its Windows Runtime support.")
     elif r["ok"]:
         print("[neutron] Microsoft .NET Framework 4.8 is now in this prefix.")
     else:
