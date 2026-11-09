@@ -1162,6 +1162,26 @@ APP_PROFILES = {
         "env": {"NEUTRON_DISABLE_BTW": "1", "NEUTRON_D2D_COLOR_MANAGEMENT": "1"},
         "accent": "#31a8ff", "export": False,
     },
+    # EXPERIMENTAL: Acrobat Pro (2026-11-07 lab, adobe-ac-lr). Not a HyperDrive app: Adobe's feed lists APRO as
+    # packageType "application", and the asset Creative Cloud itself downloads and runs is Adobe's own installer,
+    # Acrobat_DC_Web_x64_WWMUI.exe (AcroPro.msi + the current AcrobatDCx64Upd*.msp). So it goes in with
+    # `neutron programs install`, and Mud Hut has no catalog entry for it. This profile is what gives the installed app
+    # the Adobe launch path (menu entry from provision, `neutron launch acrobat`, Collider card, app-scoped teardown)
+    # instead of a generic program entry. Settings borrowed from the suite (dwrite=b: Wine's builtin shapes text without
+    # TextShaping.dll). Runtime 185 stops the installer at "Setup Interrupted" (Wine's mspatcha cannot apply the MSP's
+    # PE-transform deltas); the lab runtime with LinDobe's mspatcha/msi/user32 patches installs 26.002 and opens PDFs
+    # with this profile (2026-11-08, 2 runs). Protected Mode is switched off (ensure_acrobat_protected_mode_off).
+    # ⛔ No APP_MIME_TYPES entry: Acrobat CAN open .pdf, and claiming application/pdf would take PDF handling away from
+    # the user's own viewer (see the rule above APP_MIME_TYPES).
+    "acrobat": {
+        "name": "Acrobat (experimental)",
+        "exe": _adobe("Acrobat DC", "Acrobat", "Acrobat.exe"),
+        "dxvk_conf": "neutron-apps-dxvk.conf",
+        "overrides": "dwrite=b",
+        "nvapi": False,
+        "env": {},
+        "accent": "#fa0f00", "export": False,
+    },
     "animate": {
         "name": "Animate",
         "exe": _adobe("Adobe Animate 2024", "Animate.exe"),
@@ -5545,6 +5565,49 @@ def ensure_lightroom_system_dpi(wine, prefix):
     return "added"
 
 
+# Acrobat's Protected Mode (its sandbox) cannot run under Wine: AppContainer mode stops at "AppContainer Incompatibility
+# in Protected Mode" (Wine has no AppContainer profiles), and with it declined Acrobat 26.002 exits or throws ASException
+# (lab, 2026-11-08, n=3). The classic sandbox fails at its broker pipes and job limits. Acrobat reads both switches from
+# HKCU\Software\Adobe\Adobe Acrobat\DC\Privileged; LinDobe's prefix setup sets the same two values. His decision
+# 2026-11-08 (C218): ship Acrobat with Protected Mode off for now. Set at provision and before every Acrobat launch,
+# because Acrobat writes its own default on a first run and a value of 1 means Acrobat does not open.
+ACROBAT_PRIVILEGED_KEY = r"Software\Adobe\Adobe Acrobat\DC\Privileged"
+ACROBAT_PROTECTED_MODE_VALUES = ("bProtectedMode", "bEnableProtectedModeAppContainer")
+
+
+def _reg_section_dwords(reg_file, section):
+    """{name: int} of the REG_DWORD values under ONE key of a Wine .reg file on disk (see _reg_section_values). None
+    when the file is unreadable, {} when the key is absent."""
+    try:
+        with open(reg_file, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    key = re.escape(section.replace("\\", "\\\\"))
+    m = re.search(r"^\[" + key + r"\][^\n]*\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
+    if not m:
+        return {}
+    return {_reg_unescape(name): int(val, 16)
+            for name, val in re.findall(r'^"((?:[^"\\]|\\.)*)"=dword:([0-9a-fA-F]{8})', m.group(1), re.M)}
+
+
+def ensure_acrobat_protected_mode_off(wine, prefix):
+    """Switch Acrobat's Protected Mode off in `prefix` (ACROBAT_PROTECTED_MODE_VALUES = 0).
+
+    Returns "set" (a value was written), "kept" (both already 0) or None (no Acrobat, or user.reg unreadable). Reads
+    user.reg on disk; writes through the runtime's reg.exe (reg_set), which only new processes see."""
+    exe = _resolve_app_exe(prefix, APP_PROFILES["acrobat"]["exe"])
+    if not (exe and os.path.isfile(exe)):
+        return None
+    values = _reg_section_dwords(os.path.join(prefix, "user.reg"), ACROBAT_PRIVILEGED_KEY)
+    if values is None:
+        return None
+    todo = [n for n in ACROBAT_PROTECTED_MODE_VALUES if values.get(n) != 0]
+    for name in todo:
+        reg_set(wine, prefix, "HKCU\\" + ACROBAT_PRIVILEGED_KEY, name, "REG_DWORD", "0")
+    return "set" if todo else "kept"
+
+
 def provision_photoshop_detection(wine, prefix):
     """Register the Uninstall key Lightroom Classic's PS detector requires.
 
@@ -6421,6 +6484,9 @@ def cmd_prefix_provision(args):
     # 2b'''. Lightroom Classic: Windows' "System" high-DPI override, so it has the right size on every screen (see
     # LRC_LAYERS_FLAGS). Launches repeat it for a Lightroom installed after this.
     steps.append({"step": "lrc_system_dpi", "ok": True, "action": ensure_lightroom_system_dpi(wine, prefix)})
+
+    # 2b''''. Acrobat: Protected Mode off (see ACROBAT_PROTECTED_MODE_VALUES). Launches repeat it.
+    steps.append({"step": "acrobat_protected_mode", "ok": True, "action": ensure_acrobat_protected_mode_off(wine, prefix)})
 
     event(args, event="progress", stage="lrc", pct=70, msg="registering the Lightroom → Photoshop detector key")
     # 2c. Lightroom Classic's "Edit in Photoshop" detector: register the dot-free
@@ -7888,6 +7954,15 @@ def cmd_launch(args):
     except Exception as e:
         log("Lightroom Classic scaling setting not written (%s)" % e)
 
+    # Acrobat's Protected Mode off (ACROBAT_PROTECTED_MODE_VALUES): Acrobat writes its own default on a first run, and
+    # with it on Acrobat does not open. Best-effort; never blocks.
+    if args.app == "acrobat":
+        try:
+            if ensure_acrobat_protected_mode_off(wine, prefix) == "set":
+                log("Acrobat: Protected Mode switched off (Wine cannot run its sandbox)")
+        except Exception as e:
+            log("Acrobat Protected Mode setting not written (%s)" % e)
+
     # Each installed app's own settings, for when THIS app starts another one (Dynamic Link, Edit in
     # Photoshop). Best-effort: without the file a started app inherits this one's settings, as before.
     try:
@@ -8309,6 +8384,7 @@ APP_CATEGORIES = {
     "illustrator":  "Graphics;2DGraphics;VectorGraphics;",
     "lightroom":    "Graphics;Photography;",
     "lightroomcc":  "Graphics;Photography;",
+    "acrobat":      "Office;Viewer;",
     "animate":      "Graphics;2DGraphics;",
     "audition":     "AudioVideo;Audio;AudioVideoEditing;",
     "indesign":     "Graphics;Publishing;",
