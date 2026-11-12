@@ -641,6 +641,37 @@ PROVISION_DXVK_CONF_AE = (
     "dxgi.enableDummyCompositionSwapchain = False\n"
 )
 
+# CEF/CEP panels get composition swap chains again (2026-11-12, Mister Horse "Loading preview", outside PR neutron-wine#4).
+# The [CEPHtmlEngine.exe] = False sections above denied them, so Chromium's first CreateSwapChainForComposition failed:
+# "Failed to make current" -> GPU context lost -> Chromium blocks WebGL for every domain for 10 s, and Animation Composer /
+# Premiere Composer previews never start. The sections existed because our dcomp bound a chain that presented before its
+# commit to DXVK's hidden window (Animate 08-04, Premiere 08-27); the runtime's dcomp now binds it to the committed window
+# (dcomp commit-rehome), which is how Windows runs CEF. The files keep their sections (they are the kill switch and stay
+# right on an older runtime): `launch` overrides them through DXVK_CONFIG, read after the file, only when the runtime's
+# dcomp.dll carries the fix. Kill switch NEUTRON_CEF_COMPOSITION=0 (gate "cef-composition").
+CEF_DXVK_COMPOSITION_ON = "[CEPHtmlEngine.exe];dxgi.enableDummyCompositionSwapchain = True"
+CEF_COMPOSITION_DCOMP_MARK = b"NEUTRON_DCOMP_COMMIT_REHOME"
+_cef_composition_cache = {}
+
+
+def _runtime_binds_cef_composition(wine=None):
+    """True when the runtime that `launch` uses has the dcomp that binds a pre-commit composition chain to its
+    committed window (its kill-switch name is in the DLL). Without it, CEF composition chains draw blank."""
+    if wine is None:
+        wine, _ = resolve_wine()
+    if not wine:
+        return False
+    dll = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(wine))),
+                       "lib", "wine", "x86_64-windows", "dcomp.dll")
+    if dll not in _cef_composition_cache:
+        try:
+            with open(dll, "rb") as f:
+                _cef_composition_cache[dll] = CEF_COMPOSITION_DCOMP_MARK in f.read()
+        except OSError:
+            _cef_composition_cache[dll] = False
+    return _cef_composition_cache[dll]
+
+
 # Keys a per-app conf MUST pin. A conf missing these is a STUB, not a user's tuned file:
 # `ensure_dxvk_gpl` creates a one-line conf on first launch, which then satisfies any
 # "does the file exist?" check and silently locks in DXVK's defaults -- including reporting an
@@ -921,6 +952,9 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
     env["DXVK_CONFIG_FILE"] = dxvk_conf
     if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_COMPOSITION") == "0":
         env["DXVK_CONFIG"] = ";".join(filter(None, (env.get("DXVK_CONFIG"), PROGRAMS_DXVK_COMPOSITION_OFF)))
+    # CEF composition swap chains (see CEF_DXVK_COMPOSITION_ON): after the file's [CEPHtmlEngine.exe] = False.
+    if env.get("NEUTRON_CEF_COMPOSITION") != "0" and _runtime_binds_cef_composition():
+        env["DXVK_CONFIG"] = ";".join(filter(None, (env.get("DXVK_CONFIG"), CEF_DXVK_COMPOSITION_ON)))
     # NVIDIA's API only where Windows has it (GitHub Neutron#18). DXVK_ENABLE_NVAPI=1 and nvapi64=n
     # exist for an NVIDIA GPU: DXVK reports a fake AMD card in its place unless NVAPI is on (or the
     # app's dxvk conf says hideNvidiaGpu = False), and nvapi64 is dxvk-nvapi. Windows on a machine
@@ -5608,6 +5642,74 @@ def ensure_acrobat_protected_mode_off(wine, prefix):
     return "set" if todo else "kept"
 
 
+# Adobe's plugin installer (UPIA: Mister Horse's Product Manager, Adobe Exchange and .ccx double-clicks run it) needs
+# UPI's system database C:\ProgramData\Adobe\UPI\Configuration\DB\UPISys.db. Only UPI's install hook creates it:
+# UPI64.pimx names `customhook\UPICustomHook.exe -i` as its <install_modifier>, which Adobe's Creative Cloud installer
+# runs after unpacking the package. Mud Hut unpacks UPI without running it, so the database never existed and every
+# UPIA run stopped at "createDBFile() failed, status = -193" and died with 0xC0000409 (3221226505; lab 2026-11-12, 2/2,
+# none after the hook). Run at provision and before each launch, because UPI can arrive after provisioning; the hook
+# runs once (the database then exists). The command comes from the .pimx, as Adobe's installer reads it.
+UPI_DIR = ("Program Files", "Common Files", "Adobe", "Adobe Desktop Common", "RemoteComponents", "UPI")
+UPI_PIMX = "UPI64.pimx"
+UPI_SYSTEM_DB = ("ProgramData", "Adobe", "UPI", "Configuration", "DB", "UPISys.db")
+UPI_HOOK_FAILED_MARKER = "neutron-upi-hook-failed"
+
+
+def _pimx_install_modifier(pimx):
+    """(executable_path, [arguments]) of a .pimx's <install_modifier>, or None (no modifier, unreadable, bad XML)."""
+    import xml.etree.ElementTree as ET
+    try:
+        mod = ET.parse(pimx).getroot().find(".//modifiers/install_modifier")
+    except (OSError, ET.ParseError):
+        return None
+    exe = mod.findtext("executable_path") if mod is not None else None
+    if not exe or not exe.strip():
+        return None
+    return exe.strip(), [a.text or "" for a in mod.findall("arguments/argument")]
+
+
+def ensure_upi_system_db(wine, prefix):
+    """Run UPI's install hook in `prefix` when UPI is there and its system database is not (see UPI_PIMX).
+
+    Returns "created", "kept" (the database exists), "failed" (the hook ran and the database is still missing) or None
+    (no UPI, or its .pimx names no hook inside the UPI folder)."""
+    upi = os.path.join(prefix, "drive_c", *UPI_DIR)
+    db = os.path.join(prefix, "drive_c", *UPI_SYSTEM_DB)
+    mod = _pimx_install_modifier(os.path.join(upi, UPI_PIMX))
+    if not mod:
+        return None
+    if os.path.isfile(db):
+        return "kept"
+    exe = os.path.normpath(os.path.join(upi, *mod[0].replace("\\", "/").split("/")))
+    if not (exe.startswith(upi + os.sep) and os.path.isfile(exe)):
+        return None
+    # A hook that ran and left no database is not retried before every launch (it can take up to 120 s): only once
+    # the UPI package changes (an Adobe update replaces UPI64.pimx).
+    marker = os.path.join(prefix, UPI_HOOK_FAILED_MARKER)
+    stamp = "%d" % os.stat(os.path.join(upi, UPI_PIMX)).st_mtime_ns
+    try:
+        with open(marker) as f:
+            if f.read().strip() == stamp:
+                return "failed"
+    except OSError:
+        pass
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    env.setdefault("DISPLAY", ":0")
+    env.pop("WINEDLLOVERRIDES", None)
+    try:
+        run_wine_work([wine, exe, *mod[1]], wine, prefix, env, timeout=120, cwd=_program_dir(exe))
+    except subprocess.TimeoutExpired:
+        log("UPI install hook did not finish in 120 s")
+    if os.path.isfile(db):
+        return "created"
+    try:
+        with open(marker, "w") as f:
+            f.write(stamp + "\n")
+    except OSError:
+        pass
+    return "failed"
+
+
 def provision_photoshop_detection(wine, prefix):
     """Register the Uninstall key Lightroom Classic's PS detector requires.
 
@@ -6488,6 +6590,10 @@ def cmd_prefix_provision(args):
     # 2b''''. Acrobat: Protected Mode off (see ACROBAT_PROTECTED_MODE_VALUES). Launches repeat it.
     steps.append({"step": "acrobat_protected_mode", "ok": True, "action": ensure_acrobat_protected_mode_off(wine, prefix)})
 
+    # 2b5. Adobe's plugin installer: UPI's system database (see UPI_PIMX). Launches repeat it.
+    upi_db = ensure_upi_system_db(wine, prefix)
+    steps.append({"step": "upi_system_db", "ok": upi_db != "failed", "action": upi_db})
+
     event(args, event="progress", stage="lrc", pct=70, msg="registering the Lightroom → Photoshop detector key")
     # 2c. Lightroom Classic's "Edit in Photoshop" detector: register the dot-free
     # PHSP<major> Uninstall key so LrC's whole-string regex_match finds PS (see
@@ -6870,6 +6976,24 @@ def cmd_prefix_provision(args):
 # ⛔ Only list a gate here once its fix has SHIPPED. This is the bisect surface for released
 # behaviour, not a dumping ground for every getenv in the tree.
 NEUTRON_GATES = {
+    "cef-composition": {
+        "env": "NEUTRON_CEF_COMPOSITION", "default": True,
+        "what": "CEF/CEP panels (CEPHtmlEngine) get DirectComposition swap chains, as on Windows",
+        "why": "without them Chromium loses its GPU context at start and blocks WebGL for 10 s (Mister Horse previews). "
+               "Turn it off if a CEP panel stays blank or Premiere freezes opening an extension panel.",
+    },
+    "dcomp-commit-rehome": {
+        "env": "NEUTRON_DCOMP_COMMIT_REHOME", "default": True,
+        "what": "a composition swap chain that presented before its commit is shown in the committed window",
+        "why": "CEF/WebView2 present before SetContent+Commit; without it the chain stayed bound to DXVK's hidden window "
+               "and the panel showed one frame (\"calls=43 blits=1 skips=42\"). Off = blank CEP panels with cef-composition.",
+    },
+    "dcomp-uniform-frames": {
+        "env": "NEUTRON_DCOMP_UNIFORM_FRAMES", "default": True,
+        "what": "flat-colored frames a CEF/WebView2 panel presents are shown, as DWM shows them",
+        "why": "the bridge dropped frames with almost no variation (After Effects' Animation Composer \"logged out\" page "
+               "never appeared). Turn it off if a panel flashes a flat color before its content.",
+    },
     "wic-seed-skip": {
         "env": "NEUTRON_WIC_SEED_SKIP", "default": True,
         "what": "skip the acquire-time upload when a WIC bitmap comes back untouched",
@@ -7937,6 +8061,11 @@ def cmd_launch(args):
     # applied before every launch exactly as Collider does. Best-effort; never blocks.
     _display_fix_before_launch(prefix)
 
+    # UXP plugins an earlier `plugins install` put where the app no longer reads them (uxp_migrate_to_user_folder).
+    # Best-effort; never blocks.
+    for name in uxp_migrate_to_user_folder(prefix):
+        log("UXP plugin %s moved to the per-user plugins folder (Adobe's plugin registry does not list it)" % name)
+
     # Photoshop's pen through WinTab (PS_WINTAB_LINE), also for a Photoshop installed after provisioning or started
     # by another app (Edit in Photoshop). Best-effort; never blocks.
     try:
@@ -7962,6 +8091,15 @@ def cmd_launch(args):
                 log("Acrobat: Protected Mode switched off (Wine cannot run its sandbox)")
         except Exception as e:
             log("Acrobat Protected Mode setting not written (%s)" % e)
+
+    # UPI's system database for Adobe's plugin installer (UPI_PIMX), also for a UPI installed after provisioning.
+    # Best-effort; never blocks.
+    try:
+        upi_db = ensure_upi_system_db(wine, prefix)
+        if upi_db in ("created", "failed"):
+            log("Adobe plugin installer database: %s" % upi_db)
+    except Exception as e:
+        log("Adobe plugin installer database not created (%s)" % e)
 
     # Each installed app's own settings, for when THIS app starts another one (Dynamic Link, Edit in
     # Photoshop). Best-effort: without the file a started app inherits this one's settings, as before.
@@ -10575,11 +10713,17 @@ PLUGIN_TYPES = {
 VST_SCAN_NOTE = ("In Premiere Pro, choose Edit > Preferences > Audio > Manage Audio Plug-ins, then Scan for "
                  "Plug-Ins, to load it.")
 PLUGIN_SHARED_DIR = ("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
-# UXP plugins (.ccx). Adobe's UXP host reads its plugin registry (PluginsInfo\v1\<host>.json, written by Adobe's
-# installer agent through the Creative Cloud app) and, when there is none, loads every plugin in this folder (its
-# log: "Loading plugins from system fallback plugins folder"). Neutron runs no Creative Cloud app, so it places them
-# there, one folder per plugin named <id>_<version>.
+# UXP plugins (.ccx). Adobe's UXP host keeps two scopes, all users and the current user. For each it reads that
+# scope's plugin registry (PluginsInfo\v1\<host app code>.json: PS.json, ID.json, premierepro.json) when it exists and
+# otherwise loads every plugin in that scope's fallback folder; never both (lab 2026-11-12, Premiere 2026, upic 2.6.0:
+# with the all-users premierepro.json "Loading plugins from system PluginsInfo file" and the all-users folder is not
+# read; the per-user folder is still read until a per-user premierepro.json exists). Adobe's installer agent (UPIA)
+# installs for all users and rewrites the all-users registry from its own database on every install, so a plugin it
+# does not know drops out of that registry. Neutron therefore unpacks .ccx plugins into the PER-USER fallback folder,
+# one folder per plugin named <id>_<version>; the all-users folder is where Adobe's installer agent puts its own.
 PLUGIN_UXP_DIR = ("Program Files", "Common Files", "Adobe", "UXP", "Plugins", "External")
+PLUGIN_UXP_USER_DIR = ("AppData", "Roaming", "Adobe", "UXP", "Plugins", "External")
+PLUGIN_UXP_USER_INFO_DIR = ("AppData", "Roaming", "Adobe", "UXP", "PluginsInfo", "v1")
 PLUGIN_UXP_INFO_DIR = ("Program Files", "Common Files", "Adobe", "UXP", "PluginsInfo", "v1")
 # A UXP manifest's host "app" -> the app it runs in.
 UXP_HOSTS = {"PS": "photoshop", "ID": "indesign", "indesign": "indesign", "premierepro": "premiere"}
@@ -10616,7 +10760,8 @@ def plugin_dir(prefix, kind, app_id=None):
     if kind == "vst3":
         return os.path.join(drive, *PLUGIN_VST3_DIR)
     if kind == "uxp":
-        return os.path.join(drive, *PLUGIN_UXP_DIR)
+        user = prefix_user(prefix)
+        return os.path.join(drive, "users", user, *PLUGIN_UXP_USER_DIR) if user else os.path.join(drive, *PLUGIN_UXP_DIR)
     if kind in ("photoshop", "illustrator"):
         app_id, kind = kind, "plugins"
     root = _app_root(prefix, app_id) if app_id else None
@@ -10750,12 +10895,47 @@ def _uxp_hosts(manifest):
     return [h.get("app") for h in hosts if isinstance(h, dict) and h.get("app")]
 
 
-def _uxp_registries(prefix):
-    """Adobe's UXP plugin registry files in the prefix; while one exists for an app, it loads only what it lists."""
-    found = glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))
-    found += glob.glob(os.path.join(prefix, "drive_c", "users", "*", "AppData", "Roaming", "Adobe", "UXP",
-                                    "PluginsInfo", "v1", "*.json"))
-    return sorted(found)
+def _uxp_registry_ids(path):
+    """The plugin ids an Adobe UXP registry file lists, or None when it does not exist or cannot be read."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            plugins = json.load(f).get("plugins")
+        return {p.get("pluginId") for p in plugins if isinstance(p, dict)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def uxp_migrate_to_user_folder(prefix):
+    """Move plugins that `plugins install` put into the all-users fallback folder (Neutron before 2026-11-12) to the
+    per-user one, once the all-users registry of their app exists and does not list them: from then on the app no
+    longer reads the all-users folder, so they would silently stop loading. A folder whose plugin id the registry lists
+    (in any version: Adobe's installer agent leaves the old version's folder behind on an upgrade) is Adobe's and
+    stays. Returns the folder names moved. Best-effort: never raises."""
+    moved = []
+    user = prefix_user(prefix)
+    if not user:
+        return moved
+    drive = os.path.join(prefix, "drive_c")
+    src_root, dest_root = os.path.join(drive, *PLUGIN_UXP_DIR), os.path.join(drive, "users", user, *PLUGIN_UXP_USER_DIR)
+    for d in sorted(glob.glob(os.path.join(src_root, "*"))):
+        name = os.path.basename(d)
+        m = _uxp_manifest(d) if not name.startswith(".") else None
+        if not (m and m.get("id")):
+            continue
+        listed = [_uxp_registry_ids(os.path.join(drive, *PLUGIN_UXP_INFO_DIR, code + ".json"))
+                  for code in _uxp_hosts(m) if re.match(r"^[A-Za-z0-9._-]+$", code)]
+        listed = [ids for ids in listed if ids is not None]
+        if not listed or any(m["id"] in ids for ids in listed):
+            continue   # no registry yet (the folder still loads), or Adobe's own plugin
+        if glob.glob(os.path.join(dest_root, glob.escape(m["id"]) + "_*")):
+            continue   # a per-user copy exists (a newer `plugins install`): never two copies
+        try:
+            os.makedirs(dest_root, exist_ok=True)
+            shutil.move(d, os.path.join(dest_root, name))
+            moved.append(name)
+        except OSError:
+            pass
+    return moved
 
 
 def _install_ccx(prefix, path):
@@ -10803,10 +10983,21 @@ def _install_ccx(prefix, path):
            "replaced": replaced,
            "note": "Restart %s; the plugin is in the Plugins menu." % " and ".join(
                APP_PROFILES[a]["name"] for a in installed)}
-    reg = _uxp_registries(prefix)
+    # The other versions of this plugin an earlier Neutron put into the all-users folder, and any of its plugins the
+    # app no longer reads there.
+    for old in sorted(glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, glob.escape(pid) + "_*"))):
+        if old != final and (_uxp_manifest(old) or {}).get("id") == pid and not any(
+                pid in (_uxp_registry_ids(r) or ()) for r in glob.glob(os.path.join(
+                    prefix, "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))):
+            shutil.rmtree(old, ignore_errors=True)
+            out["replaced"] = True
+    uxp_migrate_to_user_folder(prefix)
+    reg = [r for h in hosts for r in glob.glob(os.path.join(dest_root, "..", "..", "PluginsInfo", "v1",
+                                                           glob.escape(h) + ".json"))]
     if reg:
-        out["note"] = ("Adobe's plugin registry exists in this prefix (%s), and an app that has one loads only the "
-                       "plugins it lists, so this plugin may not appear." % ", ".join(os.path.basename(r) for r in reg))
+        out["note"] = ("Adobe's per-user plugin registry exists in this prefix (%s), and an app that has one loads only "
+                       "the plugins it lists, so this plugin may not appear."
+                       % ", ".join(os.path.basename(r) for r in reg))
     return out
 
 
@@ -11023,7 +11214,8 @@ def _listdir(d):
 def plugins_inventory(prefix):
     """What third-party plugins the prefix holds, by place."""
     inv = {"extensions": [], "uxp": [], "shared": [], "vst3": [], "programs": _installed_programs(prefix), "apps": {}}
-    for d in sorted(glob.glob(os.path.join(plugin_dir(prefix, "uxp"), "*"))):
+    for d in sorted(glob.glob(os.path.join(plugin_dir(prefix, "uxp"), "*")) +
+                    glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, "*"))):
         m = _uxp_manifest(d)
         if m and not os.path.basename(d).startswith("."):
             inv["uxp"].append({"id": m.get("id"), "name": m.get("name") or m.get("id"),

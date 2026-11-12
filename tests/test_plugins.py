@@ -228,6 +228,11 @@ class Plugins(unittest.TestCase):
         return path
 
     def uxp_dir(self):
+        """The per-user fallback folder `plugins install` unpacks into."""
+        return self.drive("users", "u", "AppData", "Roaming", "Adobe", "UXP", "Plugins", "External")
+
+    def system_uxp_dir(self):
+        """The all-users fallback folder: Adobe's installer agent's, and where Neutron put plugins before 2026-11-12."""
         return self.drive("Program Files", "Common Files", "Adobe", "UXP", "Plugins", "External")
 
     def test_ccx_unpacks_into_the_uxp_fallback_folder(self):
@@ -258,14 +263,71 @@ class Plugins(unittest.TestCase):
         self.assertIn("unsafe path", out["installed"][0]["reason"])
         self.assertFalse(os.path.exists(self.uxp_dir()) and os.listdir(self.uxp_dir()))
 
-    def test_ccx_warns_when_adobes_registry_exists(self):
+    def test_ccx_warns_when_a_per_user_registry_exists(self):
         self.app("photoshop")
-        reg = self.drive("Program Files", "Common Files", "Adobe", "UXP", "PluginsInfo", "v1")
+        reg = self.drive("users", "u", "AppData", "Roaming", "Adobe", "UXP", "PluginsInfo", "v1")
         os.makedirs(reg)
         open(os.path.join(reg, "PS.json"), "w").close()
         rc, out = self.install(self.ccx("p.ccx"))
         self.assertEqual(rc, 0, out)
         self.assertIn("PS.json", out["installed"][0]["note"])
+
+    # PluginsInfo\v1\premierepro.json as Adobe's installer agent (UPIA) wrote it in the lab (2026-11-12, after installing
+    # Animation Composer). With it in place Premiere no longer reads the all-users folder, only what it lists; UPIA
+    # rewrites it from its own database on its next install, so an entry Neutron added would not last.
+    UPIA_ENTRY = {"hostMinVersion": "25.1.0", "name": "Animation Composer for Premiere",
+                  "path": "$systemPlugins\\External\\com.misterhorse.animationcomposer.premiere.uxp_2.2.3",
+                  "pluginId": "com.misterhorse.animationcomposer.premiere.uxp", "status": "enabled", "type": "uxp",
+                  "versionString": "2.2.3"}
+
+    def registry(self, name, entries):
+        reg = self.drive("Program Files", "Common Files", "Adobe", "UXP", "PluginsInfo", "v1")
+        os.makedirs(reg, exist_ok=True)
+        with open(os.path.join(reg, name), "w") as f:
+            json.dump({"plugins": entries}, f, sort_keys=True, separators=(",", ":"))
+        return os.path.join(reg, name)
+
+    def old_install(self, pid, version, host="premierepro"):
+        """A plugin folder as `plugins install` left it in the all-users folder before 2026-11-12."""
+        d = os.path.join(self.system_uxp_dir(), "%s_%s" % (pid, version))
+        os.makedirs(d)
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump({"id": pid, "version": version, "host": {"app": host, "minVersion": "25.0"}}, f)
+        return d
+
+    def test_ccx_goes_to_the_per_user_folder_and_leaves_adobes_registry_alone(self):
+        self.app("premiere")
+        reg = self.registry("premierepro.json", [self.UPIA_ENTRY])
+        before = open(reg).read()
+        rc, out = self.install(self.ccx("p.ccx", pid="com.example.pr", host="premierepro"))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.pr_1.0.0"])
+        self.assertFalse(os.path.exists(self.system_uxp_dir()))
+        self.assertEqual(open(reg).read(), before)
+        self.assertNotIn("registry", out["installed"][0]["note"])
+
+    def test_old_installs_move_once_adobes_registry_leaves_them_out(self):
+        self.app("premiere")
+        mine = self.old_install("com.example.pr", "1.0.0")
+        adobes_old = self.old_install("com.misterhorse.animationcomposer.premiere.uxp", "2.2.2")   # UPIA's leftover
+        self.assertEqual(self.cli.uxp_migrate_to_user_folder(self.prefix), [])   # no registry: it still loads
+        self.assertTrue(os.path.isdir(mine))
+        self.registry("premierepro.json", [self.UPIA_ENTRY])
+        self.assertEqual(self.cli.uxp_migrate_to_user_folder(self.prefix), ["com.example.pr_1.0.0"])
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.pr_1.0.0"])
+        self.assertTrue(os.path.isdir(adobes_old))
+        self.assertEqual(self.cli.uxp_migrate_to_user_folder(self.prefix), [])
+
+    def test_a_new_version_removes_the_old_all_users_copy(self):
+        self.app("premiere")
+        old = self.old_install("com.example.pr", "1.0.0")
+        rc, out = self.install(self.ccx("p.ccx", pid="com.example.pr", host="premierepro", version="1.1.0"))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out["installed"][0]["replaced"])
+        self.assertFalse(os.path.exists(old))   # both would load while no registry exists
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.pr_1.1.0"])
+        self.assertEqual([(e["id"], e["version"]) for e in self.cli.plugins_inventory(self.prefix)["uxp"]],
+                         [("com.example.pr", "1.1.0")])
 
     def test_unknown_types_are_refused(self):
         rc, out = self.install(self.file("readme.txt"))
