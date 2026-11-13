@@ -1014,6 +1014,14 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
 APPENV_CONF = "neutron-appenv.conf"
 
 
+def _write_appenv_conf_quietly(prefix):
+    """write_appenv_conf, never raising: without the file a started app inherits its starter's settings, as before."""
+    try:
+        write_appenv_conf(prefix)
+    except Exception as e:
+        log("%s not written (%s); apps started by another process inherit its settings" % (APPENV_CONF, e))
+
+
 def write_appenv_conf(prefix):
     """Write <prefix>/neutron-appenv.conf: every installed app's own settings, for when ANOTHER app starts it.
 
@@ -1048,12 +1056,37 @@ def write_appenv_conf(prefix):
             _apply_app_env(e, app, profile, prefix, _dxvk_conf_for_exe(prefix, profile, exe), exe=exe,
                            gpus=gpus)
             sections.append(("C:\\" + rel.replace("/", "\\"), e))
+    # The programs `programs install` recorded, too (2026-11-12, Mister Horse Product Manager 3.7.7: "the product
+    # manager starts empty when launching from the installer"). Its MSI starts it from the last page ("Launch Product
+    # Manager"), and that copy ran with the installer's environment: no programs DXVK config, so no composition swap
+    # chain, and JUCE 8 drew nothing. Windows has no such distinction: a program runs the same however it starts --
+    # from its installer, the Start menu, another program, or a plugin inside an Adobe app (Mister Horse's panels start
+    # Product Manager from After Effects and Premiere). One section per exe: entries sharing an exe (CapCut's Start-menu
+    # and desktop entries) carry the same settings, under the first entry's name (_program_appenv_app).
+    programs_conf = os.path.join(prefix, PROGRAMS_DXVK_CONF)
+    seen = {p.lower() for p, _ in sections}
+    for prog in _load_programs(prefix):
+        now = _program_now(prefix, prog)
+        if not now["path"]:
+            continue
+        image = _program_image(prefix, now)
+        if image.lower() in seen:
+            continue
+        seen.add(image.lower())
+        e = {}
+        _apply_app_env(e, "program-" + now["id"], _program_profile(prefix, now), prefix, programs_conf,
+                       exe=now["path"], gpus=gpus)
+        sections.append((image, e))
+    if any(e.get("DXVK_CONFIG_FILE") == programs_conf for _, e in sections):
+        # A section names it, so it must exist even if no program was ever launched with `programs launch`.
+        ensure_dxvk_gpl(programs_conf, PROGRAMS_DXVK_CONF_BODY)
+        _ensure_programs_dxvk_conf(programs_conf)
     managed = sorted(set().union(*(e for _, e in sections))) if sections else []
-    out = ["# Written by `neutron launch` on every launch -- edits here are overwritten.",
-           "# Each installed app's own settings. Neutron's Wine applies an app's section when ANOTHER app",
-           "# starts it (Dynamic Link, Edit in Photoshop, ...), so it does not run with the starting app's",
-           "# settings. KEY=VALUE sets a variable, -KEY clears it. To change a setting for every app in",
-           "# this prefix, use neutron-env.conf.",
+    out = ["# Written by `neutron launch` and `neutron programs install` -- edits here are overwritten.",
+           "# Each installed app's and program's own settings. Neutron's Wine applies its section when",
+           "# ANOTHER process starts it (Dynamic Link, Edit in Photoshop, an installer's \"Launch\" box, a",
+           "# plugin, ...), so it does not run with the starting process's settings. KEY=VALUE sets a",
+           "# variable, -KEY clears it. To change a setting for everything in this prefix, use neutron-env.conf.",
            ""]
     for path, e in sections:
         out.append("[%s]" % path)
@@ -7950,6 +7983,9 @@ def cmd_launch(args):
     # The profile itself: ONE function computes it for this launch and for neutron-appenv.conf below.
     _applied = _apply_app_env(env, args.app, profile, prefix, dxvk_conf,
                               protected=set(os.environ) | _from_flag, exe=exe)
+    if program:
+        # The name this exe's neutron-appenv.conf section carries, so Wine leaves this direct launch alone.
+        env["NEUTRON_APP"] = _program_appenv_app(prefix, exe) or args.app
     if _applied:
         log("neutron-env.conf: %s" % " ".join("%s=%s" % kv for kv in sorted(_applied.items())))
     env["WINEPREFIX"] = prefix
@@ -11111,6 +11147,19 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     # Wine's own menu entries call a bare `wine`, which can re-stamp this prefix; Neutron writes its own. A program's
     # installer often starts the program when it finishes, so that copy gets the program's overrides too.
     env["WINEDLLOVERRIDES"] = PROGRAMS_DLL_OVERRIDES if kind == "program" else "winemenubuilder.exe=d"
+    if kind == "program":
+        # And the settings every program shares (the programs DXVK config: composition swap chains, the GPU as it is).
+        # A program the installer starts on a FIRST install has no record yet, so neutron-appenv.conf has no section
+        # for it and it inherits this environment (2026-11-12: Mister Horse Product Manager's "Launch" box opened an
+        # empty window). A recorded program gets its own section on top (write_appenv_conf). The installer's windows
+        # keep their own Wayland app ids.
+        conf = os.path.join(prefix, PROGRAMS_DXVK_CONF)
+        ensure_dxvk_gpl(conf, PROGRAMS_DXVK_CONF_BODY)
+        _ensure_programs_dxvk_conf(conf)
+        _apply_app_env(env, PROGRAMS_INSTALLER_APP, dict(_program_profile(prefix), overrides=""), prefix, conf,
+                       protected=set(os.environ))
+        if "NEUTRON_WAYLAND_APP_ID" not in os.environ:
+            env.pop("NEUTRON_WAYLAND_APP_ID", None)
     env.setdefault("WINEDEBUG", "-all")
     os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
@@ -11393,6 +11442,9 @@ PROGRAMS_DXVK_COMPOSITION_OFF = ("dxgi.enableDummyCompositionSwapchain = False;[
 # only: the Adobe apps keep their validated defaults.
 PROGRAMS_DLL_OVERRIDES = ("winemenubuilder.exe=d;" + ",".join(sorted(n.lstrip("*") for n in MS_OVERRIDES_VC2013))
                           + "=n,b")
+# NEUTRON_APP of a program's installer (_run_installer): never a program's own (`program-<id>`), so neutron-appenv.conf
+# applies a recorded program's section when the installer starts it.
+PROGRAMS_INSTALLER_APP = "programs-installer"
 # The tint of a program's card in Collider: a neutral slate, since a program has no Adobe brand color.
 PROGRAM_ACCENT = "#8a94a6"
 
@@ -12563,6 +12615,9 @@ def cmd_programs_install(args):
                                     % _sh(prefix)}, EX_FAIL, args.json)
 
     before = _shortcut_state(prefix)
+    # A program already recorded here (a reinstall, an update) that its installer starts gets its own settings, as one
+    # started any other way does (write_appenv_conf). Best-effort, as at launch.
+    _write_appenv_conf_quietly(prefix)
     r = _run_installer(args, prefix, path, wine, kind="program")
     progs = _load_programs(prefix)
     found = _programs_from_shortcuts(prefix, _changed_shortcuts(prefix, before), taken={p["id"] for p in progs})
@@ -12577,6 +12632,8 @@ def cmd_programs_install(args):
             progs[i] = f
     if found:
         _save_programs(prefix, progs)
+        # From now on, however it starts (the Start menu, another program, a plugin), before any `neutron launch`.
+        _write_appenv_conf_quietly(prefix)
     # The menu entries read the URL schemes and file types the installer registered from system.reg/user.reg, which
     # the wine session may not have written yet (it stays up while the program the installer started, or a helper it
     # set up, runs).
@@ -12589,12 +12646,6 @@ def cmd_programs_install(args):
         out["reason"] = r.get("reason") or (
             "the installer finished without putting a program in the Start menu, so there is nothing to add to the "
             "app menu. Plugin installers go in with `neutron plugins install`.")
-    # The installer started the program when it finished: that copy runs with the installer's settings, not Neutron's.
-    pids = _program_pids(prefix)
-    opened = [f["name"] for f in found if f["id"] in pids]
-    if opened:
-        out["note"] = ("%s is open, started by its installer. Next time, open it from the app menu so it runs with "
-                       "Neutron's settings." % " and ".join(opened))
     # A .NET Framework program needs Microsoft's .NET Framework, which Windows has built in and a prefix gets only on
     # request (C169).
     needs = sorted({f["name"] for f in found if _program_needs_dotnet(_program_now(prefix, f)) == "4.8"})
@@ -12649,9 +12700,38 @@ def _program_launch_profile(args, prefix, name):
                                           % (now["name"], now["exe"])}, EX_FAIL, args.json)
     args.app = "program-" + now["id"]
     args.prefix = prefix
-    return {"name": now["name"], "exe": now["path"], "args": _win_split_args(now.get("args") or ""),
+    return _program_profile(prefix, now)
+
+
+def _program_profile(prefix, now=None):
+    """A recorded program's launch profile (`now` as _program_now gives it). Without `now`: the settings every program
+    shares, which its installer runs with (see _run_installer)."""
+    now = now or {}
+    return {"name": now.get("name") or "", "exe": now.get("path") or "", "args": _win_split_args(now.get("args") or ""),
             "cwd": _prefix_unix_path(prefix, now.get("workdir") or ""),
             "dxvk_conf": PROGRAMS_DXVK_CONF, "overrides": PROGRAMS_DLL_OVERRIDES, "env": {}, "nvapi": True}
+
+
+def _program_image(prefix, now):
+    """The Windows image path a recorded program's process starts from (its neutron-appenv.conf section name)."""
+    rel = os.path.relpath(now["path"], os.path.join(prefix, "drive_c"))
+    return ("C:\\" + rel.replace("/", "\\")) if not rel.startswith("..") else now["exe"]
+
+
+def _program_appenv_app(prefix, exe):
+    """NEUTRON_APP for a program launched from `exe` (a Linux path): `program-<id>` of the FIRST record with that exe,
+    the name its neutron-appenv.conf section carries (write_appenv_conf), so Wine leaves a direct launch of a second
+    entry for the same exe (CapCut's desktop entry) alone. None when no record has it."""
+    want = None
+    for prog in _load_programs(prefix):
+        now = _program_now(prefix, prog)
+        if not now["path"]:
+            continue
+        if want is None:
+            want = _program_image(prefix, {"path": exe, "exe": ""}).lower()
+        if _program_image(prefix, now).lower() == want:
+            return "program-" + now["id"]
+    return None
 
 
 def _url_scheme(arg):
