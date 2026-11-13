@@ -966,6 +966,8 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         gpus = drm_gpus()
     nvidia = nvidia_gpu_expected(gpus)
     overrides = profile["overrides"]
+    if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_OPENCL") == "0":
+        overrides = _drop_dll_overrides(overrides, ("opencl",))
     if not nvidia:
         overrides = _drop_dll_overrides(overrides, NVIDIA_ONLY_DLL_OVERRIDES)
     if overrides:                                # empty => leave unset (match the proven minimal launch)
@@ -11147,6 +11149,8 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     # Wine's own menu entries call a bare `wine`, which can re-stamp this prefix; Neutron writes its own. A program's
     # installer often starts the program when it finishes, so that copy gets the program's overrides too.
     env["WINEDLLOVERRIDES"] = PROGRAMS_DLL_OVERRIDES if kind == "program" else "winemenubuilder.exe=d"
+    if kind == "program" and env.get("NEUTRON_PROGRAMS_OPENCL") == "0":
+        env["WINEDLLOVERRIDES"] = _drop_dll_overrides(env["WINEDLLOVERRIDES"], ("opencl",))
     if kind == "program":
         # And the settings every program shares (the programs DXVK config: composition swap chains, the GPU as it is).
         # A program the installer starts on a FIRST install has no record yet, so neutron-appenv.conf has no section
@@ -11440,8 +11444,15 @@ PROGRAMS_DXVK_COMPOSITION_OFF = ("dxgi.enableDummyCompositionSwapchain = False;[
 # _AsyncTaskCollection::_NewCollection, about 15 times a second and never finished). The same files winetricks' vcrun2013
 # sets (MS_OVERRIDES_VC2013); a program without its own copy gets Wine's builtin as before. Programs and their installers
 # only: the Adobe apps keep their validated defaults.
+# OpenCL (2026-11-13, Filmora 16 "Graphics card mismatches with driver", GPU acceleration turned off): a program's own
+# OpenCL.dll is the Khronos ICD loader, which on Windows finds the GPU driver's OpenCL through the display adapter's
+# OpenCLDriverName (or HKLM\SOFTWARE\Khronos\OpenCL\Vendors). Wine registers no such driver -- its opencl.dll is the
+# platform itself, not an ICD the loader could call -- so the loader found "No OpenCL platform" and Filmora's GPU check
+# failed. Wine's opencl.dll takes the app-local loader's place, as the system OpenCL.dll does for a program without one.
+# NEUTRON_PROGRAMS_OPENCL=0 (at install or launch): the program's own loader again.
+PROGRAMS_OPENCL_OVERRIDE = "opencl=b"
 PROGRAMS_DLL_OVERRIDES = ("winemenubuilder.exe=d;" + ",".join(sorted(n.lstrip("*") for n in MS_OVERRIDES_VC2013))
-                          + "=n,b")
+                          + "=n,b;" + PROGRAMS_OPENCL_OVERRIDE)
 # NEUTRON_APP of a program's installer (_run_installer): never a program's own (`program-<id>`), so neutron-appenv.conf
 # applies a recorded program's section when the installer starts it.
 PROGRAMS_INSTALLER_APP = "programs-installer"
