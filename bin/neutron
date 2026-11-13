@@ -2360,13 +2360,9 @@ _SESSION_KEPT_BY = {}
 def _proc_env_var(pid, name):
     """The value of `name` in the environment a process was started with, or None."""
     want = name.encode() + b"="
-    try:
-        with open("/proc/%d/environ" % pid, "rb") as f:
-            for entry in f.read().split(b"\0"):
-                if entry.startswith(want):
-                    return entry[len(want):].decode("utf-8", "replace")
-    except OSError:
-        pass
+    for entry in _proc_read(pid, "environ").split(b"\0"):      # a zombie leader's through a live thread
+        if entry.startswith(want):
+            return entry[len(want):].decode("utf-8", "replace")
     return None
 
 
@@ -2495,7 +2491,8 @@ def _proc_start(pid):
     try:
         with open("/proc/%d/stat" % pid) as f:
             st = f.read().rsplit(")", 1)[1].split()
-        return None if st[0] == "Z" else int(st[19])
+        # A zombie LEADER whose other threads still run is a running process (_proc_zombie_leader).
+        return None if st[0] == "Z" and not _proc_zombie_leader(pid) else int(st[19])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -4822,8 +4819,84 @@ def _self_and_ancestors():
     return pids
 
 
+def _proc_zombie_leader(pid):
+    """True when the process's main thread (its thread-group leader) has exited while other threads still run.
+
+    ⛔ 2026-11-12, lab: a Premiere and three CEF processes whose main thread had exited survived a teardown that said
+    CLEAN, with 24-38 live threads each, and their windows stayed on screen. The kernel keeps such a leader as a
+    zombie (/proc/<pid>/stat state Z, status Threads: N) until the last thread ends, and drops its address space:
+    MEASURED on 7.3, opening /proc/<pid>/environ fails with ESRCH (an empty read is handled the same),
+    /proc/<pid>/cmdline reads empty and /proc/<pid>/exe is gone, while /proc/<pid>/comm still names it. Every live
+    thread still has the process's environ, cmdline and exe under /proc/<pid>/task/<tid>/. It is a live process: on
+    Windows a process whose main thread called ExitThread runs until its last thread ends (Wine maps each Windows
+    thread to a Linux one), and kill(pid) ends the whole group. tests/test_zombie_leader.py makes one without Wine."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            if f.read().rsplit(")", 1)[1].split()[0] != "Z":
+                return False
+        return any(t != str(pid) for t in os.listdir(f"/proc/{pid}/task"))
+    except (OSError, IndexError):
+        return False
+
+
+def _proc_read(pid, name):
+    """/proc/<pid>/<name> ('environ', 'cmdline') as bytes, b"" when it cannot be read. For a zombie leader (see
+    _proc_zombie_leader) the leader's copy is gone, so a live thread's is read: the threads share one address space,
+    so it is the process's environment and command line."""
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            data = f.read()
+        if data:
+            return data
+    except ProcessLookupError:      # ESRCH: no address space (a zombie leader, a kernel thread) or gone
+        data = b""
+    except OSError:                 # another user's process (EACCES), or gone
+        return b""
+    if not _proc_zombie_leader(pid):
+        return data
+    try:
+        tids = [t for t in os.listdir(f"/proc/{pid}/task") if t != str(pid)]
+    except OSError:
+        return b""
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/{name}", "rb") as f:
+                data = f.read()
+        except OSError:
+            continue                # that thread ended meanwhile
+        if data:
+            return data
+    return b""
+
+
+def _proc_exe_path(pid):
+    """realpath of /proc/<pid>/exe, or a live thread's for a zombie leader (see _proc_zombie_leader); "" if neither."""
+    try:
+        return os.path.realpath(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        pass
+    if not _proc_zombie_leader(pid):
+        return ""
+    try:
+        tids = [t for t in os.listdir(f"/proc/{pid}/task") if t != str(pid)]
+    except OSError:
+        return ""
+    for tid in tids:
+        try:
+            return os.path.realpath(os.readlink(f"/proc/{pid}/task/{tid}/exe"))
+        except OSError:
+            continue
+    return ""
+
+
+class _PrefixProc(tuple):
+    """One process of a prefix: (pid, comm, is_app), plus `zombie_leader`: its main thread has exited while other
+    threads still run (_proc_zombie_leader). It is still the prefix's process; os.kill(pid, ...) reaches it."""
+    zombie_leader = False
+
+
 def _prefix_procs(prefix):
-    """Live pids belonging to this prefix: [(pid, comm, is_app)].
+    """Live pids belonging to this prefix: [(pid, comm, is_app)], each with `.zombie_leader` (_PrefixProc).
 
     Detect by `environ WINEPREFIX=` + exe path, NEVER by cmdline substring -- wine's own system
     processes (services.exe, explorer.exe...) carry no 'wine'/'Adobe' text and would be missed,
@@ -4836,7 +4909,11 @@ def _prefix_procs(prefix):
 
     ⛔ Never this process or the ones that started it. 2026-10-27, Fedora 44 VM: with WINEPREFIX
     exported in the shell, `neutron prefix provision` found itself as a leftover "app", tore the
-    prefix down and SIGKILLed itself (exit 137, no output)."""
+    prefix down and SIGKILLed itself (exit 137, no output).
+
+    ⛔ A process whose main thread has exited while its other threads run (a zombie leader) is read through a live
+    thread (_proc_read). Reading only the leader's environ missed a Premiere and three CEF processes in the lab,
+    2026-11-12: the teardown said CLEAN and their windows stayed. comm is the leader's, which the kernel keeps."""
     out = []
     want = ("WINEPREFIX=" + prefix.rstrip("/")).encode("utf-8", "replace")
     mine = _self_and_ancestors()
@@ -4844,12 +4921,13 @@ def _prefix_procs(prefix):
         if not p.isdigit() or int(p) in mine:
             continue
         try:
-            with open(f"/proc/{p}/environ", "rb") as f:
-                entries = f.read().split(b"\0")
-            if want not in entries:
+            if want not in _proc_read(int(p), "environ").split(b"\0"):
                 continue
-            comm = open(f"/proc/{p}/comm").read().strip()
-            out.append((int(p), comm, comm not in WINE_SYSTEM_PROCS))
+            with open(f"/proc/{p}/comm") as f:
+                comm = f.read().strip()
+            proc = _PrefixProc((int(p), comm, comm not in WINE_SYSTEM_PROCS))
+            proc.zombie_leader = _proc_zombie_leader(int(p))
+            out.append(proc)
         except Exception:
             pass
     return out
@@ -4883,12 +4961,9 @@ def _app_dir_token(app_id, prefix=None):
 
 def _proc_win_exe(pid):
     """The WINDOWS exe path a wine process was started with, slash-normalised.
-    /proc/<pid>/exe points at the wine loader, not the app -- cmdline[0] is the real identity."""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return f.read().decode("utf8", "replace").split("\0")[0].replace("\\", "/")
-    except Exception:
-        return ""
+    /proc/<pid>/exe points at the wine loader, not the app -- cmdline[0] is the real identity.
+    A zombie leader's cmdline reads empty; _proc_read takes a live thread's."""
+    return _proc_read(pid, "cmdline").decode("utf8", "replace").split("\0")[0].replace("\\", "/")
 
 
 def _app_procs(prefix, app_id):
@@ -4993,11 +5068,7 @@ def _post_wm_close(wine, env, images):
 
 def _proc_image(pid):
     """The Windows image name (`Lightroom.exe`) from /proc/<pid>/cmdline[0], as the full teardown names it."""
-    try:
-        cl = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf8", "replace")
-        return cl.split("\0")[0].replace("\\", "/").rsplit("/", 1)[-1]
-    except Exception:
-        return ""
+    return _proc_win_exe(pid).rsplit("/", 1)[-1]
 
 
 def _teardown_app(args, prefix, wine, env):
@@ -5134,6 +5205,9 @@ def cmd_teardown(args, _emitted=False):
         if not _emitted:
             emit({"ok": True, "torn_down": True, "already_clean": True, "killed": 0}, args.json)
         return
+    exited = ["%s (%d)" % (x[1], x[0]) for x in before if x.zombie_leader]
+    if exited:
+        log("teardown: main thread exited, other threads still running: %s" % ", ".join(exited))
 
     # 1. graceful: let the apps save their preferences.
     # ⚠️ Use /IM (image name), NOT /PID: taskkill's /pid takes a WINDOWS pid, and everything we can
@@ -5144,13 +5218,9 @@ def cmd_teardown(args, _emitted=False):
         for pid, _comm, is_app in before:
             if not is_app:
                 continue
-            try:
-                cl = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf8", "replace")
-                exe = cl.split("\0")[0].replace("\\", "/").rsplit("/", 1)[-1]
-                if exe.lower().endswith(".exe") and exe not in images:
-                    images.append(exe)
-            except Exception:
-                pass
+            exe = _proc_image(pid)
+            if exe.lower().endswith(".exe") and exe not in images:
+                images.append(exe)
         sent = _post_wm_close(wine, env, images)
         if images:
             log(f"teardown: asked {len(images)} app(s) to close: {', '.join(images)}")
@@ -7363,7 +7433,7 @@ def _processes_under(root):
     for d in os.listdir("/proc"):
         if d.isdigit():
             try:
-                if os.path.realpath("/proc/%s/exe" % d).startswith(root):
+                if _proc_exe_path(int(d)).startswith(root):        # a zombie leader's through a live thread
                     pids.append(int(d))
             except OSError:
                 pass
@@ -9275,11 +9345,7 @@ def _app_running_pid(exe, prefix=None):
         pid = int(d)
         if pid == me:
             continue
-        try:
-            with open("/proc/%d/cmdline" % pid, "rb") as f:
-                parts = f.read().split(b"\0")
-        except OSError:
-            continue
+        parts = _proc_read(pid, "cmdline").split(b"\0")      # a zombie leader's through a live thread
         # argv[0] is the wine loader; the windows exe path is a later argument. Require the
         # BASENAME to match a full path component, not appear anywhere in the string.
         for a in parts:
@@ -9295,14 +9361,10 @@ def _app_running_pid(exe, prefix=None):
 
 
 def _proc_has_env(pid, want_env):
-    """True if /proc/<pid>/environ contains exactly `want_env` as one NUL-separated entry."""
-    try:
-        with open("/proc/%d/environ" % pid, "rb") as f:
-            entries = f.read().split(b"\0")
-    except OSError:
-        return False
+    """True if /proc/<pid>/environ contains exactly `want_env` as one NUL-separated entry (a zombie leader's through
+    a live thread, _proc_read)."""
     w = want_env.encode("utf-8", "replace")
-    return any(e == w for e in entries)
+    return any(e == w for e in _proc_read(pid, "environ").split(b"\0"))
 
 
 def cmd_apps(args):
