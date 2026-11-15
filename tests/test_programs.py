@@ -168,6 +168,20 @@ class Programs(unittest.TestCase):
         self.assertEqual(progs[0]["exe"], r"C:\Program Files\FL Cloud Plugins\FL Cloud Plugins.exe")
         self.assertEqual(fl["workdir"], r"C:\Program Files\Image-Line\FL Studio 2026")
 
+    def test_startup_folder_shortcuts_are_not_programs(self):
+        """Avid's installers (lab avid, 2026-11-15) put Avid Link and Avid Background Services Manager in the user's
+        Start Menu\\Programs\\StartUp folder; Windows starts those at login, they are not menu entries."""
+        self.file(r"Program Files\Avid\Avid Link\AvidLink.exe")
+        self.file(r"Program Files\Avid\Bg\BgManager.exe")
+        user_start = os.path.join(self.dc, "users", "artist", "AppData", "Roaming", "Microsoft", "Windows", "Start Menu",
+                                  "Programs")
+        a = self.shortcut(os.path.join(self.start, "Avid"), "Avid Link", r"C:\Program Files\Avid\Avid Link\AvidLink.exe")
+        b = self.shortcut(os.path.join(user_start, "StartUp"), "Avid Link", r"C:\Program Files\Avid\Avid Link\AvidLink.exe")
+        c = self.shortcut(os.path.join(user_start, "StartUp"), "Avid Background Services Manager",
+                          r"C:\Program Files\Avid\Bg\BgManager.exe")
+        progs = self.cli._programs_from_shortcuts(self.prefix, [a, b, c])
+        self.assertEqual([p["id"] for p in progs], ["avid-link"])
+
     def test_same_name_twice_gets_two_ids(self):
         self.file(r"Program Files\A\a.exe")
         self.file(r"Program Files\B\b.exe")

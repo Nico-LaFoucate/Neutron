@@ -11706,9 +11706,14 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
     arguments, a Start-menu shortcut before a desktop one. A desktop shortcut to an exe the Start menu already starts is
     that program, whatever its arguments (CapCut's two differ only in a --src tracking argument); two Start-menu
     entries for one exe stay two. Not programs: shortcuts to a folder, a web page or a document, to anything outside
-    the prefix, and uninstallers. `taken` are ids already in use."""
+    the prefix, uninstallers, and shortcuts in the Startup folder (Start Menu\\Programs\\Startup, "StartUp" as Avid's
+    installers spell it): Windows starts those at login and they are not apps a person opens -- Avid Link already has its
+    own Start-menu shortcut, and Avid Background Services Manager is a login helper (his call 2026-11-15). `taken` are
+    ids already in use."""
     out, seen, ids, in_start_menu = [], set(), set(taken), set()
     for p in sorted(paths, key=lambda p: ("/Start Menu/" not in p, p)):
+        if "/start menu/programs/startup/" in p.lower():
+            continue
         lnk = _read_lnk(p)
         if not lnk:
             continue
