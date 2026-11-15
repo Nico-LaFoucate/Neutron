@@ -1444,7 +1444,15 @@ APP_PROFILES = {
         "exe": _adobe("Adobe Bridge 2026", "Adobe Bridge.exe"),
         "dxvk_conf": "neutron-apps-dxvk.conf",
         "overrides": "ucrtbase=n,b;dwrite=b",
-        "nvapi": True, "env": {},
+        # NEUTRON_DISABLE_BTW=1 (2026-11-15, lab btw; the Neutron#54 follow-up): Bridge's own browsing draws no
+        # Direct3D 12 swap chain, but Camera Raw opened from Bridge (Ctrl+R) runs INSIDE Bridge.exe and presents its
+        # preview through Direct3D 12, and vkd3d-proton's blit-to-window read every frame back and repainted it
+        # through GDI before the next present: hand-tool panning the 100% preview and dragging Exposure presented
+        # 5.2-6.8 frames/s at 96 dpi and 6.2-8.1 at 168 dpi (two vkd3d threads ~45% each, Bridge's own thread idle),
+        # against ~60 with it off (runtime 208, 3+ launches per arm at each dpi). Camera Raw inside Photoshop has had
+        # it off all along (Photoshop profile). setdefault in _apply_app_env, so NEUTRON_DISABLE_BTW=0 on the command
+        # line still turns it back on; neutron-appenv.conf hands it to Bridge when Photoshop or Creative Cloud start it.
+        "nvapi": True, "env": {"NEUTRON_DISABLE_BTW": "1"},
         "accent": "#ffffff", "export": False,
     },
     "incopy": {

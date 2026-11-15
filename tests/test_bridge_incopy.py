@@ -47,11 +47,13 @@ class Profiles(unittest.TestCase):
         self.assertRegex(p["accent"], r"^#[0-9a-f]{6}$")
 
     def test_profiles_match_indesign_base(self):
-        # Both start from InDesign's plain profile: same dxvk conf, no app-specific env.
+        # Both start from InDesign's plain profile: same dxvk conf, no app-specific env -- except Bridge's
+        # blit-to-window switch for the Camera Raw it hosts (test_bridge_btw.py).
         base = N.APP_PROFILES["indesign"]
         for app in ("bridge", "incopy"):
             self.assertEqual(N.APP_PROFILES[app]["dxvk_conf"], base["dxvk_conf"], app)
-            self.assertEqual(N.APP_PROFILES[app]["env"], {}, app)
+        self.assertEqual(N.APP_PROFILES["incopy"]["env"], {})
+        self.assertEqual(N.APP_PROFILES["bridge"]["env"], {"NEUTRON_DISABLE_BTW": "1"})
 
 
 class MenuAndTypes(unittest.TestCase):
