@@ -508,6 +508,18 @@ DISPLAY_FIX_APPS = (
 PROVISION_DLL_OVERRIDES = {          # HKCU\Software\Wine\DllOverrides: Wine builtin pins
     "d2d1": "builtin",               # our patched d2d1, never a native copy
     "dwrite": "builtin",             # our patched dwrite; a stray Microsoft DWrite.dll must not win
+    # Windows 10 parts that Microsoft's .NET Framework 4.0 package carries as DOWNLEVEL copies for Windows XP
+    # (netfx_Core: Evr_*.dll = Vista SP2 evr 6.0.6002.18084, Dxva2_*.dll, UIAutomationCore). `neutron programs dotnet`
+    # runs that package as Windows XP (as winetricks does), so it writes them into system32/syswow64 over Wine's, and
+    # with no override Wine loads the 2010 files. On Windows 10 they are the operating system's own and no installer
+    # replaces them (Windows Resource Protection). Lab 2026-11-15 (crc): Vista evr has no
+    # IMFVideoSampleAllocatorCallback -> Camera Raw's Crop tool (Generative Expand help video) crashed Bridge and
+    # Photoshop 2026 in Wine's mf.dll; pinned builtin, the video plays. lrl 11-1x: the 2010 uiautomationcore made
+    # Lightroom 10 die on an unimplemented import at quit; builtin quits clean. dxva2: same package, no failure seen,
+    # pinned for Windows parity.
+    "evr": "builtin",
+    "dxva2": "builtin",
+    "uiautomationcore": "builtin",
 }
 # The overrides for our own DLLs come from the runtime's natives.json, and Microsoft's from
 # MS_OVERRIDES; provision writes all three.
