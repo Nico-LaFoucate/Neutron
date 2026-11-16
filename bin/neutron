@@ -980,6 +980,8 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
     overrides = profile["overrides"]
     if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_OPENCL") == "0":
         overrides = _drop_dll_overrides(overrides, ("opencl",))
+    if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_UCRT") == "0":
+        overrides = _drop_dll_overrides(overrides, ("ucrtbase",))
     if not nvidia:
         overrides = _drop_dll_overrides(overrides, NVIDIA_ONLY_DLL_OVERRIDES)
     if overrides:                                # empty => leave unset (match the proven minimal launch)
@@ -11186,6 +11188,8 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     env["WINEDLLOVERRIDES"] = PROGRAMS_DLL_OVERRIDES if kind == "program" else "winemenubuilder.exe=d"
     if kind == "program" and env.get("NEUTRON_PROGRAMS_OPENCL") == "0":
         env["WINEDLLOVERRIDES"] = _drop_dll_overrides(env["WINEDLLOVERRIDES"], ("opencl",))
+    if kind == "program" and env.get("NEUTRON_PROGRAMS_UCRT") == "0":
+        env["WINEDLLOVERRIDES"] = _drop_dll_overrides(env["WINEDLLOVERRIDES"], ("ucrtbase",))
     if kind == "program":
         # And the settings every program shares (the programs DXVK config: composition swap chains, the GPU as it is).
         # A program the installer starts on a FIRST install has no record yet, so neutron-appenv.conf has no section
@@ -11486,8 +11490,17 @@ PROGRAMS_DXVK_COMPOSITION_OFF = ("dxgi.enableDummyCompositionSwapchain = False;[
 # failed. Wine's opencl.dll takes the app-local loader's place, as the system OpenCL.dll does for a program without one.
 # NEUTRON_PROGRAMS_OPENCL=0 (at install or launch): the program's own loader again.
 PROGRAMS_OPENCL_OVERRIDE = "opencl=b"
+# The C runtime (2026-11-15, Media Composer 24.12 "EssentialResourceNotAvailableError"): a program gets Wine's own
+# ucrtbase, which, like the UCRT built into Windows 10 and 11, takes UTF-8 locales (setlocale(LC_ALL, "en_US.UTF-8"),
+# ".UTF-8"). The prefix's ucrtbase is the Universal CRT redistributable 10.0.10586 that Windows 7/8 get (Windows 10 and
+# 11 never load it: theirs is part of the system, and it is used even when a program ships an app-local copy); it
+# refuses UTF-8 locales, so a program's std::locale("en_US.UTF-8") threw "bad locale name" (Avid HWControl.dll: its
+# Open I/O settings files stayed empty and Media Composer stopped at start). Its installer gets it too (the installer
+# often starts the program). The Adobe apps keep the validated one. NEUTRON_PROGRAMS_UCRT=0 (at install or launch, or in
+# neutron-env.conf): the prefix's ucrtbase again (an app-local ucrtbase.dll is not loaded either way: lab, Filmora 16).
+PROGRAMS_UCRT_OVERRIDE = "ucrtbase=b"
 PROGRAMS_DLL_OVERRIDES = ("winemenubuilder.exe=d;" + ",".join(sorted(n.lstrip("*") for n in MS_OVERRIDES_VC2013))
-                          + "=n,b;" + PROGRAMS_OPENCL_OVERRIDE)
+                          + "=n,b;" + PROGRAMS_OPENCL_OVERRIDE + ";" + PROGRAMS_UCRT_OVERRIDE)
 # NEUTRON_APP of a program's installer (_run_installer): never a program's own (`program-<id>`), so neutron-appenv.conf
 # applies a recorded program's section when the installer starts it.
 PROGRAMS_INSTALLER_APP = "programs-installer"
