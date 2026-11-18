@@ -1094,13 +1094,19 @@ def write_appenv_conf(prefix):
         if not now["path"]:
             continue
         image = _program_image(prefix, now)
-        if image.lower() in seen:
-            continue
-        seen.add(image.lower())
-        e = {}
-        _apply_app_env(e, "program-" + now["id"], _program_profile(prefix, now), prefix, programs_conf,
-                       exe=now["path"], gpus=gpus)
-        sections.append((image, e))
+        launched = _program_launched_exe(prefix, now)
+        # The exe a launcher entry starts (Harmony's wstart.exe -> HarmonyPremium.exe / Play.exe) gets the entry's
+        # settings too: entries sharing the launcher get one section for it, under the first entry's name, and the
+        # program each one starts is then itself again.
+        images = [(image, now["path"])] + ([(launched, _prefix_unix_path(prefix, launched))] if launched else [])
+        for img, path in images:
+            if img.lower() in seen:
+                continue
+            seen.add(img.lower())
+            e = {}
+            _apply_app_env(e, "program-" + now["id"], _program_profile(prefix, now), prefix, programs_conf,
+                           exe=path, gpus=gpus)
+            sections.append((img, e))
     if any(e.get("DXVK_CONFIG_FILE") == programs_conf for _, e in sections):
         # A section names it, so it must exist even if no program was ever launched with `programs launch`.
         ensure_dxvk_gpl(programs_conf, PROGRAMS_DXVK_CONF_BODY)
@@ -5042,8 +5048,28 @@ def _app_dir_token(app_id, prefix=None):
 def _proc_win_exe(pid):
     """The WINDOWS exe path a wine process was started with, slash-normalised.
     /proc/<pid>/exe points at the wine loader, not the app -- cmdline[0] is the real identity.
-    A zombie leader's cmdline reads empty; _proc_read takes a live thread's."""
-    return _proc_read(pid, "cmdline").decode("utf8", "replace").split("\0")[0].replace("\\", "/")
+    A zombie leader's cmdline reads empty; _proc_read takes a live thread's.
+
+    A program started with a bare name has no path there: Toon Boom Harmony 27.1's wstart.exe runs `HarmonyPremium.exe`
+    from its own folder (CreateProcess finds it there, as on Windows), so cmdline[0] is just "HarmonyPremium.exe" and
+    matched no recorded program (lab 2026-11-17, team/tb). Its image is mapped from the prefix's drive_c: that path."""
+    first = _proc_read(pid, "cmdline").decode("utf8", "replace").split("\0")[0].replace("\\", "/")
+    if first and "/" not in first:
+        return _proc_mapped_image(pid, first) or first
+    return first
+
+
+def _proc_mapped_image(pid, name):
+    """The Windows path (C:/..., forward slashes) of the drive_c file named `name` (".exe" implied) that process `pid`
+    maps, else None. Wine maps a program's own exe image from its file."""
+    want = name.lower() if name.lower().endswith(".exe") else name.lower() + ".exe"
+    for line in _proc_read(pid, "maps").decode("utf8", "replace").splitlines():
+        parts = line.split(None, 5)
+        path = parts[5] if len(parts) == 6 else ""
+        i = path.lower().rfind("/drive_c/")
+        if i >= 0 and path.rsplit("/", 1)[-1].lower() == want:
+            return "C:/" + path[i + len("/drive_c/"):]
+    return None
 
 
 def _app_procs(prefix, app_id):
@@ -11800,6 +11826,23 @@ def _program_now(prefix, prog):
     return p
 
 
+def _program_launched_exe(prefix, now):
+    """The exe a launcher entry names as the program it starts, as a Windows path, else None. Toon Boom Harmony 27.1's
+    Start-menu entries run `wstart.exe HarmonyPremium.exe` and `wstart.exe Play.exe`: wstart sets up the environment,
+    starts the exe named in its first argument from its own folder and exits 0 (lab 2026-11-17, team/tb). Only a bare
+    exe name that exists beside the launcher counts: an argument that is a path or a document is not a program."""
+    m = re.match(r'\s*(?:"([^"]+)"|(\S+))', now.get("args") or "")
+    first = (m.group(1) or m.group(2)) if m else ""
+    if not first.lower().endswith(".exe") or any(c in first for c in "\\/:"):
+        return None
+    exe = (now.get("exe") or "").replace("/", "\\")
+    if "\\" not in exe:
+        return None
+    target = exe.rsplit("\\", 1)[0] + "\\" + first
+    path = _prefix_unix_path(prefix, target)
+    return target if path and os.path.isfile(path) else None
+
+
 def _program_folder(exe):
     """The folder a program's processes may run from, lowercased with forward slashes, or None for an exe right in a
     top-level folder such as C:\\Program Files (which would claim everything else installed there)."""
@@ -11818,19 +11861,22 @@ def _program_pids(prefix):
     Start-menu and desktop entries differ only in a --src argument)."""
     progs = []
     for p in _load_programs(prefix):
-        exe = _program_now(prefix, p)["exe"].replace("\\", "/").lower()
-        progs.append((p["id"], exe, _program_folder(exe)))
+        now = _program_now(prefix, p)
+        exe = now["exe"].replace("\\", "/").lower()
+        # A launcher entry that names its program (Harmony's `wstart.exe HarmonyPremium.exe`) is that program running.
+        launched = (_program_launched_exe(prefix, now) or "").replace("\\", "/").lower()
+        progs.append((p["id"], exe, _program_folder(exe), launched))
     out = {}
     for pid, _comm, is_app in _prefix_procs(prefix):
         if not is_app:
             continue
         running = _proc_win_exe(pid).lower()
-        exact = [i for i, exe, _f in progs if exe == running]
+        exact = [i for i, exe, _f, launched in progs if running in (exe, launched)]
         if exact:
             for i in exact:
                 out[i] = pid                                  # the program's own exe wins over a helper's pid
             continue
-        depth = {i: (len(f), e) for i, e, f in progs if f and running.startswith(f)}
+        depth = {i: (len(f), e) for i, e, f, _l in progs if f and running.startswith(f)}
         if depth:
             best = max(d for d, _e in depth.values())
             owners = [(i, e) for i, (d, e) in depth.items() if d == best]
