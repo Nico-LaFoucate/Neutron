@@ -406,7 +406,7 @@ class FontsVerdict(unittest.TestCase):
         self.assertTrue(all(v == "Adobe Clean" for k, v in EXPECTED_MAP.items() if isinstance(v, str)), EXPECTED_MAP)
         self.assertTrue(all(v[-1] == "Adobe Clean" for k, v in EXPECTED_MAP.items()
                             if isinstance(v, tuple) and k not in ("Segoe UI", "Microsoft Sans Serif")), EXPECTED_MAP)
-        self.assertEqual(EXPECTED_MAP["Segoe UI"], ("Adobe Clean", "Tahoma"))
+        self.assertEqual(EXPECTED_MAP["Segoe UI"], ("Adobe Clean", "Selawik", "Tahoma"))
         # Windows' UI sans (AutoCAD 2027 asks for it at every start): Tahoma when the prefix has no Adobe Clean (11-18)
         self.assertEqual(EXPECTED_MAP["Microsoft Sans Serif"], ("Adobe Clean", "Tahoma"))
         self.assertEqual(EXPECTED_MAP["Segoe UI Symbol"][-1], "Adobe Clean")
@@ -442,7 +442,7 @@ class FontsVerdict(unittest.TestCase):
         self.assertEqual(writes, [
             (r"HKCU\Software\Wine\Fonts\Replacements", "Segoe UI Symbol", "REG_MULTI_SZ",
              "Noto Sans Symbols 2\\0DejaVu Sans\\0Adobe Clean"),
-            (r"HKCU\Software\Wine\Fonts\Replacements", "Segoe UI", "REG_MULTI_SZ", "Adobe Clean\\0Tahoma")])
+            (r"HKCU\Software\Wine\Fonts\Replacements", "Segoe UI", "REG_MULTI_SZ", "Adobe Clean\\0Selawik\\0Tahoma")])
         self.p.replacements["Segoe UI Symbol"] = self.SYMBOLS; self.p.write_reg()   # what the write puts on disk
         self.assertEqual(by_name(N.fonts_verdict(self.p.root))["replacements"]["status"], "good")
 

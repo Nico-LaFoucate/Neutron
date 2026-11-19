@@ -542,6 +542,8 @@ PROVISION_DLL_OVERRIDES = {          # HKCU\Software\Wine\DllOverrides: Wine bui
 # its font links: the "MS Shell Dlg"/Tahoma links name MS UI Gothic, SimSun, Gulim and PMingLiU).
 # Wine applies a replacement only while the real font is absent, so Windows fonts the user copied
 # into the prefix still win.
+SELAWIK = "Selawik"
+SELAWIK_FILE = "selawk.ttf"      # Regular; the runtime ships it with selawkb/selawkl/selawksb/selawksl.ttf
 CJK_JA = ("Noto Sans CJK JP", "Source Han Sans JP", "Adobe Clean")
 CJK_JA_SERIF = ("Noto Serif CJK JP", "Source Han Serif JP", "Adobe Clean")
 CJK_SC = ("Noto Sans CJK SC", "Source Han Sans SC", "Adobe Clean")
@@ -572,7 +574,15 @@ PROVISION_FONT_REPLACEMENTS = {
     # (his report 2026-11-17, Pro Tools on test build 212). Tahoma ships with every Neutron runtime
     # (share/wine/fonts), so it always answers; Wine takes the first installed family, so Adobe prefixes keep
     # Adobe Clean.
-    "Segoe UI": ("Adobe Clean", "Tahoma"),
+    # Selawik (2026-11-19) is Microsoft's own open-licensed stand-in for Segoe UI (SIL OFL 1.1, github.com/microsoft/
+    # Selawik): same vertical metrics (2210 + 514 of 2048) and the same family split (Selawik, Selawik Light, Semibold,
+    # Semilight). Tahoma is wider and its small sizes are bitmaps with their own advances, so text a program laid out
+    # for Segoe UI ran together. A runtime that ships Selawik (share/wine/fonts/selawk.ttf) gets it before Tahoma; an
+    # older runtime has no such family and Wine goes on to Tahoma. Adobe Clean stays first: the Adobe apps' own UI text
+    # asks for Segoe UI through DirectWrite and has always been drawn in Adobe Clean there.
+    # The files are never renamed or edited: the license reserves the name Selawik for the original files, and "Segoe"
+    # is Microsoft's trademark. The alias leaves them as shipped.
+    "Segoe UI": ("Adobe Clean", SELAWIK, "Tahoma"),
     # Segoe UI Symbol is where Windows' symbols come from: it has the rating stars (U+2605/U+2606, Bridge's
     # Label menu) and the rest of the symbol blocks, DirectWrite maps the star to it, and Windows' font links
     # for Segoe UI and Tahoma end with it (starprobe on Windows 11, 2026-11-07). Its stand-in therefore has
@@ -1092,10 +1102,13 @@ def write_appenv_conf(prefix):
     # chain, and JUCE 8 drew nothing. Windows has no such distinction: a program runs the same however it starts --
     # from its installer, the Start menu, another program, or a plugin inside an Adobe app (Mister Horse's panels start
     # Product Manager from After Effects and Premiere). One section per exe: entries sharing an exe (CapCut's Start-menu
-    # and desktop entries) carry the same settings, under the first entry's name (_program_appenv_app).
+    # and desktop entries) carry the same settings, under the first entry's name (_program_appenv_app). An entry
+    # without arguments comes first: it is the program itself, which is what another process starts. DaVinci
+    # Resolve's "Blackmagic Proxy Generator Lite" is `Resolve.exe -pg` and sorts before "DaVinci Resolve", so Resolve
+    # started by anything but its own menu entry ran as the Proxy Generator (lab 2026-11-19).
     programs_conf = os.path.join(prefix, PROGRAMS_DXVK_CONF)
     seen = {p.lower() for p, _ in sections}
-    for prog in _load_programs(prefix):
+    for prog in sorted(_load_programs(prefix), key=lambda p: bool((p.get("args") or "").strip())):
         now = _program_now(prefix, prog)
         if not now["path"]:
             continue
@@ -3928,7 +3941,8 @@ def write_font_replacement(wine, prefix, name, value):
 #   added first wins, whatever lfOutPrecision asks; measured on Windows 2026-11-18, ttprecis) -- and in a prefix that is
 #   the .otf, whose glyphs are numbered differently. The first version of this alias (a625891) named Adobe Clean there
 #   and InDesign's, Animate's and Illustrator's menu bars read "Hkng Gfkv Nc{qwv" for "File Edit Layout" (test build 216).
-# Otherwise the alias is Tahoma: one TrueType file per style in every runtime.
+# Otherwise the alias is the next family of the replacement that is TrueType only: Selawik in a runtime that ships it
+# (2026-11-19; lab: GDI+ family "Selawik", Font.FromHfont Ok, VEGAS starts), else Tahoma: one TrueType file per style.
 UI_FONT_SUBSTITUTES = ("Segoe UI", "Microsoft Sans Serif")
 FONT_SUBSTITUTES_KEY = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
 
@@ -3949,9 +3963,17 @@ def _adobe_clean_truetype_in_fonts_dir(prefix):
     return [f for f in _adobe_clean_in_fonts_dir(prefix) if _font_file_has_truetype_outlines(os.path.join(fd, f))]
 
 
+def _runtime_ships_selawik(wine):
+    """True when the runtime of `wine` carries Selawik beside Tahoma (share/wine/fonts). Wine loads that folder in every
+    prefix and register_prefix_fonts() lists it, so GDI, DirectWrite and Microsoft's GDI+ all have the family."""
+    wfd = _wine_fonts_dir(wine) if wine else None
+    return bool(wfd) and os.path.isfile(os.path.join(wfd, SELAWIK_FILE))
+
+
 def _installed_replacement_target(wine, prefix, value, truetype=False):
     """The family Wine's font loader picks for a Replacements value: its first family that is in the prefix --
-    Adobe Clean when windows/Fonts has it (seed_adobe_clean), Tahoma when the runtime ships it. None when neither.
+    Adobe Clean when windows/Fonts has it (seed_adobe_clean), Selawik and Tahoma when the runtime ships them (Selawik is
+    TrueType only, one file per style). None when none is there.
     truetype=True: the first family that is there in TrueType files ONLY, so GDI and Microsoft's GDI+ use the same
     file (what a FontSubstitutes alias may name; see UI_FONT_SUBSTITUTES)."""
     for fam in _replacement_choices(value):
@@ -3962,6 +3984,8 @@ def _installed_replacement_target(wine, prefix, value, truetype=False):
                     return fam
             elif _adobe_clean_in_fonts_dir(prefix):
                 return fam
+        if fam == SELAWIK and _runtime_ships_selawik(wine):
+            return fam
         if fam == "Tahoma" and wine and _wine_fonts_dir(wine):
             return fam
     return None
@@ -11825,6 +11849,24 @@ def _prefix_unix_path(prefix, winpath):
     return cur
 
 
+def _shortcut_target_path(prefix, winpath):
+    """The Linux path of the file a shortcut's target names, or None. A target with no extension is the file Windows'
+    shell finds by adding the default extensions in their order (PathFileExistsDefExt: .pif .com .exe .bat .lnk .cmd):
+    DaVinci Resolve 21's MSI makes its Start-menu and desktop shortcuts with Target `[INSTALLATIONDIR]Resolve` and
+    `[INSTALLATIONDIR]Blackmagic Remote Monitor` (its Shortcut table, lab 2026-11-19), and they start Resolve.exe and
+    Blackmagic Remote Monitor.exe on Windows."""
+    path = _prefix_unix_path(prefix, winpath)
+    if path and os.path.isfile(path):
+        return path
+    leaf = re.split(r"[\\/]", winpath or "")[-1]
+    if leaf and "." not in leaf:
+        for ext in (".pif", ".com", ".exe", ".bat", ".lnk", ".cmd"):
+            hit = _prefix_unix_path(prefix, winpath + ext)
+            if hit and os.path.isfile(hit):
+                return hit
+    return path
+
+
 def _win_split_args(cmdline):
     """A Windows command line (a shortcut's arguments) as a list, split the way CommandLineToArgvW splits it, so that
     Wine builds the same command line again from the list."""
@@ -11916,7 +11958,7 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
         lnk = _read_lnk(p)
         if not lnk:
             continue
-        exe = _prefix_unix_path(prefix, lnk["target"]) if lnk["target"] else None
+        exe = _shortcut_target_path(prefix, lnk["target"]) if lnk["target"] else None
         if not exe and lnk["relpath"]:
             rel = os.path.join(os.path.dirname(p), lnk["relpath"].replace("\\", "/"))
             exe = _prefix_unix_path(prefix, _win_path(prefix, rel))
@@ -11967,7 +12009,7 @@ def _program_now(prefix, prog):
     p = dict(prog)
     sc = _prefix_unix_path(prefix, prog.get("shortcut") or "")
     lnk = _read_lnk(sc) if sc else None
-    exe = _prefix_unix_path(prefix, lnk["target"]) if lnk and lnk["target"] else None
+    exe = _shortcut_target_path(prefix, lnk["target"]) if lnk and lnk["target"] else None
     if exe and os.path.isfile(exe):
         p.update(exe=_win_path(prefix, exe), args=lnk["args"], workdir=lnk["workdir"], icon=lnk["icon"],
                  icon_index=lnk["icon_index"])

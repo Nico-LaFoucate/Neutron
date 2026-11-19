@@ -155,7 +155,7 @@ class UiFontSubstitute(unittest.TestCase):
 
     def test_the_substitute_follows_the_replacement_map(self):
         """The substitute is the replacement's first installed family, in the map's own order."""
-        self.assertEqual(N._replacement_choices(self.map["Segoe UI"])[:2], ["Adobe Clean", "Tahoma"])
+        self.assertEqual(N._replacement_choices(self.map["Segoe UI"]), ["Adobe Clean", "Selawik", "Tahoma"])
         with self.adobe_clean(False):
             self.assertEqual(N._installed_replacement_target(self.wine, self.prefix, ("Tahoma", "Adobe Clean")), "Tahoma")
             self.assertIsNone(N._installed_replacement_target(self.wine, self.prefix, "Adobe Clean"))   # pre-11-17 map
