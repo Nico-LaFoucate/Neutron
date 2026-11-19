@@ -552,7 +552,13 @@ CJK_KR = ("Noto Sans CJK KR", "Source Han Sans KR", "Adobe Clean")
 CJK_KR_SERIF = ("Noto Serif CJK KR", "Source Han Serif KR", "Adobe Clean")
 PROVISION_FONT_REPLACEMENTS = {
     "BIZ UDGothic": CJK_JA, "Calibri": "Adobe Clean",
-    "Microsoft Sans Serif": "Adobe Clean", "MS Gothic": CJK_JA,
+    # Microsoft Sans Serif (micross.ttf) is a Windows font every Windows has, and Windows' "MS Shell Dlg" resolves to it,
+    # so programs name it without checking: AutoCAD 2027's .NET UI asks for it at every start (System.Drawing new Font ->
+    # GdipCreateFontFamilyFromName) and logged "Font 'Microsoft Sans Serif' cannot be found" in a prefix without Adobe
+    # Clean, where this replacement named nothing installed. Tahoma (every runtime ships it) is Wine's own stand-in for the
+    # Windows UI sans and carries the same font links in Wine as Microsoft Sans Serif; Adobe Clean stays first so Adobe
+    # prefixes keep what they had. Also a FontSubstitute (UI_FONT_SUBSTITUTES), for Microsoft's GDI+.
+    "Microsoft Sans Serif": ("Adobe Clean", "Tahoma"), "MS Gothic": CJK_JA,
     "MS UI Gothic": CJK_JA, "Noto Sans JP": CJK_JA,
     "Noto Sans KR": CJK_KR, "Noto Sans SC": CJK_SC,
     "Noto Sans TC": CJK_TC, "Noto Serif JP": CJK_JA_SERIF,
@@ -3897,6 +3903,85 @@ def write_font_replacement(wine, prefix, name, value):
         reg_set(wine, prefix, r"HKCU\Software\Wine\Fonts\Replacements", name, "REG_SZ", value)
 
 
+# Windows' UI fonts, also made Windows FONT SUBSTITUTES (HKLM ...\FontSubstitutes) for the family their replacement uses.
+# Wine's Replacements make "Segoe UI" a family that GDI and DirectWrite know, but Microsoft's GDI+ (the gdiplus.dll the
+# prefix carries, "gdiplus"=native,builtin) builds its own list from the font FILES, whose names say "Tahoma" or "Adobe
+# Clean": a .NET program's Font.FromHfont / Font.FromLogFont on a Segoe UI font then fails with "Only TrueType fonts are
+# supported. This is not a TrueType font." VEGAS Pro 2027 stopped at start on exactly that (its VideoEffectsUI skin,
+# 2026-11-18): "An error occurred starting Vegas Pro. An invalid argument was specified." -- in every prefix provisioned
+# after Segoe UI got its Tahoma fallback (11-17), because the replacement became active there. FontSubstitutes is
+# Windows' own alias list ("MS Shell Dlg" is one on every Windows) and GDI+ resolves it (lab: the same prefix starts
+# with "Segoe UI"="Tahoma" there, 2/2; Wine's own font selection still finds the replacement family first, so GDI and
+# DirectWrite are unchanged). The CJK UI names stay out: they are SystemLink keys, and Wine ignores the font links of
+# a substituted name.
+# Microsoft Sans Serif too (11-18, AutoCAD 2027: "Font 'Microsoft Sans Serif' cannot be found" at every start, the same GDI+
+# lookup: status FontFamilyNotFound before, Ok = the replacement's family after; acad3/NOTES.md). It is a FontLink\SystemLink
+# key too, but Wine gives it exactly Tahoma's links, and a font selected through the substitute still gets Microsoft Sans
+# Serif's and Tahoma's links as fallbacks (win32u font.c create_child_font_list), so no CJK fallback is lost.
+#
+# The substitute must name a family that Microsoft's GDI+ and GDI resolve to the SAME file. GDI+ reads TrueType outlines
+# only and, for some text, takes glyph numbers from its own file and draws them through GDI with a font it creates by
+# family name. So Adobe Clean counts only when windows/Fonts has it as TrueType (.ttf, Lightroom Classic's copy) and in
+# NO other format:
+# - only as .otf (PostScript outlines): the alias names nothing GDI+ has and the program fails as before;
+# - as .ttf AND .otf: GDI takes whichever file comes first -- Windows does the same for two files of one face (the one
+#   added first wins, whatever lfOutPrecision asks; measured on Windows 2026-11-18, ttprecis) -- and in a prefix that is
+#   the .otf, whose glyphs are numbered differently. The first version of this alias (a625891) named Adobe Clean there
+#   and InDesign's, Animate's and Illustrator's menu bars read "Hkng Gfkv Nc{qwv" for "File Edit Layout" (test build 216).
+# Otherwise the alias is Tahoma: one TrueType file per style in every runtime.
+UI_FONT_SUBSTITUTES = ("Segoe UI", "Microsoft Sans Serif")
+FONT_SUBSTITUTES_KEY = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
+
+
+def _font_file_has_truetype_outlines(path):
+    """True for a TrueType-outline font file (sfnt version 1.0 / 'true', or a collection): what Microsoft's GDI+ reads.
+    False for 'OTTO' (PostScript outlines in an OpenType file) and for anything unreadable."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) in (b"\x00\x01\x00\x00", b"true", b"ttcf")
+    except OSError:
+        return False
+
+
+def _adobe_clean_truetype_in_fonts_dir(prefix):
+    """The Adobe Clean files in windows/Fonts that have TrueType outlines."""
+    fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
+    return [f for f in _adobe_clean_in_fonts_dir(prefix) if _font_file_has_truetype_outlines(os.path.join(fd, f))]
+
+
+def _installed_replacement_target(wine, prefix, value, truetype=False):
+    """The family Wine's font loader picks for a Replacements value: its first family that is in the prefix --
+    Adobe Clean when windows/Fonts has it (seed_adobe_clean), Tahoma when the runtime ships it. None when neither.
+    truetype=True: the first family that is there in TrueType files ONLY, so GDI and Microsoft's GDI+ use the same
+    file (what a FontSubstitutes alias may name; see UI_FONT_SUBSTITUTES)."""
+    for fam in _replacement_choices(value):
+        if fam == ADOBE_CLEAN:
+            if truetype:
+                files = _adobe_clean_truetype_in_fonts_dir(prefix)
+                if files and len(files) == len(_adobe_clean_in_fonts_dir(prefix)):
+                    return fam
+            elif _adobe_clean_in_fonts_dir(prefix):
+                return fam
+        if fam == "Tahoma" and wine and _wine_fonts_dir(wine):
+            return fam
+    return None
+
+
+def ensure_ui_font_substitutes(wine, prefix, replacements):
+    """Write FontSubstitutes "<name>"="<the family its replacement resolves to>" for UI_FONT_SUBSTITUTES (see there).
+    Returns {ok, written: {name: family}, skipped: [names with no installed target]}."""
+    written, skipped = {}, []
+    for name in UI_FONT_SUBSTITUTES:
+        target = (_installed_replacement_target(wine, prefix, replacements.get(name), truetype=True)
+                  if name in replacements else None)
+        if not target:
+            skipped.append(name)
+            continue
+        reg_set(wine, prefix, FONT_SUBSTITUTES_KEY, name, "REG_SZ", target)
+        written[name] = target
+    return {"ok": True, "written": written, "skipped": skipped}
+
+
 def expected_font_replacements(runtime=None):
     """The replacement map a prefix should carry: the runtime's fonts.json when present, else
     the builtin PROVISION_FONT_REPLACEMENTS. ONE definition, shared by `prefix provision` (which
@@ -4389,6 +4474,7 @@ def repair_prefix_fonts(wine, prefix):
     # Always: idempotent, and it is the only way a hand-copied font becomes visible.
     n = register_prefix_fonts(wine, prefix)
     steps.append({"step": "font_register", "ok": n > 0, "count": n})
+    steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, expected)})
     # 🚨 WAIT FOR THE REGISTRY TO REACH DISK before judging. `reg import` returns as soon as its
     # own process exits, but the prefix's wineserver lingers ~3 s behind wine's system processes
     # and only writes system.reg when it shuts down. The first version of this function re-read
@@ -6309,6 +6395,58 @@ def _ms_installed(prefix, display_name):
         return False
 
 
+# VC++ 2015-2022 ("v14") is more than the nine DLLs MS_FILES pins: Microsoft's installer also puts MFC in system32 and
+# syswow64, and Lightroom Classic imports mfc140u.dll (Lightroom.exe, ui.dll, substrate.dll), as Windows apps built with
+# MFC do. Only the installer brings those files, and it is a 32-bit program that opens a window, even with /q: on a
+# system without the 32-bit window libraries it stops with "Failed to create window" (exit 0x582, 130 to Linux), every
+# time, and the prefix is left without MFC while the pinned DLLs make it look complete (GitHub Mud-Hut#3, 2026-11-19:
+# "process exited immediately (code 53)", mfc140u.dll not found, c0000135). So the installer's work is checked by what
+# it leaves, not by its exit code. Adobe's installers run their own newer v14 bundle over ours (Adobe Desktop Common's
+# customhook, 14.51), registered as "v14 Redistributable": any v14 build from ours up counts.
+VC14_MIN = (14, 44, 35211)
+VC14_INSTALLER_FILES = ("mfc140.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll")
+_VC14_ENTRY = re.compile(r'^"DisplayName"="Microsoft Visual C\+\+ (?:2015-2022|v14) Redistributable '
+                         r'\((x64|x86)\) - (\d+)\.(\d+)\.(\d+)"')
+
+
+def _vc14_registered(prefix):
+    """The architectures ("x64", "x86") Programs and Features lists a VC++ 2015-2022 build of VC14_MIN or newer for."""
+    found = set()
+    try:
+        with open(os.path.join(prefix, "system.reg"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = _VC14_ENTRY.match(line)
+                if m and tuple(int(x) for x in m.group(2, 3, 4)) >= VC14_MIN:
+                    found.add(m.group(1))
+    except OSError:
+        pass
+    return found
+
+
+def vc14_missing(prefix):
+    """What Microsoft's VC++ 2015-2022 installer should have left in this prefix and did not: "x64 registration",
+    "x86 registration" and "<system32|syswow64>/<file>" entries, in that order. Empty when it is installed."""
+    reg = _vc14_registered(prefix)
+    win = os.path.join(prefix, "drive_c", "windows")
+    return ([f"{a} registration" for a in ("x64", "x86") if a not in reg]
+            + [f"{d}/{n}" for d in ("system32", "syswow64") for n in VC14_INSTALLER_FILES
+               if not os.path.isfile(os.path.join(win, d, n))])
+
+
+def vc14_problem(prefix, missing):
+    """The sentence for a prefix whose VC++ 2015-2022 install did not finish (`missing` from vc14_missing)."""
+    files = [m for m in missing if "/" in m]
+    what = ("%d of its files are missing (%s%s)" % (len(files), ", ".join(files[:3]), ", ..." if len(files) > 3 else "")
+            if files else "it is not registered (%s)" % ", ".join(missing))
+    lead = ("Microsoft's VC++ 2015-2022 installer did not finish in this prefix: %s, so apps built with MFC, like "
+            "Lightroom Classic, cannot start." % what)
+    lp = lib32_problem()
+    if lp:
+        return ("%s The installer is a 32-bit program, and %s Then run `neutron prefix provision %s`."
+                % (lead, lp.rstrip("."), prefix))
+    return "%s Run `neutron prefix provision %s`." % (lead, prefix)
+
+
 def _run_ms_installer(wine, prefix, key, args=("/q",)):
     """Run a cached Microsoft installer (MS_FILES key) in the prefix. The cache names files by
     sha256, so it runs from a copy with its real .exe name in the prefix's temp dir."""
@@ -6359,12 +6497,14 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
         for k in ("vc2013-x86.exe", "vc2013-x64.exe"):
             done["installers"][k] = _run_ms_installer(wine, prefix, k)
 
-    # 2. VC++ 2015-2022 (14.44.35211): the installer registers it, then the nine DLLs are copied
-    #    from the cache, because Wine's builtins carry a HIGHER version and the installer will not
-    #    replace them.
-    if not _ms_installed(prefix, "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211"):
+    # 2. VC++ 2015-2022 (14.44.35211): the installer registers it and puts MFC in place, then the nine
+    #    DLLs are copied from the cache, because Wine's builtins carry a HIGHER version and the
+    #    installer will not replace them. It runs while anything it leaves is missing (a newer v14
+    #    build Adobe's installer put there counts), and what it left is checked afterwards.
+    if vc14_missing(prefix):
         for k in ("vc2022-x86.exe", "vc2022-x64.exe"):
             done["installers"][k] = _run_ms_installer(wine, prefix, k)
+    vc14_left = vc14_missing(prefix)
 
     # 3. Every file with a prefix destination: copy when missing or different.
     fonts_copied = False
@@ -6396,6 +6536,10 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
         overrides.update(MS_OVERRIDES_VC2013)
     reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": overrides},
                tag="neutron-microsoft")
+    if vc14_left:
+        return {"step": "microsoft", "ok": False, "overrides": len(overrides), **done,
+                "vc14_missing": vc14_left, "detail": vc14_problem(prefix, vc14_left),
+                "downloaded": fetched["fetched"]}
     return {"step": "microsoft", "ok": True, "overrides": len(overrides), **done,
             "downloaded": fetched["fetched"]}
 
@@ -6872,6 +7016,8 @@ def cmd_prefix_provision(args):
     # them explicitly in the HKLM Fonts key.
     nfonts = register_prefix_fonts(wine, prefix)
     steps.append({"step": "font_register", "count": nfonts, "ok": True})
+    # Segoe UI as a Windows font substitute too, so Microsoft's GDI+ finds it (see UI_FONT_SUBSTITUTES).
+    steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, fonts)})
 
     # 🚨 Repair the Roman defaults BEFORE anything launches. If every one of
     # times/arial/cour is a Wine substitute, CoolType has no PostScript name to
@@ -10579,10 +10725,14 @@ def doctor_checks(prefix_arg=None):
             _win = os.path.join(prefix, "drive_c", "windows")
             _bad = [f"{d}/{n}" for (_dl, _m, sha, d, n) in MS_FILES.values()
                     if d and _sha256_file(os.path.join(_win, d, n)) != sha]
-            check("microsoft-components", not _bad,
-                  "VC++ runtimes, UCRT, d3dcompiler_47, GDI+ and core fonts in place" if not _bad
+            # The pinned files alone pass when Microsoft's VC++ installer never finished (Mud-Hut#3): check what only it
+            # leaves too, MFC and its registration.
+            _vc14 = vc14_missing(prefix)
+            check("microsoft-components", not _bad and not _vc14,
+                  "VC++ runtimes, UCRT, d3dcompiler_47, GDI+ and core fonts in place" if not _bad and not _vc14
                   else "%d missing or different (%s%s). Run `neutron prefix provision <prefix>`."
-                       % (len(_bad), ", ".join(_bad[:4]), ", ..." if len(_bad) > 4 else ""))
+                       % (len(_bad), ", ".join(_bad[:4]), ", ..." if len(_bad) > 4 else "") if _bad
+                  else vc14_problem(prefix, _vc14))
             # WebView2 renders Adobe's sign-in window.
             _wv = _webview2_version(os.path.join(prefix, "drive_c", "Program Files (x86)",
                                                  "Microsoft", "EdgeWebView", "Application"))

@@ -404,9 +404,11 @@ class FontsVerdict(unittest.TestCase):
         self.assertEqual(N.expected_font_replacements(None), N.PROVISION_FONT_REPLACEMENTS)
         self.assertGreaterEqual(len(EXPECTED_MAP), 16)
         self.assertTrue(all(v == "Adobe Clean" for k, v in EXPECTED_MAP.items() if isinstance(v, str)), EXPECTED_MAP)
-        self.assertTrue(all(v[-1] == "Adobe Clean" for k, v in EXPECTED_MAP.items() if isinstance(v, tuple) and k != "Segoe UI"),
-                        EXPECTED_MAP)
+        self.assertTrue(all(v[-1] == "Adobe Clean" for k, v in EXPECTED_MAP.items()
+                            if isinstance(v, tuple) and k not in ("Segoe UI", "Microsoft Sans Serif")), EXPECTED_MAP)
         self.assertEqual(EXPECTED_MAP["Segoe UI"], ("Adobe Clean", "Tahoma"))
+        # Windows' UI sans (AutoCAD 2027 asks for it at every start): Tahoma when the prefix has no Adobe Clean (11-18)
+        self.assertEqual(EXPECTED_MAP["Microsoft Sans Serif"], ("Adobe Clean", "Tahoma"))
         self.assertEqual(EXPECTED_MAP["Segoe UI Symbol"][-1], "Adobe Clean")
 
     # --- Segoe UI Symbol: its stand-in must have its glyphs (Bridge's rating stars, 2026-11-07) --------
