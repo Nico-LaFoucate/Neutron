@@ -15,7 +15,9 @@ His decision (2026-11-20): Windows' default text settings are the Beta 2 prefix 
 `fonts repair` write both, and `neutron update` reaches existing prefixes by re-provisioning them onto the new runtime.
 The system fonts say "Segoe UI" only when the runtime ships Selawik; otherwise a new Wine prefix's own six values go
 back in byte for byte, so an older runtime looks exactly as before. NEUTRON_FONT_SMOOTHING=grayscale|bgr chooses
-another smoothing mode, from the environment or the prefix's neutron-env.conf (so a re-provision keeps it). Nothing
+another smoothing mode, from the environment or the prefix's neutron-env.conf (so a re-provision keeps it). ClearType
+only on a runtime whose Tahoma has no EBLC/EBDT strikes (11.10-220 on): with ClearType, Photoshop draws its 100 % panel
+labels from those strikes as 1-bit text (psct); elsewhere Wine's own smoothing values stay. Nothing
 beyond what his Windows has is written (probe rounds 42/43: FontSmoothingGamma 0 = Wine's default, no Avalon.Graphics).
 
 Nothing here starts wine: reg_set is recorded, the runtime's fonts dir is synthetic.
@@ -51,6 +53,16 @@ def _source():
 DESK = r"HKCU\Control Panel\Desktop"
 WM = DESK + r"\WindowMetrics"
 SIX = ("CaptionFont", "SmCaptionFont", "MenuFont", "MessageFont", "StatusFont", "IconFont")
+STRIKES = ("EBDT", "EBLC", "OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post")   # 218/219
+NO_STRIKES = ("OS/2", "bdat", "bloc", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post")  # 220
+
+
+def _sfnt(path, tags):
+    """A TrueType file that is only its table directory (enough for the table-tag check)."""
+    with open(path, "wb") as f:
+        f.write(struct.pack(">IHHHH", 0x00010000, len(tags), 0, 0, 0))
+        for t in tags:
+            f.write(t.encode("latin1") + struct.pack(">III", 0, 0, 0))
 
 
 class SystemTextSettings(unittest.TestCase):
@@ -64,7 +76,7 @@ class SystemTextSettings(unittest.TestCase):
         os.makedirs(self.fonts)
         self.wine = os.path.join(rt, "bin", "wine")
         open(self.wine, "w").close()
-        open(os.path.join(self.fonts, "tahoma.ttf"), "w").close()
+        self._tahoma(NO_STRIKES)          # a runtime with the Tahoma strike fix unless a test says otherwise
         self.writes = []
         self._p = [mock.patch.object(N, "reg_set", lambda w, p, k, n, t, d: self.writes.append((k, n, t, d))),
                    mock.patch.dict(os.environ, {}, clear=False)]
@@ -76,6 +88,11 @@ class SystemTextSettings(unittest.TestCase):
         for p in self._p:
             p.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _tahoma(self, tags, bold=None):
+        _sfnt(os.path.join(self.fonts, "tahoma.ttf"), tags)
+        if bold:
+            _sfnt(os.path.join(self.fonts, "tahomabd.ttf"), bold)
 
     def _selawik(self):
         open(os.path.join(self.fonts, N.SELAWIK_FILE), "w").close()
@@ -177,6 +194,52 @@ class SystemTextSettings(unittest.TestCase):
         for name in SIX:
             self.assertEqual(w[name], ("REG_BINARY", self.WINE_FIRST_BOOT[name]), name)
         self.assertEqual(r["ui_font"], "Tahoma 10/8 pt")
+
+    # --- the runtime gate: ClearType only where Tahoma has no bitmap strikes (Photoshop's 1-bit labels, psct) ---
+    WINE_DESKTOP = {"FontSmoothing": ("REG_SZ", "2"), "FontSmoothingType": ("REG_DWORD", "1"),
+                    "FontSmoothingOrientation": ("REG_DWORD", "1")}      # a new Wine prefix (B0, 11-20)
+
+    def test_220_like_fix_and_selawik(self):
+        self._selawik()
+        r = N.ensure_system_text_settings(self.wine, self.prefix)
+        d = self._written(DESK)
+        self.assertEqual((d["FontSmoothingType"][1], d["FontSmoothingOrientation"][1]), ("2", "1"))
+        self.assertEqual(self._written(WM)["MenuFont"], ("REG_BINARY", N.system_ui_logfont("Segoe UI", 9).hex()))
+        self.assertEqual((r["smoothing"], r["ui_font"]), ("cleartype", "Segoe UI 9 pt"))
+
+    def test_219_like_selawik_without_the_fix(self):
+        self._selawik()
+        self._tahoma(STRIKES)
+        r = N.ensure_system_text_settings(self.wine, self.prefix)
+        self.assertEqual(self._written(DESK), self.WINE_DESKTOP)
+        self.assertEqual(self._written(WM)["MenuFont"], ("REG_BINARY", N.system_ui_logfont("Segoe UI", 9).hex()))
+        self.assertEqual((r["smoothing"], r["ui_font"]), ("wine-default", "Segoe UI 9 pt"))
+
+    def test_218_like_neither(self):
+        self._tahoma(STRIKES)
+        r = N.ensure_system_text_settings(self.wine, self.prefix)
+        self.assertEqual(self._written(DESK), self.WINE_DESKTOP)
+        for name in SIX:
+            self.assertEqual(self._written(WM)[name], ("REG_BINARY", self.WINE_FIRST_BOOT[name]), name)
+        self.assertEqual((r["smoothing"], r["ui_font"]), ("wine-default", "Tahoma 10/8 pt"))
+
+    def test_without_the_fix_the_environment_does_not_turn_cleartype_on(self):
+        self._tahoma(STRIKES)
+        for mode in ("cleartype", "bgr"):
+            self.writes.clear()
+            os.environ["NEUTRON_FONT_SMOOTHING"] = mode
+            N.ensure_system_text_settings(self.wine, self.prefix)
+            self.assertEqual(self._written(DESK), self.WINE_DESKTOP, mode)
+
+    def test_strikes_in_bold_tahoma_or_an_unreadable_tahoma_count_as_no_fix(self):
+        self._tahoma(NO_STRIKES, bold=STRIKES)
+        self.assertFalse(N._runtime_cleartype_ready(self.wine))
+        self._tahoma(NO_STRIKES, bold=NO_STRIKES)
+        self.assertTrue(N._runtime_cleartype_ready(self.wine))
+        open(os.path.join(self.fonts, "tahoma.ttf"), "w").close()
+        self.assertFalse(N._runtime_cleartype_ready(self.wine))
+        os.remove(os.path.join(self.fonts, "tahoma.ttf"))
+        self.assertFalse(N._runtime_cleartype_ready(self.wine))
 
     def test_idempotent(self):
         self._selawik()

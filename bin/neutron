@@ -4018,6 +4018,13 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
 #    programs that ask Windows (SystemParametersInfo SPI_GETFONTSMOOTHINGTYPE: Qt, Chromium, WPF, Photoshop) see.
 #    Nothing else is written: his Windows 11 (probe rounds 42/43) has FontSmoothingGamma 0, which Wine's own default
 #    already is, and no Avalon.Graphics values.
+#    ⛔ ClearType only on a runtime whose Tahoma has no bitmap strikes. Photoshop reads SPI_GETFONTSMOOTHINGTYPE (the
+#    registry value, no patch involved) and, when it says ClearType and the font FILE has an EBLC/EBDT strike at the
+#    label's size, draws its panel labels through GDI as 1-bit strike text: jagged "Normal", "Background", "Opacity:"
+#    at 100 % (psct 2026-11-19, A/B with only the font file changed). Wine's tahoma.ttf/tahomabd.ttf carried strikes at
+#    8-16 ppem until 11.10-220 moved them under Apple's tags bloc/bdat (FreeType still renders them, Photoshop does not
+#    look). On a runtime whose Tahoma still has EBLC/EBDT -- or that cannot be read -- Wine's own values (FontSmoothingType
+#    1) are written, whatever NEUTRON_FONT_SMOOTHING says, so such a runtime keeps today's Photoshop.
 #    NEUTRON_FONT_SMOOTHING=grayscale|bgr chooses another mode: grayscale for a panel without RGB stripes (rotated,
 #    OLED pentile), bgr for a BGR panel. Read from the environment of `prefix provision` / `fonts repair`, else from
 #    the prefix's neutron-env.conf, so `neutron update` (which re-provisions every prefix) keeps a choice made there.
@@ -4040,6 +4047,40 @@ SYSTEM_UI_FONT_VALUES = ("CaptionFont", "SmCaptionFont", "MenuFont", "MessageFon
 SYSTEM_UI_FONT = ("Segoe UI", 9)             # Windows 10/11, all six
 # A new Wine prefix's values, for a runtime without Selawik: (face, points) per value.
 SYSTEM_UI_FONTS_WINE = {name: ("Tahoma", 10 if name == "CaptionFont" else 8) for name in SYSTEM_UI_FONT_VALUES}
+
+
+def _font_table_tags(path):
+    """The table tags of a TrueType/OpenType file (first font of a collection), or None when unreadable."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read(12 + 16 * 64)
+            off = struct.unpack(">I", d[12:16])[0] if d[:4] == b"ttcf" else 0
+            if off:
+                f.seek(off)
+                d = f.read(12 + 16 * 64)
+        n = struct.unpack(">H", d[4:6])[0]
+        if not n or len(d) < 12 + 16 * n:
+            return None
+        return {d[12 + 16 * i:16 + 16 * i].decode("latin1") for i in range(n)}
+    except (OSError, struct.error):
+        return None
+
+
+def _runtime_cleartype_ready(wine):
+    """True when the runtime's Tahoma (share/wine/fonts tahoma.ttf, and tahomabd.ttf when shipped) has no EBLC/EBDT
+    bitmap strikes, so Photoshop draws its own smooth labels under ClearType (see above). False when a file has them or
+    tahoma.ttf cannot be read."""
+    wfd = _wine_fonts_dir(wine) if wine else None
+    if not wfd:
+        return False
+    for name in ("tahoma.ttf", "tahomabd.ttf"):
+        path = os.path.join(wfd, name)
+        if name != "tahoma.ttf" and not os.path.exists(path):
+            continue
+        tags = _font_table_tags(path)
+        if tags is None or tags & {"EBLC", "EBDT"}:
+            return False
+    return True
 
 
 def font_smoothing_mode(prefix=None):
@@ -4066,9 +4107,9 @@ def expected_system_ui_fonts(wine):
 
 def ensure_system_text_settings(wine, prefix):
     """Write the font smoothing mode and the six system UI fonts (see above). Idempotent.
-    Returns {ok, smoothing: mode, ui_font: "Segoe UI 9 pt" or the Wine defaults' "Tahoma 10/8 pt"}."""
-    mode = font_smoothing_mode(prefix)
-    on, ftype, orientation = FONT_SMOOTHING_MODES[mode]
+    Returns {ok, smoothing: mode or "wine-default", ui_font: "Segoe UI 9 pt" or the Wine defaults' "Tahoma 10/8 pt"}."""
+    mode = font_smoothing_mode(prefix) if _runtime_cleartype_ready(wine) else "wine-default"
+    on, ftype, orientation = FONT_SMOOTHING_MODES.get(mode, FONT_SMOOTHING_MODES["grayscale"])
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothing", "REG_SZ", on)
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingType", "REG_DWORD", str(ftype))
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingOrientation", "REG_DWORD", str(orientation))
