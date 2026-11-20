@@ -8714,6 +8714,11 @@ def cmd_launch(args):
         # A program's Start-menu entry may be a launcher that starts the program and exits 0 (Filmora's), which
         # Windows calls a successful start: supervise the program it started instead.
         handed_off = None
+        if program and program.get("link") and proc.returncode == 0:
+            # A link's command that passed the link to the running program and exited, as on Windows.
+            emit({"ok": True, "launched": True, "app": args.app, "pid": proc.pid, "handed_over": True,
+                  "log": log_path}, args.json)
+            return EX_OK
         if program and proc.returncode == 0:
             for _ in range(20):
                 handed_off = _program_pids(prefix).get(args.app[len("program-"):])
@@ -8732,7 +8737,7 @@ def cmd_launch(args):
           "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
           **({"notice": X11_NOTICE} if display_mode == "x11" else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
-    if program and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0":
+    if program and not program.get("link") and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0":
         _start_program_scheme_watch(prefix, args.app[len("program-"):], pid)
     return EX_OK
 
@@ -12321,14 +12326,20 @@ _URL_SCHEMES_NEVER_CLAIMED = {"http", "https", "ftp", "ftps", "sftp", "file", "m
                               "callto", "webcal", "ldap", "smb", "nfs", "magnet", "steam", "geo"}
 
 
+def _claimable_url_scheme(key, vals):
+    """Whether Classes\\<key> (`vals` its values) is a URL scheme a prefix may answer for on the desktop: a "URL
+    Protocol" value, a scheme's name, not one of the desktop's own (_URL_SCHEMES_NEVER_CLAIMED) nor Windows' ms-*."""
+    return ("\\" not in key and "URL Protocol" in vals and key not in _URL_SCHEMES_NEVER_CLAIMED
+            and not key.startswith("ms-") and bool(re.fullmatch(r"[a-z][a-z0-9+.-]*", key)))
+
+
 def _program_url_schemes(classes, prog):
     """The URL schemes registered (Classes\\<scheme> with a "URL Protocol" value; HKCU over HKLM, as on Windows) whose
     open command starts this program's exe, lowercased and sorted. `classes` is _reg_classes(prefix)."""
     exe = (prog.get("exe") or "").replace("/", "\\").lower()
     out = []
     for key, vals in classes.items():
-        if "\\" in key or "URL Protocol" not in vals or key in _URL_SCHEMES_NEVER_CLAIMED \
-                or key.startswith("ms-") or not re.fullmatch(r"[a-z][a-z0-9+.-]*", key):
+        if not _claimable_url_scheme(key, vals):
             continue
         cmd = classes.get(key + "\\shell\\open\\command", {}).get("", "").strip()
         m = re.match(r'"([^"]+)"|(\S+)', cmd)
@@ -12345,6 +12356,134 @@ def _program_url_schemes(classes, prog):
             if low.startswith(exe) and (len(low) == len(exe) or low[len(exe)].isspace()):
                 out.append(key)
     return sorted(out)
+
+
+# Every other URL scheme a program in the prefix registers (2026-11-20, AutoCAD 2027). AutoCAD's sign-in belongs to
+# Autodesk Identity Manager, not to acad.exe: on "Sign in" it writes HKCU\Software\Classes\adskidmgr and adsk.idmgr
+# ("URL Protocol", `"...\AdskIdentityManager.exe" "%1"`), opens Autodesk's sign-in page in the default browser, and the
+# page hands the reply back as an adskidmgr:// link. On Windows ANY registered scheme reaches its command (the shell
+# looks it up in HKEY_CLASSES_ROOT, HKCU over HKLM), whoever registered it. Here only schemes whose command starts a
+# recorded program's exe had a desktop handler, so the reply had none and the sign-in never came back. So each prefix
+# also gets one hidden entry, neutron-links-<prefix>.desktop, for every other scheme registered in it; it runs
+# `programs open-link`, which runs the scheme's registered command in that prefix, as Windows' ShellExecute does.
+# Not claimed: the desktop's own schemes (_URL_SCHEMES_NEVER_CLAIMED, ms-*), and any scheme an application outside
+# Neutron already lists (a native Zoom, Steam or Discord keeps its links). The default handler follows
+# repair_mime_defaults: a live default is never replaced, so with one scheme in two prefixes the first prefix that
+# claimed it keeps it, and open-link hands the link to the other prefix when the command's program runs only there.
+# Kill switch NEUTRON_LINK_ENTRY=0: no link entry (an existing one is removed on the next refresh).
+_LINK_ENTRY = "neutron-links-%s.desktop"
+
+
+def _prefix_link_schemes(classes, taken=()):
+    """{scheme: command} for the URL schemes registered in the prefix (`classes` = _reg_classes) that have an open
+    command and that no program entry takes (`taken`)."""
+    out = {}
+    for key, vals in classes.items():
+        if key in taken or not _claimable_url_scheme(key, vals):
+            continue
+        cmd = classes.get(key + "\\shell\\open\\command", {}).get("", "").strip()
+        if cmd:
+            out[key] = cmd
+    return out
+
+
+def _foreign_scheme_handlers():
+    """The x-scheme-handler/<scheme> schemes that a desktop entry outside Neutron lists (any applications folder of
+    XDG_DATA_HOME / XDG_DATA_DIRS), lowercased."""
+    dirs = [APPS_DIR] + [os.path.join(d, "applications")
+                         for d in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":") if d]
+    out = set()
+    for d in dirs:
+        for path in glob.glob(os.path.join(d, "**", "*.desktop"), recursive=True):
+            if os.path.basename(path).startswith("neutron-"):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    m = re.search(r"^MimeType=(.*)$", f.read(), re.M)
+            except OSError:
+                continue
+            for t in (m.group(1).split(";") if m else []):
+                if t.lower().startswith("x-scheme-handler/"):
+                    out.add(t[len("x-scheme-handler/"):].strip().lower())
+    return out
+
+
+def _prefix_link_entry_schemes_wanted(prefix, classes=None, taken=None):
+    """The schemes the prefix's link entry should list, sorted."""
+    if os.environ.get("NEUTRON_LINK_ENTRY") == "0":
+        return []
+    classes = _reg_classes(prefix) if classes is None else classes
+    if taken is None:
+        taken = {s for v in _prefix_program_schemes(prefix, classes).values() for s in v}
+    schemes = _prefix_link_schemes(classes, taken)
+    if not schemes:
+        return []
+    foreign = _foreign_scheme_handlers()
+    return sorted(s for s in schemes if s not in foreign)
+
+
+def _link_entry_path(prefix):
+    return os.path.join(APPS_DIR, _LINK_ENTRY % _prefix_slug(prefix))
+
+
+def _link_entry_schemes(prefix):
+    """The schemes the prefix's link entry lists, sorted ([] when it has none)."""
+    try:
+        with open(_link_entry_path(prefix)) as f:
+            text = f.read()
+    except OSError:
+        return []
+    m = re.search(r"^MimeType=(.*)$", text, re.M)
+    return sorted(t[len("x-scheme-handler/"):] for t in (m.group(1).split(";") if m else [])
+                  if t.startswith("x-scheme-handler/"))
+
+
+def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None):
+    """Write (or remove) the prefix's link entry for its schemes (_prefix_link_entry_schemes_wanted) and make it their
+    default handler where no live one is. Returns (schemes, changed)."""
+    schemes = _prefix_link_entry_schemes_wanted(prefix, classes, taken)
+    path = _link_entry_path(prefix)
+    if not schemes:
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+                return [], True
+            except OSError as e:
+                log("link entry: removing %s failed: %s" % (path, e))
+        return [], False
+    mimes = ["x-scheme-handler/" + s for s in schemes]
+    body = ("[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Windows links (%s)\n"
+            "Comment=Opens links that programs in this Neutron prefix registered for\n"
+            "Exec=env %s %s neutron programs open-link --prefix %s %%u\n"
+            "Icon=collider\n"
+            "Terminal=false\n"
+            "NoDisplay=true\n"
+            "MimeType=%s\n"
+            "StartupNotify=false\n"
+            % (os.path.basename(os.path.normpath(prefix)),
+               desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
+               desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % (pinned_version or _menu_runtime_version())),
+               desktop_exec_arg(prefix), "".join(m + ";" for m in mimes)))
+    changed = False
+    try:
+        os.makedirs(APPS_DIR, exist_ok=True)
+        prev = ""
+        if os.path.isfile(path):
+            with open(path) as f:
+                prev = f.read()
+        if prev != body:
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+            changed = True
+    except OSError as e:
+        log("link entry: %s failed: %s" % (path, e))
+        return [], False
+    repair_mime_defaults(APPS_DIR, [{"app": "links-" + _prefix_slug(prefix), "file": os.path.basename(path),
+                                     "mime": mimes}])
+    return schemes, changed
 
 
 def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
@@ -12450,6 +12589,9 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
             log("desktop entry: removing %s failed: %s" % (entry, e))
     if len(keep) != len(recorded):
         _save_programs(prefix, keep)
+    # Every other scheme registered in the prefix: its link entry (_LINK_ENTRY).
+    if register_prefix_link_entry(prefix, pinned_version, classes, schemes_taken)[1]:
+        changed = True
     if changed and refresh:
         refresh_desktop_caches(APPS_DIR)
     return written
@@ -12469,10 +12611,10 @@ _SCHEME_WATCH_POLL = 2.0
 _SCHEME_WATCH_AFTER_EXIT = 45      # one wineserver save period and some: the session may outlive the program
 
 
-def _prefix_program_schemes(prefix):
+def _prefix_program_schemes(prefix, classes=None):
     """{program id: [scheme, ...]} the registry on disk gives the recorded programs, each scheme on the first entry for
-    its exe, as register_program_desktop_entries assigns them."""
-    classes, taken, out = _reg_classes(prefix), set(), {}
+    its exe, as register_program_desktop_entries assigns them. `classes`: _reg_classes(prefix), read here if None."""
+    classes, taken, out = _reg_classes(prefix) if classes is None else classes, set(), {}
     for prog in _load_programs(prefix):
         now = _program_now(prefix, prog)
         if not now["path"]:
@@ -12512,9 +12654,13 @@ def _program_entry_pin(prefix, prog_id):
 def refresh_program_schemes(prefix, prog_id):
     """Re-make the prefix's program entries when the registry gives a program with an entry other schemes than the
     entry lists; the runtime stays the one the entry pins. Returns the program entries made, or [] when none changed."""
-    want = _prefix_program_schemes(prefix)
+    classes = _reg_classes(prefix)
+    want = _prefix_program_schemes(prefix, classes)
     stale = [i for i, schemes in want.items()
              if _program_entry_schemes(prefix, i) not in (None, sorted(schemes))]
+    taken = {s for v in want.values() for s in v}
+    if _link_entry_schemes(prefix) != _prefix_link_entry_schemes_wanted(prefix, classes, taken):
+        stale.append("links")
     if not stale:
         return []
     log("program URL schemes changed (%s): menu entries re-made" % ", ".join(stale))
@@ -13207,6 +13353,109 @@ def cmd_programs_launch(args):
     if scheme:
         prefix, args.name = _link_prefix(prefix, args.name, scheme)
     args.program_profile = _program_launch_profile(args, prefix, args.name)
+    return cmd_launch(args)
+
+
+def _link_command(prefix, cmd, link):
+    """(Linux exe, [args]) of a scheme's registered open command with the link in it, the way ShellExecute builds the
+    command line: %1 and %L are the link, %* every argument (the link). An unquoted command whose path has spaces is
+    read as CreateProcess reads it: the shortest space-delimited start that names a file. None when no exe is found."""
+    if cmd.startswith('"'):
+        win_exe, _, rest = cmd[1:].partition('"')
+    else:
+        parts, win_exe, rest = cmd.split(" "), cmd, ""
+        for i in range(1, len(parts) + 1):
+            cand = " ".join(parts[:i])
+            if _prefix_unix_path(prefix, cand):
+                win_exe, rest = cand, " ".join(parts[i:])
+                break
+    exe = _prefix_unix_path(prefix, win_exe.strip())
+    if not exe or not os.path.isfile(exe):
+        return None
+    args = [re.sub(r"%[1Ll*]", lambda m: link, a) for a in _win_split_args(rest.strip())]
+    return exe, args
+
+
+def _link_target_prefix(prefix, scheme, win_exe):
+    """The prefix a `scheme:` link goes to. As Windows' one registered command reaches the RUNNING program (a sign-in's
+    reply must reach the copy that started the sign-in): this prefix when the command's program runs here or nowhere;
+    else the one other prefix that registers the scheme for the same exe and runs it. Windows has no equivalent of the
+    second prefix (one registry per user); with the program running in several, the link stays here."""
+    want = win_exe.replace("\\", "/").lower()
+
+    def runs(p):
+        return any(is_app and _proc_win_exe(pid).lower() == want for pid, _c, is_app in _prefix_procs(p))
+    if runs(prefix):
+        return prefix
+    hits = []
+    for other in neutron_prefixes():
+        if os.path.realpath(other) == os.path.realpath(prefix):
+            continue
+        cmd = _prefix_link_schemes(_reg_classes(other)).get(scheme, "")
+        m = re.match(r'"([^"]+)"|(\S+)', cmd)
+        if m and (m.group(1) or m.group(2)).replace("\\", "/").lower() == want and runs(other):
+            hits.append(other)
+    if len(hits) == 1:
+        log("%s link: its program runs in %s, not in %s -- handing it the link" % (scheme, hits[0], prefix))
+        return hits[0]
+    return prefix
+
+
+def _link_app(prefix, exe):
+    """The APP_PROFILES id whose exe `exe` (a Linux path in the prefix) is, the year in its folder aside (the app's launch
+    starts its newest year, as its menu entry does), else None."""
+    def norm(path):
+        return re.sub(r"(?<![0-9])20[0-9]{2}(?![0-9])", "#", path.replace("\\", "/").lower())
+    rel = norm(os.path.join("drive_c", os.path.relpath(exe, os.path.join(prefix, "drive_c"))))
+    for app, prof in APP_PROFILES.items():
+        if prof.get("exe") and norm(prof["exe"]) == rel:
+            return app
+    return None
+
+
+def cmd_programs_open_link(args):
+    """`neutron programs open-link LINK`: what the prefix's link entry (_LINK_ENTRY) runs for a link in a scheme
+    registered in the prefix. A scheme a recorded program's exe owns goes to `programs launch` (the program's entry
+    path); any other runs its registered open command in the prefix, as ShellExecute runs it on Windows."""
+    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
+    if not prefix:
+        die({"launched": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
+            EX_BADPREFIX, args.json)
+    link = args.link
+    scheme = _url_scheme(link)
+    classes = _reg_classes(prefix)
+    if not scheme or not _claimable_url_scheme(scheme, classes.get(scheme, {})):
+        die({"launched": False, "reason": "%r is not a link in a URL scheme registered in this prefix" % link},
+            EX_FAIL, args.json)
+    for prog in _load_programs(prefix):
+        now = _program_now(prefix, prog)
+        if now["path"] and scheme in _program_url_schemes(classes, now):
+            args.name, args.project_file = now["id"], link
+            return cmd_programs_launch(args)
+    cmd = _prefix_link_schemes(classes).get(scheme)
+    m = re.match(r'"([^"]+)"|(\S+)', cmd or "")
+    if not m:
+        die({"launched": False, "reason": "no open command registered for %s: links" % scheme}, EX_FAIL, args.json)
+    target = _link_target_prefix(prefix, scheme, m.group(1) or m.group(2))
+    if target != prefix:
+        prefix, cmd = target, _prefix_link_schemes(_reg_classes(target)).get(scheme)
+    built = _link_command(prefix, cmd, link)
+    # An Adobe app's own scheme (Premiere's and After Effects' Frame.io sign-in adobe+ppro / adobe+aftereffects, Photoshop's
+    # adbps): the app starts as its menu entry starts it, with its profile, and gets the link as Windows' command gives it.
+    app = _link_app(prefix, built[0]) if built else None
+    if app:
+        log("%s link -> %s" % (scheme, APP_PROFILES[app]["name"]))
+        args.app, args.prefix, args.project_file, args.program_profile = app, prefix, link, None
+        return cmd_launch(args)
+    if not built:
+        die({"launched": False, "reason": "the command registered for %s: links is missing: %s" % (scheme, cmd)},
+            EX_FAIL, args.json)
+    exe, cmd_args = built
+    log("%s link -> %s (registered command)" % (scheme, exe))
+    args.app, args.prefix, args.project_file = "program-link-" + scheme, prefix, None
+    args.program_profile = {"name": "%s: link" % scheme, "exe": exe, "args": cmd_args, "cwd": "",
+                            "dxvk_conf": PROGRAMS_DXVK_CONF, "overrides": PROGRAMS_DLL_OVERRIDES, "env": {},
+                            "nvapi": True, "link": True}
     return cmd_launch(args)
 
 
@@ -14604,6 +14853,14 @@ def build_parser():
     pgr.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
     pgr.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
     pgr.set_defaults(func=cmd_programs_launch, project=None, software=False, gpu=False, with_=None, without=None)
+    pgo = pgsub.add_parser("open-link", help="open a link in a URL scheme a program in the prefix registered, as "
+                                             "Windows does (what the prefix's link handler runs)")
+    pgo.add_argument("link", metavar="LINK")
+    pgo.add_argument("--prefix", default=None)
+    pgo.add_argument("--log", action="store_true", help="always write a session log, as `launch --log`")
+    pgo.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
+    pgo.set_defaults(func=cmd_programs_open_link, project=None, project_file=None, software=False, gpu=False,
+                     with_=None, without=None, allow_restamp=False, scale=None)
     pgd = pgsub.add_parser("dotnet", help="add Microsoft .NET Framework 4.8 to the prefix, for programs that need it "
                                           "(about 120 MB from Microsoft, a few minutes)")
     pgd.add_argument("--prefix", default=None)
