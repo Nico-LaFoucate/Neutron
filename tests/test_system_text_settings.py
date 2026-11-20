@@ -8,13 +8,13 @@ text whose "." nearly vanished. Two Windows settings were still in Wine's Window
   came out 70 % gray. Measured on a real window (rprobe, Selawik -12 px): total ink 322 -> 442, "." darkest luma
   140 -> 48;
 - the system UI fonts: Windows has Segoe UI 9 pt in all six (his Windows probe: caption, small caption, menu, message,
-  status, icon = Segoe UI, -12 px at 96 dpi); the prefix had Tahoma 8 pt. Qt takes its application font from the
+  status, icon = Segoe UI, -12 px at 96 dpi); the prefix had Tahoma (caption 10 pt, the rest 8 pt). Qt takes its application font from the
   message font, so the License Wizard was laid out in Tahoma.
 
 His decision (2026-11-20): Windows' default text settings are the Beta 2 prefix default. `prefix provision` and
 `fonts repair` write both, and `neutron update` reaches existing prefixes by re-provisioning them onto the new runtime.
-The system fonts say "Segoe UI" only when the runtime ships Selawik; otherwise Wine's own default (Tahoma 8 pt) goes
-back in, so a prefix moved to an older runtime never keeps a 9 pt Tahoma. NEUTRON_FONT_SMOOTHING=grayscale|bgr chooses
+The system fonts say "Segoe UI" only when the runtime ships Selawik; otherwise a new Wine prefix's own six values go
+back in byte for byte, so an older runtime looks exactly as before. NEUTRON_FONT_SMOOTHING=grayscale|bgr chooses
 another smoothing mode, from the environment or the prefix's neutron-env.conf (so a re-provision keeps it). Nothing
 beyond what his Windows has is written (probe rounds 42/43: FontSmoothingGamma 0 = Wine's default, no Avalon.Graphics).
 
@@ -162,13 +162,21 @@ class SystemTextSettings(unittest.TestCase):
             self.assertEqual(w[name], want, name)
         self.assertEqual(r["ui_font"], "Segoe UI 9 pt")
 
-    def test_tahoma_8pt_goes_back_on_a_runtime_without_selawik(self):
+    # A new Wine prefix's six values (first boot, from Wine's aero.msstyles), read from user.reg of a prefix the previous
+    # CLI provisioned on runtime 11.10-218 (lab 2026-11-20): Tahoma, CaptionFont 10 pt, the other five 8 pt.
+    WINE_FIRST_BOOT = {
+        "CaptionFont": "0a000000000000000000000000000000900100000000000100000000" + "5400610068006f006d006100".ljust(128, "0"),
+        **{n: "08000000000000000000000000000000900100000000000100000000" + "5400610068006f006d006100".ljust(128, "0")
+           for n in SIX[1:]},
+    }
+
+    def test_wine_first_boot_values_go_back_on_a_runtime_without_selawik(self):
         r = N.ensure_system_text_settings(self.wine, self.prefix)
         w = self._written(WM)
-        want = ("REG_BINARY", N.system_ui_logfont("Tahoma", 8).hex())
+        self.assertEqual(sorted(w), sorted(SIX))
         for name in SIX:
-            self.assertEqual(w[name], want, name)
-        self.assertEqual(r["ui_font"], "Tahoma 8 pt")
+            self.assertEqual(w[name], ("REG_BINARY", self.WINE_FIRST_BOOT[name]), name)
+        self.assertEqual(r["ui_font"], "Tahoma 10/8 pt")
 
     def test_idempotent(self):
         self._selawik()

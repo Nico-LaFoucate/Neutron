@@ -4022,11 +4022,12 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
 #    OLED pentile), bgr for a BGR panel. Read from the environment of `prefix provision` / `fonts repair`, else from
 #    the prefix's neutron-env.conf, so `neutron update` (which re-provisions every prefix) keeps a choice made there.
 # 2. The system UI fonts (HKCU\Control Panel\Desktop\WindowMetrics CaptionFont, SmCaptionFont, MenuFont, MessageFont,
-#    StatusFont, IconFont). Windows: Segoe UI 9 pt, all six. Wine: Tahoma 8 pt. Menus, message boxes, captions and
-#    every toolkit that takes "the system font" (Qt: Toon Boom's License Wizard) were laid out for Segoe UI 9 pt.
-#    Written only when the runtime ships Selawik, the family "Segoe UI" then resolves to outside the Adobe UI text;
-#    on a runtime without it the Wine default (Tahoma 8 pt) is written back, so a prefix moved to an older runtime
-#    does not keep a 9 pt Tahoma.
+#    StatusFont, IconFont). Windows: Segoe UI 9 pt, all six. A Wine prefix: Tahoma, CaptionFont 10 pt and the other
+#    five 8 pt (what the first boot writes from Wine's aero.msstyles). Menus, message boxes, captions and every toolkit
+#    that takes "the system font" (Qt: Toon Boom's License Wizard) were laid out for Segoe UI 9 pt.
+#    Written only when the runtime ships Selawik, the family "Segoe UI" then resolves to outside the Adobe UI text.
+#    On a runtime without it, a new Wine prefix's six values are written back byte for byte (lab 2026-11-20: a prefix
+#    provisioned on 11.10-218 by the previous CLI), so an older runtime looks exactly as it did before this change.
 DESKTOP_KEY = r"HKCU\Control Panel\Desktop"
 WINDOW_METRICS_KEY = DESKTOP_KEY + r"\WindowMetrics"
 FONT_SMOOTHING_MODES = {
@@ -4036,8 +4037,9 @@ FONT_SMOOTHING_MODES = {
     "grayscale": ("2", 1, 1),       # = a new Wine prefix's values
 }
 SYSTEM_UI_FONT_VALUES = ("CaptionFont", "SmCaptionFont", "MenuFont", "MessageFont", "StatusFont", "IconFont")
-SYSTEM_UI_FONT = ("Segoe UI", 9)             # Windows 10/11
-SYSTEM_UI_FONT_FALLBACK = ("Tahoma", 8)      # Wine's default, for a runtime without Selawik
+SYSTEM_UI_FONT = ("Segoe UI", 9)             # Windows 10/11, all six
+# A new Wine prefix's values, for a runtime without Selawik: (face, points) per value.
+SYSTEM_UI_FONTS_WINE = {name: ("Tahoma", 10 if name == "CaptionFont" else 8) for name in SYSTEM_UI_FONT_VALUES}
 
 
 def font_smoothing_mode(prefix=None):
@@ -4055,24 +4057,27 @@ def system_ui_logfont(face, points, weight=400):
     return struct.pack("<5i8B", points, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0) + face.encode("utf-16-le").ljust(64, b"\0")
 
 
-def expected_system_ui_font(wine):
-    """(face, points) the six system UI fonts should carry with the runtime of `wine`."""
-    return SYSTEM_UI_FONT if _runtime_ships_selawik(wine) else SYSTEM_UI_FONT_FALLBACK
+def expected_system_ui_fonts(wine):
+    """{value name: (face, points)} for the six system UI fonts with the runtime of `wine`."""
+    if _runtime_ships_selawik(wine):
+        return {name: SYSTEM_UI_FONT for name in SYSTEM_UI_FONT_VALUES}
+    return dict(SYSTEM_UI_FONTS_WINE)
 
 
 def ensure_system_text_settings(wine, prefix):
     """Write the font smoothing mode and the six system UI fonts (see above). Idempotent.
-    Returns {ok, smoothing: mode, ui_font: "<face> <pt> pt"}."""
+    Returns {ok, smoothing: mode, ui_font: "Segoe UI 9 pt" or the Wine defaults' "Tahoma 10/8 pt"}."""
     mode = font_smoothing_mode(prefix)
     on, ftype, orientation = FONT_SMOOTHING_MODES[mode]
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothing", "REG_SZ", on)
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingType", "REG_DWORD", str(ftype))
     reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingOrientation", "REG_DWORD", str(orientation))
-    face, points = expected_system_ui_font(wine)
-    data = system_ui_logfont(face, points).hex()
+    fonts = expected_system_ui_fonts(wine)
     for name in SYSTEM_UI_FONT_VALUES:
-        reg_set(wine, prefix, WINDOW_METRICS_KEY, name, "REG_BINARY", data)
-    return {"ok": True, "smoothing": mode, "ui_font": "%s %d pt" % (face, points)}
+        reg_set(wine, prefix, WINDOW_METRICS_KEY, name, "REG_BINARY", system_ui_logfont(*fonts[name]).hex())
+    faces = sorted({face for face, _pt in fonts.values()})
+    sizes = "/".join(str(pt) for pt in sorted({pt for _f, pt in fonts.values()}, reverse=True))
+    return {"ok": True, "smoothing": mode, "ui_font": "%s %s pt" % (", ".join(faces), sizes)}
 
 
 def expected_font_replacements(runtime=None):
