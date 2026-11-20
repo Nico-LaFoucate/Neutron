@@ -934,6 +934,33 @@ def _read_env_conf(prefix):
     return out
 
 
+# vkd3d-proton (Direct3D 12) keeps its pipeline cache in VKD3D_SHADER_CACHE_PATH, or -- unset -- in the process's CURRENT
+# folder: vkd3d-proton.cache + vkd3d-proton.cache.write (libs/vkd3d/cache.c, "If not set, it is in current working
+# directory"). 2026-11-20 (acadfile): AutoCAD 2027 makes the user's Documents its current folder at startup, so both files
+# appeared in the user's own Documents (on his desktop: ~/Documents); every Adobe app left them beside its exe in Program
+# Files. Windows has no such files: a D3D12 driver keeps its shader cache in its own per-user cache folder. So every launch
+# names one folder per prefix, under the user's cache home (XDG_CACHE_HOME); with a folder named, vkd3d-proton splits the
+# files per program (vkd3d-proton.<exe>.cache), so two apps of one prefix never share or lock one file. DXVK 2.7 keeps no
+# cache file of its own (the driver's cache is used), so there is nothing to move for it. A VKD3D_SHADER_CACHE_PATH the
+# caller set wins; NEUTRON_VKD3D_CACHE_DIR=0 (environment or neutron-env.conf) leaves it unset, as before.
+# Files already written into a program's or the user's folder are left where they are: they are not ours to delete.
+VKD3D_CACHE_SUBDIR = os.path.join("neutron", "vkd3d-proton")
+
+
+def _vkd3d_cache_dir(prefix):
+    """<cache home>/neutron/vkd3d-proton/<prefix name>-<8 hex of its real path>, created; None if it cannot be made.
+    The hash keeps two prefixes with the same folder name apart; the name keeps the folder recognizable."""
+    import hashlib
+    try:
+        real = os.path.realpath(prefix)
+        tag = "%s-%s" % (_prefix_slug(real), hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
+        d = os.path.join(CACHE_HOME, VKD3D_CACHE_SUBDIR, tag)
+        os.makedirs(d, exist_ok=True)
+        return d
+    except (OSError, ValueError):
+        return None
+
+
 def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None, gpus=None):
     """Put one app's launch settings into `env`. THE one place they are computed: `neutron launch` calls
     it for the app it starts, and `write_appenv_conf` for every installed app, so an app started BY
@@ -986,6 +1013,11 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
             env[k] = v
             applied[k] = v
     env["DXVK_CONFIG_FILE"] = dxvk_conf
+    # vkd3d-proton's shader cache in a per-prefix cache folder (VKD3D_CACHE_DIR), never in the program's folder.
+    if env.get("NEUTRON_VKD3D_CACHE_DIR") != "0" and "VKD3D_SHADER_CACHE_PATH" not in protected:
+        cache = _vkd3d_cache_dir(prefix)
+        if cache:
+            env.setdefault("VKD3D_SHADER_CACHE_PATH", cache)
     if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF and env.get("NEUTRON_PROGRAMS_COMPOSITION") == "0":
         env["DXVK_CONFIG"] = ";".join(filter(None, (env.get("DXVK_CONFIG"), PROGRAMS_DXVK_COMPOSITION_OFF)))
     # CEF composition swap chains (see CEF_DXVK_COMPOSITION_ON): after the file's [CEPHtmlEngine.exe] = False.
