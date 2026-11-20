@@ -4006,6 +4006,75 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
     return {"ok": True, "written": written, "skipped": skipped}
 
 
+# --- System text settings, as Windows has them (2026-11-19; the Beta 2 prefix default, his decision 2026-11-20) ---------
+#
+# Two per-user Windows settings that a new Wine prefix starts with in their Windows 95 state:
+#
+# 1. Font smoothing. Windows: ClearType (HKCU\Control Panel\Desktop FontSmoothing "2", FontSmoothingType 2,
+#    FontSmoothingOrientation 1 = RGB). A Wine prefix: FontSmoothingType 1 (standard grayscale) -- and upstream Wine
+#    never read it: every font took the Linux desktop's fontconfig answer instead, so the same program drew gray text
+#    on one machine and subpixel text on the next. Runtimes with the "registry decides" win32u patch (11.10-220 on)
+#    draw what these values say (NEUTRON_FONT_SMOOTHING_REGISTRY=0 turns that off); on older runtimes they are what
+#    programs that ask Windows (SystemParametersInfo SPI_GETFONTSMOOTHINGTYPE: Qt, Chromium, WPF, Photoshop) see.
+#    Nothing else is written: his Windows 11 (probe rounds 42/43) has FontSmoothingGamma 0, which Wine's own default
+#    already is, and no Avalon.Graphics values.
+#    NEUTRON_FONT_SMOOTHING=grayscale|bgr chooses another mode: grayscale for a panel without RGB stripes (rotated,
+#    OLED pentile), bgr for a BGR panel. Read from the environment of `prefix provision` / `fonts repair`, else from
+#    the prefix's neutron-env.conf, so `neutron update` (which re-provisions every prefix) keeps a choice made there.
+# 2. The system UI fonts (HKCU\Control Panel\Desktop\WindowMetrics CaptionFont, SmCaptionFont, MenuFont, MessageFont,
+#    StatusFont, IconFont). Windows: Segoe UI 9 pt, all six. Wine: Tahoma 8 pt. Menus, message boxes, captions and
+#    every toolkit that takes "the system font" (Qt: Toon Boom's License Wizard) were laid out for Segoe UI 9 pt.
+#    Written only when the runtime ships Selawik, the family "Segoe UI" then resolves to outside the Adobe UI text;
+#    on a runtime without it the Wine default (Tahoma 8 pt) is written back, so a prefix moved to an older runtime
+#    does not keep a 9 pt Tahoma.
+DESKTOP_KEY = r"HKCU\Control Panel\Desktop"
+WINDOW_METRICS_KEY = DESKTOP_KEY + r"\WindowMetrics"
+FONT_SMOOTHING_MODES = {
+    # mode: (FontSmoothing, FontSmoothingType, FontSmoothingOrientation)
+    "cleartype": ("2", 2, 1),
+    "bgr": ("2", 2, 0),
+    "grayscale": ("2", 1, 1),       # = a new Wine prefix's values
+}
+SYSTEM_UI_FONT_VALUES = ("CaptionFont", "SmCaptionFont", "MenuFont", "MessageFont", "StatusFont", "IconFont")
+SYSTEM_UI_FONT = ("Segoe UI", 9)             # Windows 10/11
+SYSTEM_UI_FONT_FALLBACK = ("Tahoma", 8)      # Wine's default, for a runtime without Selawik
+
+
+def font_smoothing_mode(prefix=None):
+    """The smoothing mode to write: NEUTRON_FONT_SMOOTHING from the environment, else from the prefix's neutron-env.conf,
+    when it names a mode; else ClearType (the Windows default)."""
+    mode = os.environ.get("NEUTRON_FONT_SMOOTHING", "").strip().lower()
+    if not mode and prefix:
+        mode = _read_env_conf(prefix).get("NEUTRON_FONT_SMOOTHING", "").strip().lower()
+    return mode if mode in FONT_SMOOTHING_MODES else "cleartype"
+
+
+def system_ui_logfont(face, points, weight=400):
+    """The LOGFONTW Wine stores in WindowMetrics. A positive lfHeight is a point size there (Wine converts it with the
+    prefix's DPI: 9 pt = -12 px at 96 dpi, -21 px at 168), lfCharSet DEFAULT_CHARSET, 32 WCHARs of face name."""
+    return struct.pack("<5i8B", points, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0) + face.encode("utf-16-le").ljust(64, b"\0")
+
+
+def expected_system_ui_font(wine):
+    """(face, points) the six system UI fonts should carry with the runtime of `wine`."""
+    return SYSTEM_UI_FONT if _runtime_ships_selawik(wine) else SYSTEM_UI_FONT_FALLBACK
+
+
+def ensure_system_text_settings(wine, prefix):
+    """Write the font smoothing mode and the six system UI fonts (see above). Idempotent.
+    Returns {ok, smoothing: mode, ui_font: "<face> <pt> pt"}."""
+    mode = font_smoothing_mode(prefix)
+    on, ftype, orientation = FONT_SMOOTHING_MODES[mode]
+    reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothing", "REG_SZ", on)
+    reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingType", "REG_DWORD", str(ftype))
+    reg_set(wine, prefix, DESKTOP_KEY, "FontSmoothingOrientation", "REG_DWORD", str(orientation))
+    face, points = expected_system_ui_font(wine)
+    data = system_ui_logfont(face, points).hex()
+    for name in SYSTEM_UI_FONT_VALUES:
+        reg_set(wine, prefix, WINDOW_METRICS_KEY, name, "REG_BINARY", data)
+    return {"ok": True, "smoothing": mode, "ui_font": "%s %d pt" % (face, points)}
+
+
 def expected_font_replacements(runtime=None):
     """The replacement map a prefix should carry: the runtime's fonts.json when present, else
     the builtin PROVISION_FONT_REPLACEMENTS. ONE definition, shared by `prefix provision` (which
@@ -4499,6 +4568,7 @@ def repair_prefix_fonts(wine, prefix):
     n = register_prefix_fonts(wine, prefix)
     steps.append({"step": "font_register", "ok": n > 0, "count": n})
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, expected)})
+    steps.append({"step": "system_text_settings", **ensure_system_text_settings(wine, prefix)})
     # 🚨 WAIT FOR THE REGISTRY TO REACH DISK before judging. `reg import` returns as soon as its
     # own process exits, but the prefix's wineserver lingers ~3 s behind wine's system processes
     # and only writes system.reg when it shuts down. The first version of this function re-read
@@ -7042,6 +7112,8 @@ def cmd_prefix_provision(args):
     steps.append({"step": "font_register", "count": nfonts, "ok": True})
     # Segoe UI as a Windows font substitute too, so Microsoft's GDI+ finds it (see UI_FONT_SUBSTITUTES).
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, fonts)})
+    # ClearType and Segoe UI 9 pt system fonts, as a Windows desktop has them (see ensure_system_text_settings).
+    steps.append({"step": "system_text_settings", **ensure_system_text_settings(wine, prefix)})
 
     # 🚨 Repair the Roman defaults BEFORE anything launches. If every one of
     # times/arial/cour is a Wine substitute, CoolType has no PostScript name to
