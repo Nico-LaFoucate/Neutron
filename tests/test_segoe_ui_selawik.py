@@ -128,9 +128,10 @@ class SegoeUiSelawik(unittest.TestCase):
         self.assertEqual(self.substitutes(("ttf",))["Segoe UI"], "Adobe Clean")
 
     def test_microsoft_sans_serif_is_not_touched(self):
-        """Windows' Microsoft Sans Serif is its own font, not Segoe UI: Tahoma stays its stand-in."""
+        """Windows' Microsoft Sans Serif is its own font, not Segoe UI: never Selawik. (Its stand-in is Arial since
+        2026-11-20; this synthetic runtime has no arial.ttf, so Tahoma.)"""
         self.ship_selawik()
-        self.assertEqual(self.map["Microsoft Sans Serif"], ("Adobe Clean", "Tahoma"))
+        self.assertEqual(self.map["Microsoft Sans Serif"], ("Arial", "Tahoma"))
         self.assertEqual(self.substitutes()["Microsoft Sans Serif"], "Tahoma")
         self.writes.clear()
         self.assertEqual(self.substitutes(("ttf", "otf"))["Microsoft Sans Serif"], "Tahoma")

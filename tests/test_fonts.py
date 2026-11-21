@@ -123,7 +123,7 @@ class Prefix:
 
     def genuine_roman(self):
         self.font("times.ttf", "TimesNewRomanPSMT", mac_record=True)
-        self.font("arial.ttf", "ArialMT", mac_record=True)
+        self.font("arial.ttf", "ArialMT", mac_record=True, family="Arial")   # Microsoft Sans Serif's stand-in (11-20)
         self.font("cour.ttf", "CourierNewPSMT", mac_record=True)
 
     def wine_roman(self):
@@ -407,8 +407,8 @@ class FontsVerdict(unittest.TestCase):
         self.assertTrue(all(v[-1] == "Adobe Clean" for k, v in EXPECTED_MAP.items()
                             if isinstance(v, tuple) and k not in ("Segoe UI", "Microsoft Sans Serif")), EXPECTED_MAP)
         self.assertEqual(EXPECTED_MAP["Segoe UI"], ("Adobe Clean", "Selawik", "Tahoma"))
-        # Windows' UI sans (AutoCAD 2027 asks for it at every start): Tahoma when the prefix has no Adobe Clean (11-18)
-        self.assertEqual(EXPECTED_MAP["Microsoft Sans Serif"], ("Adobe Clean", "Tahoma"))
+        # Windows' UI sans (AutoCAD 2027 asks for it at every start): Arial has its widths, Tahoma the fallback (11-20)
+        self.assertEqual(EXPECTED_MAP["Microsoft Sans Serif"], ("Arial", "Tahoma"))
         self.assertEqual(EXPECTED_MAP["Segoe UI Symbol"][-1], "Adobe Clean")
 
     # --- Segoe UI Symbol: its stand-in must have its glyphs (Bridge's rating stars, 2026-11-07) --------

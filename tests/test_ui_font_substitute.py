@@ -92,10 +92,11 @@ class UiFontSubstitute(unittest.TestCase):
         self.assertEqual(r["written"], {"Segoe UI": "Tahoma", "Microsoft Sans Serif": "Tahoma"})
 
     def test_an_adobe_prefix_gets_adobe_clean(self):
+        """Segoe UI only: Microsoft Sans Serif's stand-in is Arial, else Tahoma (2026-11-20, test_microsoft_sans_serif_arial)."""
         with self.adobe_clean(True):
             N.ensure_ui_font_substitutes(self.wine, self.prefix, self.map)
         self.assertEqual(self.writes, [(SUBST, "Segoe UI", "REG_SZ", "Adobe Clean"),
-                                       (SUBST, "Microsoft Sans Serif", "REG_SZ", "Adobe Clean")])
+                                       (SUBST, "Microsoft Sans Serif", "REG_SZ", "Tahoma")])
 
     def test_adobe_clean_only_as_otf_is_not_a_gdiplus_family(self):     # KNOWN-BAD on a625891: "Adobe Clean" written
         """Microsoft's GDI+ reads TrueType outlines only: an alias to a family that is there only as .otf names nothing
@@ -118,7 +119,7 @@ class UiFontSubstitute(unittest.TestCase):
         """One file per style: GDI and GDI+ cannot pick different files."""
         with self.adobe_clean(True, formats=("ttf",)):
             r = N.ensure_ui_font_substitutes(self.wine, self.prefix, self.map)
-        self.assertEqual(r["written"], {"Segoe UI": "Adobe Clean", "Microsoft Sans Serif": "Adobe Clean"})
+        self.assertEqual(r["written"], {"Segoe UI": "Adobe Clean", "Microsoft Sans Serif": "Tahoma"})
 
     def test_truetype_outlines_by_the_first_bytes(self):
         fd = os.path.join(self.prefix, "drive_c", "windows", "Fonts")
@@ -146,8 +147,9 @@ class UiFontSubstitute(unittest.TestCase):
             self.assertNotIn(name, N.UI_FONT_SUBSTITUTES)
 
     def test_microsoft_sans_serif_names_an_installed_family(self):     # KNOWN-BAD before: "Adobe Clean" only
-        """AutoCAD's prefix has no Adobe Clean: the old one-name replacement resolved to nothing, so no substitute."""
-        self.assertEqual(N._replacement_choices(self.map["Microsoft Sans Serif"]), ["Adobe Clean", "Tahoma"])
+        """AutoCAD's prefix has no Adobe Clean: the old one-name replacement resolved to nothing, so no substitute.
+        (This synthetic runtime has no arial.ttf, so the Arial stand-in of 2026-11-20 falls back to Tahoma here.)"""
+        self.assertEqual(N._replacement_choices(self.map["Microsoft Sans Serif"]), ["Arial", "Tahoma"])
         with self.adobe_clean(False):
             self.assertEqual(N._installed_replacement_target(self.wine, self.prefix, self.map["Microsoft Sans Serif"]),
                              "Tahoma")

@@ -552,15 +552,23 @@ CJK_TC = ("Noto Sans CJK TC", "Source Han Sans TC", "Adobe Clean")
 CJK_TC_SERIF = ("Noto Serif CJK TC", "Source Han Serif TC", "Adobe Clean")
 CJK_KR = ("Noto Sans CJK KR", "Source Han Sans KR", "Adobe Clean")
 CJK_KR_SERIF = ("Noto Serif CJK KR", "Source Han Serif KR", "Adobe Clean")
+MICROSOFT_SANS_SERIF_STANDIN = ("Arial", "Tahoma")
+MICROSOFT_SANS_SERIF_LEGACY = ("Adobe Clean", "Tahoma")   # before 2026-11-20; NEUTRON_MSSANS_ARIAL=0 writes it again
 PROVISION_FONT_REPLACEMENTS = {
     "BIZ UDGothic": CJK_JA, "Calibri": "Adobe Clean",
     # Microsoft Sans Serif (micross.ttf) is a Windows font every Windows has, and Windows' "MS Shell Dlg" resolves to it,
     # so programs name it without checking: AutoCAD 2027's .NET UI asks for it at every start (System.Drawing new Font ->
-    # GdipCreateFontFamilyFromName) and logged "Font 'Microsoft Sans Serif' cannot be found" in a prefix without Adobe
-    # Clean, where this replacement named nothing installed. Tahoma (every runtime ships it) is Wine's own stand-in for the
-    # Windows UI sans and carries the same font links in Wine as Microsoft Sans Serif; Adobe Clean stays first so Adobe
-    # prefixes keep what they had. Also a FontSubstitute (UI_FONT_SUBSTITUTES), for Microsoft's GDI+.
-    "Microsoft Sans Serif": ("Adobe Clean", "Tahoma"), "MS Gothic": CJK_JA,
+    # GdipCreateFontFamilyFromName) and logged "Font 'Microsoft Sans Serif' cannot be found" in a prefix where this
+    # replacement named nothing installed. Also a FontSubstitute (UI_FONT_SUBSTITUTES), for Microsoft's GDI+.
+    # The stand-in is ARIAL (MICROSOFT_SANS_SERIF_STANDIN, 2026-11-20): dialogs are laid out in units of the font's
+    # average a-z/A-Z width, so a stand-in must have Microsoft Sans Serif's WIDTHS. Windows, 216 dpi, 8 pt (his run,
+    # round 46): average 13.96 px -> dialog base unit 14, "Files of type:" 136 px in AutoCAD's 147 px label. Arial: 13.92
+    # -> 14, 136 px (the Microsoft core-fonts Arial every prefix gets, and Wine's own arial.ttf alike). Tahoma, the
+    # stand-in before: 13.15 -> 13, 139 px in a 137 px label = the label wrapped and its second line was cut off
+    # (AutoCAD's Select File "Files of type:", 168 dpi: 107 px in 105). Adobe Clean is narrower still (12.28 -> 12), so it
+    # is no longer first even in Adobe prefixes. Tahoma stays as the fallback for a runtime without arial.ttf.
+    # NEUTRON_MSSANS_ARIAL=0 (environment or neutron-env.conf) writes the old ("Adobe Clean", "Tahoma") value again.
+    "Microsoft Sans Serif": MICROSOFT_SANS_SERIF_STANDIN, "MS Gothic": CJK_JA,
     "MS UI Gothic": CJK_JA, "Noto Sans JP": CJK_JA,
     "Noto Sans KR": CJK_KR, "Noto Sans SC": CJK_SC,
     "Noto Sans TC": CJK_TC, "Noto Serif JP": CJK_JA_SERIF,
@@ -3975,6 +3983,11 @@ def write_font_replacement(wine, prefix, name, value):
 #   and InDesign's, Animate's and Illustrator's menu bars read "Hkng Gfkv Nc{qwv" for "File Edit Layout" (test build 216).
 # Otherwise the alias is the next family of the replacement that is TrueType only: Selawik in a runtime that ships it
 # (2026-11-19; lab: GDI+ family "Selawik", Font.FromHfont Ok, VEGAS starts), else Tahoma: one TrueType file per style.
+# Microsoft Sans Serif's is Arial (2026-11-20, see PROVISION_FONT_REPLACEMENTS; lab: GDI+ family "Arial", status Ok; GDI
+# picks the same core-fonts arial.ttf). "MS Shell Dlg" is NOT pointed at it although Windows does that: Wine's dialogs
+# do not switch a DS_SHELLFONT template to "MS Shell Dlg 2" as Windows does, so every such dialog (Tahoma on Windows)
+# and all of Wine's own dialogs would move to Arial too; and Microsoft's GDI+ does not follow one substitute into
+# another ("MS Shell Dlg"="Microsoft Sans Serif" -> FontFamilyNotFound, lab 2026-11-20).
 UI_FONT_SUBSTITUTES = ("Segoe UI", "Microsoft Sans Serif")
 FONT_SUBSTITUTES_KEY = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
 
@@ -4002,9 +4015,25 @@ def _runtime_ships_selawik(wine):
     return bool(wfd) and os.path.isfile(os.path.join(wfd, SELAWIK_FILE))
 
 
+def _arial_files(wine, prefix):
+    """The Arial Regular files Wine loads for this prefix: windows/Fonts/arial.ttf (the Microsoft core fonts provision
+    installs) and the runtime's share/wine/fonts/arial.ttf (Wine's own, same widths). Both are TrueType."""
+    out = []
+    fd = os.path.join(prefix, "drive_c", "windows", "Fonts") if prefix else None
+    try:
+        out += [os.path.join(fd, f) for f in sorted(os.listdir(fd)) if f.lower() == "arial.ttf"] if fd else []
+    except OSError:
+        pass
+    wfd = _wine_fonts_dir(wine) if wine else None
+    if wfd and os.path.isfile(os.path.join(wfd, "arial.ttf")):
+        out.append(os.path.join(wfd, "arial.ttf"))
+    return out
+
+
 def _installed_replacement_target(wine, prefix, value, truetype=False):
     """The family Wine's font loader picks for a Replacements value: its first family that is in the prefix --
-    Adobe Clean when windows/Fonts has it (seed_adobe_clean), Selawik and Tahoma when the runtime ships them (Selawik is
+    Adobe Clean when windows/Fonts has it (seed_adobe_clean), Arial when windows/Fonts or the runtime has arial.ttf,
+    Selawik and Tahoma when the runtime ships them (Selawik is
     TrueType only, one file per style). None when none is there.
     truetype=True: the first family that is there in TrueType files ONLY, so GDI and Microsoft's GDI+ use the same
     file (what a FontSubstitutes alias may name; see UI_FONT_SUBSTITUTES)."""
@@ -4018,6 +4047,10 @@ def _installed_replacement_target(wine, prefix, value, truetype=False):
                 return fam
         if fam == SELAWIK and _runtime_ships_selawik(wine):
             return fam
+        if fam == "Arial":
+            files = _arial_files(wine, prefix)
+            if files and (not truetype or all(_font_file_has_truetype_outlines(f) for f in files)):
+                return fam
         if fam == "Tahoma" and wine and _wine_fonts_dir(wine):
             return fam
     return None
@@ -4153,10 +4186,20 @@ def ensure_system_text_settings(wine, prefix):
     return {"ok": True, "smoothing": mode, "ui_font": "%s %s pt" % (", ".join(faces), sizes)}
 
 
-def expected_font_replacements(runtime=None):
+def mssans_arial_enabled(prefix=None):
+    """False when NEUTRON_MSSANS_ARIAL=0 (environment first, else the prefix's neutron-env.conf): the Microsoft Sans Serif
+    stand-in goes back to MICROSOFT_SANS_SERIF_LEGACY (see PROVISION_FONT_REPLACEMENTS)."""
+    v = os.environ.get("NEUTRON_MSSANS_ARIAL", "").strip()
+    if not v and prefix:
+        v = _read_env_conf(prefix).get("NEUTRON_MSSANS_ARIAL", "").strip()
+    return v != "0"
+
+
+def expected_font_replacements(runtime=None, prefix=None):
     """The replacement map a prefix should carry: the runtime's fonts.json when present, else
     the builtin PROVISION_FONT_REPLACEMENTS. ONE definition, shared by `prefix provision` (which
-    writes it) and `fonts check` (which verifies it), so both agree on what "intact" means."""
+    writes it) and `fonts check` (which verifies it), so both agree on what "intact" means.
+    NEUTRON_MSSANS_ARIAL=0 (see mssans_arial_enabled) puts the old Microsoft Sans Serif value back."""
     fonts = dict(PROVISION_FONT_REPLACEMENTS)
     if runtime:
         try:
@@ -4166,6 +4209,8 @@ def expected_font_replacements(runtime=None):
                 fonts = {k: tuple(v) if isinstance(v, list) else v for k, v in bundled.items()}
         except Exception as e:
             log(f"runtime fonts.json unreadable ({e}); using builtin map")
+    if not mssans_arial_enabled(prefix) and fonts.get("Microsoft Sans Serif") == MICROSOFT_SANS_SERIF_STANDIN:
+        fonts["Microsoft Sans Serif"] = MICROSOFT_SANS_SERIF_LEGACY
     return fonts
 
 
@@ -4400,7 +4445,7 @@ def fonts_verdict(prefix):
     #    "font". Both halves are verified: the entries, AND that the target they point at is
     #    present and registered (a map pointing at an absent family is the same failure with an
     #    extra step). Added 2026-09-13 at the operator's request.
-    expected = expected_font_replacements(resolve_runtime())
+    expected = expected_font_replacements(resolve_runtime(), prefix)
     have = _prefix_font_replacements(prefix)
     rep_missing, rep_differ, rep_absent = [], {}, []
     if have is None:
@@ -4618,7 +4663,7 @@ def repair_prefix_fonts(wine, prefix):
         steps.append({"step": "ms_core_fonts", "ok": True, "present": present, "missing": []})
 
     # The replacement map: rewrite every entry that is missing or differs from the expected map.
-    expected = expected_font_replacements(resolve_runtime())
+    expected = expected_font_replacements(resolve_runtime(), prefix)
     have = _prefix_font_replacements(prefix) or {}
     to_write = [k for k in expected if have.get(k) != expected[k]]
     for k in to_write:
@@ -7161,7 +7206,7 @@ def cmd_prefix_provision(args):
                       "overrides": len(overrides), "files_staged": files_staged, "ok": True,
                       "builtins_refreshed": sorted(refreshed),
                       "builtins_bundle_only": sorted(unrefreshable)})
-    fonts = expected_font_replacements(runtime)
+    fonts = expected_font_replacements(runtime, prefix)
     for name, repl in fonts.items():
         write_font_replacement(wine, prefix, name, repl)
     event(args, event="progress", stage="fonts", pct=82, msg="applied the Adobe font replacement map")
