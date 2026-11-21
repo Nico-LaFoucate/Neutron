@@ -3984,12 +3984,24 @@ def write_font_replacement(wine, prefix, name, value):
 # Otherwise the alias is the next family of the replacement that is TrueType only: Selawik in a runtime that ships it
 # (2026-11-19; lab: GDI+ family "Selawik", Font.FromHfont Ok, VEGAS starts), else Tahoma: one TrueType file per style.
 # Microsoft Sans Serif's is Arial (2026-11-20, see PROVISION_FONT_REPLACEMENTS; lab: GDI+ family "Arial", status Ok; GDI
-# picks the same core-fonts arial.ttf). "MS Shell Dlg" is NOT pointed at it although Windows does that: Wine's dialogs
-# do not switch a DS_SHELLFONT template to "MS Shell Dlg 2" as Windows does, so every such dialog (Tahoma on Windows)
-# and all of Wine's own dialogs would move to Arial too; and Microsoft's GDI+ does not follow one substitute into
-# another ("MS Shell Dlg"="Microsoft Sans Serif" -> FontFamilyNotFound, lab 2026-11-20).
+# picks the same core-fonts arial.ttf).
+# "MS Shell Dlg" follows it (SHELL_DLG_SUBSTITUTE, 2026-11-21), as on Windows, where "MS Shell Dlg" IS Microsoft Sans
+# Serif (his Windows 11, msmet round 48: face "Microsoft Sans Serif", base units 6,13 / 11,24 / 14,29 at 96 / 168 / 216
+# dpi) while a DIALOGEX template with DS_SHELLFONT gets "MS Shell Dlg 2" = Tahoma (dlu round 46). Only on a runtime whose
+# user32 makes that DS_SHELLFONT switch (marker NEUTRON_DLG_SHELLFONT2 in both user32.dll): without it every DS_SHELLFONT
+# dialog (Tahoma on Windows) would move to Arial too. The alias names the RESOLVED family (Arial), not "Microsoft Sans
+# Serif": Microsoft's GDI+ does not follow one substitute into another (FontFamilyNotFound, lab 2026-11-20). Written
+# only over Wine's Western value "Tahoma" (or our own earlier value): a Japanese, Chinese or Korean prefix keeps the MS UI
+# Gothic / SimSun / Gulim / PMingLiU that Wine writes for its code page, as Windows does, and Wine's default font links
+# for that code page key on exactly that value (win32u font.c font_links_defaults_list).
+# NEUTRON_MSSANS_SHELLDLG=0 (environment or neutron-env.conf), or a runtime without the marker, writes "Tahoma" back
+# where the value is ours.
 UI_FONT_SUBSTITUTES = ("Segoe UI", "Microsoft Sans Serif")
 FONT_SUBSTITUTES_KEY = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
+SHELL_DLG = "MS Shell Dlg"
+SHELL_DLG_WINE_WESTERN = "Tahoma"          # what Wine writes for every non-CJK code page (win32u font.c nls_update_font_list)
+SHELL_DLG_SUBSTITUTE = "Microsoft Sans Serif"  # the UI_FONT_SUBSTITUTES entry whose resolved family "MS Shell Dlg" takes
+SHELL_DLG_USER32_MARK = b"NEUTRON_DLG_SHELLFONT2"
 
 
 def _font_file_has_truetype_outlines(path):
@@ -4056,9 +4068,51 @@ def _installed_replacement_target(wine, prefix, value, truetype=False):
     return None
 
 
+def _runtime_dialog_shellfont2(wine):
+    """True when the runtime of `wine` has the user32 that gives a DIALOGEX DS_SHELLFONT "MS Shell Dlg" template
+    "MS Shell Dlg 2" (SHELL_DLG_USER32_MARK in lib/wine/x86_64-windows/user32.dll, and in i386-windows/user32.dll when
+    the runtime has one). False for a build tree or an unreadable file."""
+    if not wine:
+        return False
+    lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(wine))), "lib", "wine")
+    dlls = [os.path.join(lib, "x86_64-windows", "user32.dll")]
+    if os.path.isdir(os.path.join(lib, "i386-windows")):
+        dlls.append(os.path.join(lib, "i386-windows", "user32.dll"))
+    return all(_has_marker(d, SHELL_DLG_USER32_MARK) for d in dlls)
+
+
+def mssans_shelldlg_enabled(prefix=None):
+    """False when NEUTRON_MSSANS_SHELLDLG=0 (environment first, else the prefix's neutron-env.conf): "MS Shell Dlg"
+    stays (or goes back to) Wine's "Tahoma" (see SHELL_DLG_SUBSTITUTE)."""
+    v = os.environ.get("NEUTRON_MSSANS_SHELLDLG", "").strip()
+    if not v and prefix:
+        v = _read_env_conf(prefix).get("NEUTRON_MSSANS_SHELLDLG", "").strip()
+    return v != "0"
+
+
+def _ensure_shell_dlg_substitute(wine, prefix, stand_in):
+    """FontSubstitutes "MS Shell Dlg" = `stand_in` (Microsoft Sans Serif's resolved family) where Wine's Western
+    "Tahoma" is, on a runtime with the DS_SHELLFONT user32; "Tahoma" back where the value is ours and the switch is off
+    or the runtime lacks it. Any other value (a CJK code page's) is kept. Returns the step's report."""
+    have = (_reg_section_values(os.path.join(prefix, "system.reg"),
+                                r"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes") or {}).get(SHELL_DLG)
+    want_on = bool(stand_in) and mssans_shelldlg_enabled(prefix) and _runtime_dialog_shellfont2(wine)
+    ours = {stand_in, "Arial"} - {None}
+    if want_on and have in (SHELL_DLG_WINE_WESTERN, stand_in):
+        if have != stand_in:
+            reg_set(wine, prefix, FONT_SUBSTITUTES_KEY, SHELL_DLG, "REG_SZ", stand_in)
+        return {"value": stand_in, "was": have, "written": have != stand_in}
+    if not want_on and have in ours:
+        reg_set(wine, prefix, FONT_SUBSTITUTES_KEY, SHELL_DLG, "REG_SZ", SHELL_DLG_WINE_WESTERN)
+        return {"value": SHELL_DLG_WINE_WESTERN, "was": have, "written": True}
+    return {"value": have, "was": have, "written": False,
+            "kept": "code page value" if want_on else "runtime without DS_SHELLFONT user32 or NEUTRON_MSSANS_SHELLDLG=0"}
+
+
 def ensure_ui_font_substitutes(wine, prefix, replacements):
-    """Write FontSubstitutes "<name>"="<the family its replacement resolves to>" for UI_FONT_SUBSTITUTES (see there).
-    Returns {ok, written: {name: family}, skipped: [names with no installed target]}."""
+    """Write FontSubstitutes "<name>"="<the family its replacement resolves to>" for UI_FONT_SUBSTITUTES (see there),
+    and "MS Shell Dlg" after Microsoft Sans Serif's (see SHELL_DLG_SUBSTITUTE).
+    Returns {ok, written: {name: family}, skipped: [names with no installed target], shell_dlg: {...}}."""
     written, skipped = {}, []
     for name in UI_FONT_SUBSTITUTES:
         target = (_installed_replacement_target(wine, prefix, replacements.get(name), truetype=True)
@@ -4068,7 +4122,11 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
             continue
         reg_set(wine, prefix, FONT_SUBSTITUTES_KEY, name, "REG_SZ", target)
         written[name] = target
-    return {"ok": True, "written": written, "skipped": skipped}
+    # Only Arial is Microsoft Sans Serif's widths (PROVISION_FONT_REPLACEMENTS); with the legacy stand-in (kill switch
+    # NEUTRON_MSSANS_ARIAL=0) "MS Shell Dlg" goes back to Tahoma.
+    stand_in = written.get(SHELL_DLG_SUBSTITUTE)
+    shell = _ensure_shell_dlg_substitute(wine, prefix, stand_in if stand_in == "Arial" else None)
+    return {"ok": True, "written": written, "skipped": skipped, "shell_dlg": shell}
 
 
 # --- System text settings, as Windows has them (2026-11-19; the Beta 2 prefix default, his decision 2026-11-20) ---------

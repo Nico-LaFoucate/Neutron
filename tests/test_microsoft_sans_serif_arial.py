@@ -152,7 +152,8 @@ class MicrosoftSansSerifArial(unittest.TestCase):
         self.assertEqual(N.expected_font_replacements(rt)[MSS], ("Liberation Sans", "Tahoma"))
 
     def test_ms_shell_dlg_is_not_substituted(self):
-        """Wine keeps "MS Shell Dlg"=Tahoma: no DS_SHELLFONT -> "MS Shell Dlg 2" switch in Wine's dialogs (see the top)."""
+        """On a runtime without the DS_SHELLFONT user32 (this synthetic one) "MS Shell Dlg" stays Wine's Tahoma; the
+        runtime that has it: tests/test_mssans_shell_dlg.py."""
         self.put(self.fonts, "arial.ttf")
         self.substitutes()
         self.assertNotIn("MS Shell Dlg", [w[1] for w in self.writes])
