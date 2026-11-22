@@ -352,7 +352,7 @@ WEBVIEW2_DEV_SOURCE = os.environ.get("NEUTRON_WEBVIEW2")
 # Microsoft offers only its recent majors (150-154 in October 2026), and only 133 and 140 (Adobe's
 # copies) have run under neutron-wine; anything else is flagged as untested. The pin is refreshed at release time;
 # if it has gone, the current list is read from Microsoft's download page.
-WEBVIEW2_TESTED_MAJORS = (133, 140)
+WEBVIEW2_TESTED_MAJORS = (133, 140, 154)   # 154 = the Fixed pin; lab 11-22 (wv154): Ps/Pr UXP WebViews == 140
 WEBVIEW2_FIXED_PIN = ("154.0.4258.62", "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/"
                       "files/b92cd7d9-6976-4f34-9708-47e80937c287/"
                       "Microsoft.WebView2.FixedVersionRuntime.154.0.4258.62.x64.cab")
@@ -2771,15 +2771,19 @@ def _adopt_adobe_webview2(prefix, app_dir):
                          "Microsoft", "EdgeWebView")
     if not os.path.isdir(adobe):
         return None
-    # version from '<version>.manifest'; fall back to a versioned subdir if the layout ever changes
+    # version from '<version>.manifest'. An Adobe update overwrites the runtime files in place but
+    # leaves the old build's manifest behind (lab 11-22: 133.0.3065.51.manifest next to 140's
+    # files and 140.0.3485.94.manifest), and listdir order is arbitrary -- so taking the first
+    # one registered "133" for 140 binaries. Take the HIGHEST version: updates only go up.
+    import re
     version = None
     try:
-        for name in os.listdir(adobe):
-            if name.endswith(".manifest") and name[:1].isdigit():
-                version = name[: -len(".manifest")]
-                break
+        found = [name[: -len(".manifest")] for name in os.listdir(adobe)
+                 if re.fullmatch(r"\d+\.\d+\.\d+\.\d+\.manifest", name)]
     except OSError:
         return None
+    if found:
+        version = max(found, key=lambda v: tuple(int(x) for x in v.split(".")))
     if not version:
         return None
     # sanity: it must actually look like a runtime

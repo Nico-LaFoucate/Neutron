@@ -64,3 +64,40 @@ class RegisterWebView2Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdoptAdobeWebView2Test(unittest.TestCase):
+    """Adobe's flat in-prefix runtime: an update leaves the old build's manifest behind."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="neutron-wv2a-")
+        self.addCleanup(shutil.rmtree, self.home)
+        self.cli = _load_cli({"HOME": self.home, "XDG_DATA_HOME": os.path.join(self.home, "share")})
+        self.prefix = os.path.join(self.home, "prefix")
+        self.adobe = os.path.join(self.prefix, "drive_c", "Program Files", "Common Files", "Adobe",
+                                  "Microsoft", "EdgeWebView")
+        os.makedirs(self.adobe)
+        open(os.path.join(self.adobe, "msedgewebview2.exe"), "wb").close()
+        self.app_dir = os.path.join(self.prefix, "drive_c", "Program Files (x86)", "Microsoft",
+                                    "EdgeWebView", "Application")
+
+    def test_takes_the_newest_manifest_when_an_old_one_is_left_behind(self):
+        for v in ("133.0.3065.51", "140.0.3485.94", "99.0.1.2"):
+            open(os.path.join(self.adobe, v + ".manifest"), "w").close()
+        self.assertEqual(self.cli._adopt_adobe_webview2(self.prefix, self.app_dir), "140.0.3485.94")
+        self.assertTrue(os.path.islink(os.path.join(self.app_dir, "140.0.3485.94")))
+        self.assertFalse(os.path.lexists(os.path.join(self.app_dir, "133.0.3065.51")))
+
+    def test_ignores_manifests_that_are_not_versions(self):
+        open(os.path.join(self.adobe, "140.0.3485.94.manifest"), "w").close()
+        open(os.path.join(self.adobe, "1-notes.manifest"), "w").close()
+        self.assertEqual(self.cli._adopt_adobe_webview2(self.prefix, self.app_dir), "140.0.3485.94")
+
+    def test_no_manifest_adopts_nothing(self):
+        self.assertIsNone(self.cli._adopt_adobe_webview2(self.prefix, self.app_dir))
+
+
+class TestedMajorsTest(unittest.TestCase):
+    def test_the_fixed_pin_is_a_tested_major(self):
+        cli = _load_cli({})
+        self.assertIn(int(cli.WEBVIEW2_FIXED_PIN[0].split(".")[0]), cli.WEBVIEW2_TESTED_MAJORS)
