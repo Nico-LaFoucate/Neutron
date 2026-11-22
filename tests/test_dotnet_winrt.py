@@ -2,6 +2,7 @@
 died with FileNotFoundException for System.Runtime.WindowsRuntime 4.0.0.0): `neutron programs dotnet` puts
 System.Runtime.WindowsRuntime and System.Runtime.WindowsRuntime.UI.Xaml where the KB4486153 cab's manifests put them, after
 an install and on a prefix that already has .NET 4.8 without them."""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 
 import hashlib
 import importlib.machinery

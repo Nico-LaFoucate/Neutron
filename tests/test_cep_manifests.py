@@ -14,6 +14,7 @@ validated against CEP12's own on 2026-10-12 (see cep_signature_status).
 
 Run:  python3 tests/test_cep_manifests.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import base64
 import hashlib
 import importlib.machinery

@@ -7,6 +7,7 @@ registry on disk, so a file manager shows Adobe's icon for .psd, .prproj and the
 
 Run:  python3 tests/test_file_type_icons.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

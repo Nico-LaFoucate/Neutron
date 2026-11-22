@@ -8,6 +8,7 @@ systems and Arch without [multilib] get a sentence instead. Each distro test bui
 
 Run:  python3 tests/test_prereq_install.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

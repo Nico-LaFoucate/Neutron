@@ -12,6 +12,7 @@ runtime, or wine. `fonts_verdict` never starts wine, which is what makes that po
 
 Run:  python3 tests/test_fonts.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

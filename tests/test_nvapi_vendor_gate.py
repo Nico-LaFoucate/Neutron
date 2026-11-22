@@ -16,6 +16,7 @@ Nothing here starts wine; the prefix is a temp dir with empty files where the ex
 
 Run:  python3 tests/test_nvapi_vendor_gate.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

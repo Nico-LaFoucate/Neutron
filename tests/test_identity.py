@@ -20,6 +20,7 @@ what wine leaves in /proc/<pid>/cmdline[0] -- so nothing here starts wine or tou
 
 Run:  python3 tests/test_identity.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import configparser
 import importlib.machinery
 import importlib.util

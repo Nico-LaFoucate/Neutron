@@ -1,4 +1,5 @@
 """register_webview2: what the WebView2 loader is told about the runtime in a prefix."""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 
 import importlib.machinery
 import importlib.util

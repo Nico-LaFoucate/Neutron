@@ -6,6 +6,7 @@ setup, or `--json` output (Collider parses that).
 
 Run:  python3 tests/test_setup_support_line.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import inspect

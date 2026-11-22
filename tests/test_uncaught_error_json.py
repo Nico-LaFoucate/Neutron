@@ -10,6 +10,7 @@ Known-bad: NEUTRON_CLI_UNDER_TEST=<pre-fix copy> fails both json tests (the exce
 
 Run:  python3 tests/test_uncaught_error_json.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import contextlib
 import errno
 import importlib.machinery

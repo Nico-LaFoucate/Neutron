@@ -13,6 +13,7 @@ CLI's name reader looks at. Adobe's own fonts are not redistributable.
 
 Run:  python3 tests/test_adobe_clean.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

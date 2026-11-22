@@ -12,6 +12,7 @@ Validated against the known-bad: on the pre-fix bin/neutron both windowless test
 
 Run:  python3 tests/test_teardown_grace.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import argparse
 import contextlib
 import io

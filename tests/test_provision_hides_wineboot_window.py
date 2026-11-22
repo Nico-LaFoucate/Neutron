@@ -8,6 +8,7 @@ stand-in `wine` that records its environment and then fails, so provision stops 
 
 Run:  python3 tests/test_provision_hides_wineboot_window.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import shutil
 import subprocess

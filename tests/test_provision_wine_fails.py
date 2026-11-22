@@ -9,6 +9,7 @@ installs nothing else. These run the CLI with a stand-in `wine` that fails the w
 
 Run:  python3 tests/test_provision_wine_fails.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import json
 import os
 import shutil

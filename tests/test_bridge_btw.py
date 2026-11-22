@@ -13,6 +13,7 @@ Direct3D 11, Audition through GDI), so blit-to-window never runs in them and the
 The prefixes are synthetic; nothing here starts wine.
 Run:  python3 tests/test_bridge_btw.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

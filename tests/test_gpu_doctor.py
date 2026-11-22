@@ -12,6 +12,7 @@ builds a fake filesystem root (sysfs, ICD files, libraries) and points the check
 
 Run:  python3 tests/test_gpu_doctor.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import contextlib
 import functools
 import importlib.machinery

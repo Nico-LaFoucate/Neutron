@@ -10,6 +10,7 @@ exactly as Wine writes it (doubled backslashes).
 
 Run:  python3 tests/test_browser_engine.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

@@ -11,6 +11,7 @@ the CLI is loaded with a temp HOME and each module-level path is read.
 
 Run:  python3 tests/test_xdg_dirs.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

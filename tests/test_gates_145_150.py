@@ -8,6 +8,7 @@ binary that reads it: a typo here would look like a clean negative result, the f
 
 Run:  python3 tests/test_gates_145_150.py      (NEUTRON_TEST_RUNTIME=<runtime dir> to point at a runtime)
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

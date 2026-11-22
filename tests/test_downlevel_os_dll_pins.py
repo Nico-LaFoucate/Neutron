@@ -9,6 +9,7 @@ got the 2010 files is repaired by the next `neutron update` / `prefix provision`
 Everything runs on a fake runtime and prefix in a temp directory; no wine is started (reg_import is replaced by a recorder).
 Run:  python3 tests/test_downlevel_os_dll_pins.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import json

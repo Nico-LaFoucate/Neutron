@@ -13,6 +13,7 @@ Windows-style argv[0], as in test_identity.py.
 
 Run:  python3 tests/test_mudhut_lock.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import json

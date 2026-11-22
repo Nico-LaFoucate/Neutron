@@ -11,6 +11,7 @@ here `subprocess.run` is a stand-in that writes the log where msiexec would.
 
 Run (from tests/):  python3 test_msi_verbose_log.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import shutil
 import subprocess

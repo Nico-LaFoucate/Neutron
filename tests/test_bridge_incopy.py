@@ -12,6 +12,7 @@ Hermetic: imports bin/neutron as a module; never runs wine.
 
 Run:  python3 tests/test_bridge_incopy.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

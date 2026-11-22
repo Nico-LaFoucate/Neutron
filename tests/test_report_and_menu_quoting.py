@@ -12,6 +12,7 @@
 
 Run:  python3 tests/test_report_and_menu_quoting.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import io

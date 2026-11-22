@@ -8,6 +8,7 @@ passing result alone, and does nothing more on later runs. The prefixes are synt
 
 Run:  python3 tests/test_camera_raw_gpu_retest.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

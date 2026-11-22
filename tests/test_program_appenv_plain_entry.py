@@ -7,6 +7,7 @@ than its own menu entry ran as the Proxy Generator. The entry without arguments 
 
 Run:  python3 tests/test_program_appenv_plain_entry.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import sys
 import unittest

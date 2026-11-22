@@ -9,6 +9,7 @@ is replaced by a stand-in that writes the shortcuts a real installer writes.
 
 Run:  python3 tests/test_programs.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import contextlib
 import importlib.machinery
 import importlib.util

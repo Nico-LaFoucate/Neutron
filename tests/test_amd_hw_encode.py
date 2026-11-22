@@ -16,6 +16,7 @@ Every test builds a fake filesystem root and a fake prefix; nothing is run.
 
 Run:  python3 tests/test_amd_hw_encode.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import contextlib
 import functools
 import io

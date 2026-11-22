@@ -12,6 +12,7 @@ the entry. Known-bad: NEUTRON_CLI_UNDER_TEST=<pre-fix copy> fails test_not_self_
 
 Run:  python3 tests/test_prefix_procs_self.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import json
 import os
 import subprocess

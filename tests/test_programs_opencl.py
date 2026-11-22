@@ -17,6 +17,7 @@ Nothing here starts wine. Helpers come from tests/test_programs.py and tests/tes
 
 Run:  python3 tests/test_programs_opencl.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import sys
 import unittest

@@ -10,6 +10,7 @@ Adobe's daemons, Wine's own programs and Microsoft runtimes are still swept as b
 
 Run:  python3 tests/test_teardown_third_party.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import argparse
 import importlib.machinery
 import importlib.util

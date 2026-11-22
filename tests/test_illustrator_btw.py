@@ -9,6 +9,7 @@ start Illustrator (Creative Cloud, Bridge) hand it the same setting through neut
 The prefixes are synthetic; nothing here starts wine.
 Run:  python3 tests/test_illustrator_btw.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

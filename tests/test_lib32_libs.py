@@ -10,6 +10,7 @@ fake root; a library counts only when the file there is 32-bit (Arch keeps 64-bi
 
 Run:  python3 tests/test_lib32_libs.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

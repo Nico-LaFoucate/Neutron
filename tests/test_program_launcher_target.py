@@ -17,6 +17,7 @@ Nothing here starts wine (the lab covers that: team/tb). Helpers come from tests
 
 Run:  python3 tests/test_program_launcher_target.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import sys
 import unittest

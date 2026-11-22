@@ -17,6 +17,7 @@ replaced by a recorder).
 
 Run:  python3 tests/test_natives_cleanup.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import hashlib
 import importlib.machinery
 import importlib.util

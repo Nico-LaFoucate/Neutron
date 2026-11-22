@@ -16,6 +16,7 @@ The invariants tested here:
 
 Run:  python3 tests/test_egl_vendor_gate.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import inspect

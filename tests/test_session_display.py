@@ -10,6 +10,7 @@ Known-bad: NEUTRON_CLI_UNDER_TEST=<beta.32> has no session_display (errors), and
 
 Run:  python3 tests/test_session_display.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

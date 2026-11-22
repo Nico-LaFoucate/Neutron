@@ -11,6 +11,7 @@ proved the second half: `programs launch cavalry cavalry://show/preferences` wit
 
 Run (from tests/):  python3 test_program_url_schemes.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import configparser
 import os
 import shutil

@@ -9,6 +9,7 @@ wine: reg_set is replaced by a recorder.
 
 Run:  python3 tests/test_acrobat_protected_mode.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

@@ -18,6 +18,7 @@ Nothing here starts wine: reg_set is recorded, the prefix and the runtime are sy
 
 Run:  python3 tests/test_mssans_shell_dlg.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

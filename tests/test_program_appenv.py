@@ -17,6 +17,7 @@ Nothing here starts wine (the lab covers that: team/pmi1). Helpers come from tes
 
 Run:  python3 tests/test_program_appenv.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import sys
 import unittest

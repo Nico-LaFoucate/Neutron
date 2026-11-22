@@ -12,6 +12,7 @@ acadsign 11-20). Each prefix now has a hidden link entry for every other scheme 
 
 Run (from tests/):  python3 test_prefix_link_entry.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import configparser
 import os
 import unittest

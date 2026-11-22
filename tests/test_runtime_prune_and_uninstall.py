@@ -11,6 +11,7 @@ per app version, and its tools folder. It now removes both, and refuses while Mu
 
 Run:  python3 tests/test_runtime_prune_and_uninstall.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import fcntl
 import importlib.machinery
 import importlib.util

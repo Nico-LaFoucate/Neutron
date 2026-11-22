@@ -8,6 +8,7 @@ cut-short connection) after each of DOWNLOAD_RETRY_DELAYS, never a 404, and setu
 
 Run:  python3 tests/test_download_retry.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import http.server
 import importlib.machinery
 import importlib.util

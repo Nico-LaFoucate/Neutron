@@ -25,6 +25,7 @@ and run_wine_work / registry_to_disk do not exist.
 
 Run:  python3 tests/test_provision_waits.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import signal
 import subprocess

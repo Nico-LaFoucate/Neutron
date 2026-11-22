@@ -24,6 +24,7 @@ Nothing here starts wine: reg_set is recorded, the runtime's fonts dir is synthe
 
 Run:  python3 tests/test_system_text_settings.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

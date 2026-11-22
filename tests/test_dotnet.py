@@ -1,5 +1,6 @@
 """Microsoft .NET Framework 4.8 as an opt-in step (`neutron programs dotnet`, C169): telling .NET Framework programs
 from native ones, telling Microsoft's .NET from Wine Mono, and what the install writes."""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 
 import importlib.machinery
 import importlib.util

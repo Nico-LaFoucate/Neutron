@@ -21,6 +21,7 @@ tests/test_program_appenv.py and tests/test_appenv.py.
 
 Run:  python3 tests/test_programs_ucrt.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import sys
 import unittest

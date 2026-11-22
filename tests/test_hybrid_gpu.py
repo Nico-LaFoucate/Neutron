@@ -10,6 +10,7 @@ NVIDIA with an iGPU also enabled, keep the environment they were tested with.
 
 Run:  python3 tests/test_hybrid_gpu.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

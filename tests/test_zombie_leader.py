@@ -17,6 +17,7 @@ errors there: the copy has no _proc_zombie_leader).
 
 Run:  python3 tests/test_zombie_leader.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import argparse
 import contextlib
 import importlib.machinery

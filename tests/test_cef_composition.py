@@ -14,6 +14,7 @@ Nothing here starts wine.
 
 Run:  python3 tests/test_cef_composition.py   (NEUTRON_TEST_CLI=<cli>, NEUTRON_TEST_RUNTIME=<runtime dir> optional)
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

@@ -9,6 +9,7 @@ the Control Panels and Fairlight utilities, but no DaVinci Resolve.
 
 Run:  python3 tests/test_program_shortcut_defext.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import os
 import shutil
 import sys

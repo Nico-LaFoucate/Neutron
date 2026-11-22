@@ -7,6 +7,7 @@ Nico-LaFoucate/Collider", which reads like a broken release. Other 403s keep the
 
 Run:  python3 tests/test_gh_rate_limit.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import email.message
 import importlib.machinery
 import importlib.util

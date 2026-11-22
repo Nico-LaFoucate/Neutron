@@ -7,6 +7,7 @@ winevulkan's vkQueueSubmit2 thunk without it). Its kill switch NEUTRON_VKD3D_LIS
 
 Run:  python3 tests/test_gates_151.py      (NEUTRON_TEST_RUNTIME=<runtime dir> to point at a runtime)
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os

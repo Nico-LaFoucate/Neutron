@@ -16,6 +16,7 @@ program, as Windows does, CEF excepted as in the Adobe confs. NEUTRON_PROGRAMS_C
 
 Run (from tests/):  python3 test_program_scheme_watch.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import configparser
 import os
 from unittest import mock

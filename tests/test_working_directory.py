@@ -8,6 +8,7 @@ plugin installer agent failed that way) and vkd3d-proton wrote its shader cache 
 
 Run:  python3 tests/test_working_directory.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import inspect

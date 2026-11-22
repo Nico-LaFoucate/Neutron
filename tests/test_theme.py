@@ -8,6 +8,7 @@ is how a format quietly rots.
 
 Run:  python3 tests/test_theme.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.util
 import os
 import re

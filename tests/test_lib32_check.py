@@ -7,6 +7,7 @@ and doctor reports it, both with the install command for the distribution. Each 
 
 Run:  python3 tests/test_lib32_check.py
 """
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import importlib.machinery
 import importlib.util
 import os
