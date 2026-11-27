@@ -244,6 +244,66 @@ class Report(FakeHome):
         self.assertEqual(text.count("=== neutron runtime 11.10-184"), 1)
         self.assertNotIn("header and", text)
 
+    # --- the #62 reporter's report (2026-11-26): a terminal launch keeps no log, so the report showed the day before's
+    def old_log_then_terminal_launch(self, prefix):
+        os.makedirs(self.cli.NEUTRON_LOGS_DIR)
+        old = os.path.join(self.cli.NEUTRON_LOGS_DIR, "lightroom-pfx-20261125-180200.log")
+        with open(old, "w") as f:
+            f.write("old run\n")
+        t = self.cli.time.mktime((2026, 11, 25, 18, 30, 0, 0, 0, -1))
+        os.utime(old, (t, t))
+        self.cli._note_launch("lightroom", prefix, None, True)      # what `neutron launch` in a terminal records
+        return old
+
+    def test_a_log_from_before_the_latest_launch_says_so_with_its_age(self):
+        prefix = self.fake_prefix("Pfx")
+        self.old_log_then_terminal_launch(prefix)
+        rc, text = self.run_report("--prefix", prefix, "--app", "lightroom")
+        self.assertEqual(rc, 0)
+        self.assertIn("== Log: lightroom-pfx-20261125-180200.log (2026-11-25 18:30, ", text)
+        self.assertIn(" ago, last 1 lines)", text)
+        self.assertIn("This log is NOT from the latest launch (the log is ", text)
+        self.assertIn("lightroom was last started ", text)
+        self.assertIn("It was started from a terminal, which keeps no log", text)
+        self.assertIn("`neutron launch lightroom --log`", text)
+        self.assertIn("old run", text)
+
+    def test_the_latest_launchs_own_log_has_no_note(self):
+        prefix = self.fake_prefix("Pfx")
+        self.old_log_then_terminal_launch(prefix)
+        new = os.path.join(self.cli.NEUTRON_LOGS_DIR, "lightroom-pfx-20261126-090000.log")
+        with open(new, "w") as f:
+            f.write("menu run\n")
+        self.cli._note_launch("lightroom", prefix, new, False)      # a menu launch, which writes its log
+        rc, text = self.run_report("--prefix", prefix, "--app", "lightroom")
+        self.assertIn("menu run", text)
+        self.assertNotIn("NOT from the latest launch", text)
+        self.assertNotIn("No log from the latest launch", text)
+
+    def test_no_log_at_all_after_a_terminal_launch(self):
+        prefix = self.fake_prefix("Pfx")
+        self.cli._note_launch("photoshop", prefix, None, True)
+        rc, text = self.run_report("--prefix", prefix, "--app", "photoshop")
+        self.assertIn("no session log found in", text)
+        self.assertIn("No log from the latest launch: photoshop was last started ", text)
+
+    def test_a_log_newer_than_the_last_note_is_the_newest_run(self):
+        """A launch that kept no note (an older CLI) after the noted one: its log is that run's."""
+        prefix = self.fake_prefix("Pfx")
+        self.cli._note_launch("lightroom", prefix, None, True)
+        os.makedirs(self.cli.NEUTRON_LOGS_DIR, exist_ok=True)
+        later = self.cli.time.strftime("%Y%m%d-%H%M%S", self.cli.time.localtime(self.cli.time.time() + 120))
+        with open(os.path.join(self.cli.NEUTRON_LOGS_DIR, "lightroom-pfx-%s.log" % later), "w") as f:
+            f.write("later run\n")
+        rc, text = self.run_report("--prefix", prefix, "--app", "lightroom")
+        self.assertIn("later run", text)
+        self.assertNotIn("latest launch", text)
+
+    def test_launch_records_every_start_beside_the_logs(self):
+        with open(_CLI, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("    _note_launch(args.app, prefix, log_path, interactive)\n", src)
+
     def test_launch_writes_the_header_end_the_report_looks_for(self):
         with open(_CLI, encoding="utf-8") as f:
             src = f.read()

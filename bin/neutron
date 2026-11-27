@@ -8847,6 +8847,7 @@ def cmd_launch(args):
         # the file would stay held by a process Collider does not supervise.
         if log_fh:
             log_fh.close()
+    _note_launch(args.app, prefix, log_path, interactive)
 
     # Brief liveness check: if Premiere dies instantly (bad env, missing DLL),
     # report that rather than a misleading "launched: true".
@@ -13847,6 +13848,100 @@ def report_prefix(prefix):
     return "\n".join(lines)
 
 
+def _launch_note_path(app, prefix):
+    return os.path.join(NEUTRON_LOGS_DIR, ".last-launch-%s-%s.json" % (app, _prefix_slug(prefix)))
+
+
+def _note_launch(app, prefix, log_path, interactive):
+    """Record this launch beside the logs: when, and which log it wrote (None from a terminal, which keeps none). A few
+    bytes per app and prefix, so `neutron report` can say when the newest log is not from the latest launch (the #62
+    reporter's report, 2026-11-26: a terminal launch, so the report attached the previous day's log as if it were
+    that run's). Never fails a launch."""
+    try:
+        os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
+        path = _launch_note_path(app, prefix)
+        with open(path + ".tmp", "w") as f:
+            json.dump({"app": app, "prefix": prefix, "time": time.time(), "log": log_path,
+                       "terminal": bool(interactive)}, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def _latest_launch(app=None, prefix=None):
+    """The newest launch _note_launch recorded, for `app` and/or `prefix` when given, else None."""
+    slug = _prefix_slug(prefix) if prefix else None
+    best = None
+    for path in glob.glob(os.path.join(NEUTRON_LOGS_DIR, ".last-launch-*.json")):
+        try:
+            with open(path) as f:
+                note = json.load(f)
+            t = float(note["time"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if app and note.get("app") != app:
+            continue
+        if slug and _prefix_slug(note.get("prefix") or "") != slug:
+            continue
+        if best is None or t > best["time"]:
+            best = dict(note, time=t)
+    return best
+
+
+def _age_text(seconds):
+    """'5 minutes', '3 hours', '2 days': how long ago, for a person."""
+    seconds = max(0, int(seconds))
+    for unit, n in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= n:
+            k = seconds // n
+            return "%d %s%s" % (k, unit, "" if k == 1 else "s")
+    return "less than a minute"
+
+
+def _log_start_time(log):
+    """When a session log's launch started: the time in its name (`<app>-<prefix>-YYYYmmdd-HHMMSS.log`), else its
+    modification time, else None."""
+    m = re.search(r"-(\d{8}-\d{6})\.log$", log or "")
+    if m:
+        try:
+            return time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S"))
+        except (ValueError, OverflowError):
+            pass
+    try:
+        return os.path.getmtime(log)
+    except (OSError, TypeError):
+        return None
+
+
+def _report_log_note(log, latest, now=None):
+    """The line `neutron report` puts above a log that is not from the latest launch (or in place of a missing one),
+    else None. `latest` is _latest_launch's answer; `log` the log the report shows (None when there is none)."""
+    if not latest:
+        return None
+    if log and latest.get("log") and os.path.realpath(latest["log"]) == os.path.realpath(log):
+        return None
+    start = _log_start_time(log) if log else None
+    if start is not None and start > latest["time"] + 1:
+        return None                       # a later launch (one that kept no note): the log is the newest run's
+    now = time.time() if now is None else now
+    app = latest.get("app") or "the app"
+    when = "%s (%s ago)" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(latest["time"])),
+                            _age_text(now - latest["time"]))
+    again = ("`neutron programs launch %s --log`" % app[len("program-"):] if app.startswith("program-")
+             else "`neutron launch %s --log`" % app)
+    if latest.get("log") and os.path.isfile(latest["log"]):
+        how = "Its log is %s: `neutron report --log %s` shows that one." % (
+            os.path.basename(latest["log"]), _sh(latest["log"]))
+    else:
+        how = ("It was started from a terminal, which keeps no log (its output went to that terminal)."
+               if latest.get("terminal") else "It kept no log.")
+        how += " To capture one, start it with %s, make the problem happen, then run `neutron report` again." % again
+    head = ("This log is NOT from the latest launch (the log is %s old): %s was last started %s."
+            % (_age_text(now - start), app, when) if log and start is not None else
+            "No log from the latest launch: %s was last started %s." % (app, when))
+    return head + " " + how
+
+
 def _newest_log(app=None, prefix=None):
     """The newest session log `neutron launch` wrote, for `app` and/or `prefix` when given."""
     slug = _prefix_slug(prefix) if prefix else None
@@ -13936,20 +14031,25 @@ def cmd_report(args):
     section("Prefixes", "\n".join(report_prefix(p) for p in prefixes) or "none found")
     section("Display", display_text(display_info()))
     log = args.log or _newest_log(args.app, args.prefix and prefixes[0])
+    # A launch from a terminal keeps no log, so the newest one can be from an earlier run: say so, with its age.
+    note = None if args.log else _report_log_note(log if log and os.path.isfile(log) else None,
+                                                  _latest_launch(args.app, args.prefix and prefixes[0]))
     if log and os.path.isfile(log):
         try:
             tail = _tail_lines(log, args.lines)
             # The header says which runtime, GPUs and settings the session ran with; a short log's tail has it already.
             header = [] if LOG_HEADER_END in tail else _log_header(log)
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(log)))
+            mtime = os.path.getmtime(log)
+            when = "%s, %s ago" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
+                                   _age_text(time.time() - mtime))
             section("Log: %s (%s, %slast %d lines)" % (os.path.basename(log), when,
                                                      "header and " if header else "", len(tail)),
-                    "\n".join(header + ["…"] + tail if header else tail))
+                    "\n".join(([note, ""] if note else []) + (header + ["…"] + tail if header else tail)))
         except OSError as e:
             section("Log", "could not read %s: %s" % (log, e))
     else:
-        section("Log", "no session log found in %s%s" % (
-            NEUTRON_LOGS_DIR, " for " + args.app if args.app else ""))
+        section("Log", "no session log found in %s%s%s" % (
+            NEUTRON_LOGS_DIR, " for " + args.app if args.app else "", "\n" + note if note else ""))
 
     text = redact("\n\n".join(
         ["Neutron report, %s" % time.strftime("%Y-%m-%d %H:%M"),
