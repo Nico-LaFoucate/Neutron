@@ -8433,6 +8433,43 @@ def cmd_runtime_install(args):
     return EX_OK
 
 
+IMAGE_SUBSYSTEM_WINDOWS_CUI = 3
+
+
+def _pe_subsystem(exe):
+    """IMAGE_OPTIONAL_HEADER.Subsystem of the PE image `exe` (2 = a window program, 3 = a console program), read from
+    its headers alone (the same field in PE32 and PE32+); None when `exe` is not a PE image or cannot be read."""
+    try:
+        with open(exe, "rb") as f:
+            h = f.read(64)
+            if len(h) < 64 or h[:2] != b"MZ":
+                return None
+            f.seek(struct.unpack_from("<I", h, 0x3c)[0])
+            h = f.read(24 + 70)
+    except (OSError, struct.error, OverflowError, ValueError):
+        return None
+    if len(h) < 24 + 70 or h[:4] != b"PE\0\0" or struct.unpack_from("<H", h, 20)[0] < 70 \
+            or struct.unpack_from("<H", h, 24)[0] not in (0x10b, 0x20b):
+        return None
+    return struct.unpack_from("<H", h, 24 + 68)[0]
+
+
+def _launch_command(wine, prefix, exe, exe_args, cwd, env):
+    """(the command a launch runs, True when it opens a console window). A console program (its PE header says CUI)
+    started from the Start menu gets a console window of its own on Windows: Explorer starts it with
+    CREATE_NEW_CONSOLE. `wine <exe>` starts it with no console at all (start.exe /exec, SEE_MASK_NO_CONSOLE), so it
+    shows nothing and reads an empty stdin: Maxon's Commandline 2026 (After Effects installs it) printed its license
+    prompt nowhere and spun on a core until it was killed (lab, 2026-11-27). `start /wait` creates the process as
+    Explorer does and waits for it, so the session still ends when the program does (or when its window is closed);
+    /d keeps the folder the program starts in (`cwd`), which /unix alone would change to the exe's.
+    Every launch surface gets the window, a terminal too: `neutron launch` returns at once, so a program left on the
+    terminal would read it at the same time as the shell. NEUTRON_CUI_CONSOLE=0: the console program starts as before."""
+    if env.get("NEUTRON_CUI_CONSOLE") != "0" and _pe_subsystem(exe) == IMAGE_SUBSYSTEM_WINDOWS_CUI:
+        win_cwd = _win_path(prefix, cwd) if cwd else None
+        return [wine, "start", "/wait"] + (["/d", win_cwd] if win_cwd else []) + ["/unix", exe] + exe_args, True
+    return [wine, exe] + exe_args, False
+
+
 def cmd_launch(args):
     """Launch an app through the Neutron stack. Returns the spawned PID.
     Profile-driven: the per-app exe/env/overrides come from APP_PROFILES so the
@@ -8775,11 +8812,14 @@ def cmd_launch(args):
             import time as _t
             _t.sleep(4)
 
-    cmd = [wine, exe] + (program["args"] if program else [])
-    if project:
-        cmd.append(project)
+    cwd = _program_dir(exe, program and program["cwd"])
+    cmd, console = _launch_command(wine, prefix, exe, (program["args"] if program else []) + ([project] if project else []),
+                                   cwd, env)
 
     log(f"launching: {profile['name']} -> {wine} {exe} {project or ''}")
+    if console:
+        log("a console program: it opens in a console window of its own, as from the Windows Start menu "
+            "(NEUTRON_CUI_CONSOLE=0: no window)")
 
     # 🚨 CAPTURE THE APP LOG. This used to be `subprocess.DEVNULL if args.json`,
     # and Collider always passes --json -- so EVERY Collider-launched session
@@ -8880,7 +8920,7 @@ def cmd_launch(args):
     try:
         # Detach so Collider supervises via PID, not via this process.
         proc = subprocess.Popen(
-            cmd, env=env, cwd=_program_dir(exe, program and program["cwd"]),
+            cmd, env=env, cwd=cwd,
             # log file > the caller's terminal > nowhere. Never inherit a tty we are also
             # writing to, or the log and the terminal interleave the same bytes.
             stdout=log_fh if log_fh else (None if interactive else subprocess.DEVNULL),

@@ -72,6 +72,18 @@ def make_lnk(target, args="", workdir="", icon="", icon_index=0, unicode=True, c
     return body + struct.pack("<I", 0)                      # no extra data blocks
 
 
+def make_pe(subsystem, pe32plus=True):
+    """The headers of a PE image as a linker writes them, up to the optional header's Subsystem field (2 = a window
+    program, 3 = a console program), with a DOS stub between the MZ header and the PE header as real exes have."""
+    lfanew = 0x80
+    dos = b"MZ" + b"\0" * 0x3a + struct.pack("<I", lfanew) + b"\x0e\x1f" * ((lfanew - 0x40) // 2)
+    coff = struct.pack("<HHIIIHH", 0x8664 if pe32plus else 0x14c, 0, 0, 0, 0, 240 if pe32plus else 224, 0x22)
+    opt = bytearray(240 if pe32plus else 224)
+    struct.pack_into("<H", opt, 0, 0x20b if pe32plus else 0x10b)
+    struct.pack_into("<H", opt, 68, subsystem)
+    return dos + b"PE\0\0" + coff + bytes(opt)
+
+
 class Programs(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="neutron-test-")
@@ -533,6 +545,52 @@ class Programs(unittest.TestCase):
             result = json.loads(out.getvalue())
             self.assertEqual((rc, result["launched"]), (self.cli.EX_FAIL, False), code)
             self.assertIn("exited immediately (code %d)" % code, result["reason"])
+
+    # --- console programs ---------------------------------------------------------------------------------------
+
+    def test_reads_whether_an_exe_is_a_console_program(self):
+        sub = self.cli._pe_subsystem
+        self.assertEqual(sub(self.file(r"x\gui64.exe", make_pe(2))), 2)
+        self.assertEqual(sub(self.file(r"x\cui64.exe", make_pe(3))), 3)
+        self.assertEqual(sub(self.file(r"x\cui32.exe", make_pe(3, pe32plus=False))), 3)
+        self.assertEqual(sub(self.file(r"x\gui32.exe", make_pe(2, pe32plus=False))), 2)
+        # not a PE image: a bare MZ, a truncated header, a script, a missing file
+        self.assertIsNone(sub(self.file(r"x\mz.exe", b"MZ")))
+        self.assertIsNone(sub(self.file(r"x\short.exe", make_pe(3)[:0x80 + 24 + 60])))
+        self.assertIsNone(sub(self.file(r"x\run.bat", b"@echo off\r\n" * 20)))
+        self.assertIsNone(sub(os.path.join(self.dc, "nope.exe")))
+
+    def console_program(self, args=""):
+        """FL Studio's entry, its exe a console program (as Maxon's Commandline 2026 is) started in its own folder."""
+        self.install()
+        fl = r"C:\Program Files\Image-Line\FL Studio 2026"
+        self.shortcut(os.path.join(self.start, "Image-Line"), "FL Studio 2026", fl + r"\FL64.exe", args=args,
+                      workdir=fl)
+        return self.file(r"Program Files\Image-Line\FL Studio 2026\FL64.exe", make_pe(3))
+
+    def test_a_console_program_opens_in_a_console_window(self):
+        exe = self.console_program(args="-nogui")
+        rc, seen, out = self.launch_program()
+        self.assertEqual(rc, self.cli.EX_OK)
+        # start /wait creates it with a console of its own, as the Start menu does, and waits for it; /d keeps its folder
+        self.assertEqual(seen["cmd"], ["/rt/neutron-wine-11.10-172/bin/wine", "start", "/wait",
+                                       "/d", r"C:\Program Files\Image-Line\FL Studio 2026", "/unix", exe, "-nogui"])
+        self.assertEqual(seen["cwd"], os.path.dirname(exe))
+        self.assertTrue(json.loads(out.getvalue())["launched"])
+
+    def test_a_window_program_starts_as_before(self):
+        self.install()
+        exe = self.file(r"Program Files\Image-Line\FL Studio 2026\FL64.exe", make_pe(2))
+        rc, seen, _ = self.launch_program()
+        self.assertEqual(rc, self.cli.EX_OK)
+        self.assertEqual(seen["cmd"], ["/rt/neutron-wine-11.10-172/bin/wine", exe])
+
+    def test_console_window_kill_switch(self):
+        exe = self.console_program()
+        with mock.patch.dict(os.environ, {"NEUTRON_CUI_CONSOLE": "0"}):
+            rc, seen, _ = self.launch_program()
+        self.assertEqual(rc, self.cli.EX_OK)
+        self.assertEqual(seen["cmd"], ["/rt/neutron-wine-11.10-172/bin/wine", exe])
 
     def test_launch_runs_the_program_through_the_app_launch_path(self):
         self.install()

@@ -40,7 +40,7 @@ class WorkingDirectory(unittest.TestCase):
     def test_every_windows_program_start_names_its_folder(self):
         for fn in (N.cmd_launch, N._start_adobe_daemons, N._run_installer, N._run_ms_installer):
             src = inspect.getsource(fn)
-            self.assertIn("cwd=_program_dir(", src, fn.__name__)
+            self.assertRegex(src, r"cwd\s*=\s*_program_dir\(", fn.__name__)
 
     def test_a_vendor_installer_starts_in_its_own_folder(self):
         downloads = os.path.join(self.tmp, "Downloads")
