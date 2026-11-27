@@ -60,6 +60,28 @@ class UncaughtJson(unittest.TestCase):
         obj = json.loads(out.strip().splitlines()[-1])
         self.assertIn("KeyError", obj["reason"])
 
+    # A Wine command that ran out its time (2026-11-13: `prefix provision`, `wine reg import` after 120 s, a traceback).
+
+    def reg_timeout(self):
+        import subprocess
+        return subprocess.TimeoutExpired(["/rt/neutron-wine-11.10-231/bin/wine", "reg", "import",
+                                          r"C:\windows\temp\neutron-fonts.reg"], 120)
+
+    def test_a_wine_timeout_is_a_clean_error_in_human_mode(self):
+        code, out, stderr = _run(["setup"], self.reg_timeout())
+        self.assertEqual(code, N.EX_FAIL)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn(r"`wine reg import C:\windows\temp\neutron-fonts.reg` was still running after 120 s", stderr)
+        self.assertIn("neutron teardown", stderr)
+
+    def test_a_wine_timeout_is_a_reason_in_json_mode(self):
+        code, out, stderr = _run(["--json", "setup"], self.reg_timeout())
+        self.assertEqual(code, N.EX_FAIL)
+        obj = json.loads(out.strip().splitlines()[-1])
+        self.assertIs(obj["ok"], False)
+        self.assertIn("neutron setup stopped: `wine reg import", obj["reason"])
+        self.assertNotIn("Traceback", stderr)
+
     def test_human_mode_keeps_the_traceback(self):
         with self.assertRaises(KeyError):
             _run(["setup"], KeyError("installed_at"))

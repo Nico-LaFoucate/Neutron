@@ -15115,6 +15115,23 @@ def build_parser():
     return p
 
 
+def _timeout_reason(args, e):
+    """The sentence for a command a step started that ran out its time (subprocess.TimeoutExpired): which command, how
+    long it was given, and what to do. A Wine command is shown as `wine <its arguments>`."""
+    cmd = e.cmd if isinstance(e.cmd, (list, tuple)) else [str(e.cmd)]
+    prog = os.path.basename(str(cmd[0])) if cmd else "?"
+    shown = " ".join([prog] + [str(c) for c in cmd[1:]])
+    if len(shown) > 200:
+        shown = shown[:200] + " …"
+    prefix = getattr(args, "path", None) or getattr(args, "prefix", None) or os.environ.get("WINEPREFIX")
+    is_wine = prog.startswith("wine")
+    return ("neutron %s stopped: `%s` was still running after %d s%s." % (
+        args.cmd, shown, int(e.timeout or 0),
+        (", so Wine in this prefix is stuck or very slow. Close the apps in it, run `neutron teardown%s`, then run the "
+         "same command again; if it stops again, `neutron report` has what a bug report needs"
+         % (" --prefix " + _sh(prefix) if prefix else "")) if is_wine else ""))
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -15127,6 +15144,16 @@ def main(argv=None):
     except BrokenPipeError:
         return EX_OK
     except KeyboardInterrupt:
+        return EX_FAIL
+    except subprocess.TimeoutExpired as e:
+        # A Wine command that never finished is a stuck prefix, not a bug in the CLI, and it ended in a traceback
+        # (2026-11-13, `prefix provision` of a Cavalry lab copy: wineboot ran out its 240 s, then `wine reg import`
+        # its 120 s, and the TimeoutExpired went up uncaught). Say which command, how long, and what to do.
+        reason = _timeout_reason(args, e)
+        if getattr(args, "json", False):
+            emit({"ok": False, "reason": reason, "error_code": EX_FAIL}, True)
+        else:
+            log(reason)
         return EX_FAIL
     except Exception as e:
         # --json callers (Collider, Mud Hut) read stdout only: a bare traceback reached the user as
