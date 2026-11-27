@@ -7127,6 +7127,17 @@ def cmd_prefix_provision(args):
              "fix": "Run `WINEPREFIX=%s %s wineboot --init` to see Wine's full output." % (prefix, wine)},
             EX_FAIL, args.json)
 
+    # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Always the
+    # Wayland driver, session or not. This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
+    # cron, from a shell started before the compositor), and the prefix stayed that way until its next desktop launch
+    # set it back. `launch` refuses X11 unless NEUTRON_ALLOW_X11=1 and sets the driver itself; provision has no reason
+    # to choose one. It used to be written after Microsoft's components, so on a NEW prefix (no Graphics value yet)
+    # their installers and reg.exe runs took Wine's default driver list, and with DISPLAY set that is winex11 -- so did
+    # Mud Hut's `--microsoft-only` setup before Adobe's installer (TODO C449). A re-provisioned prefix already had it.
+    event(args, event="progress", stage="graphics", pct=38, msg="setting the Wayland graphics driver")
+    reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", "wayland")
+    steps.append({"step": "graphics", "ok": True})
+
     # Microsoft's components BEFORE our DLLs: the ucrtbase shim forwards to ucrtbase_orig.dll.
     event(args, event="progress", stage="microsoft", pct=40,
           msg="installing Microsoft's VC++ runtimes, UCRT, d3dcompiler, GDI+ and core fonts")
@@ -7139,14 +7150,9 @@ def cmd_prefix_provision(args):
              streaming=getattr(args, "progress", False))
         return EX_OK if ok else EX_FAIL
 
-    event(args, event="progress", stage="registry", pct=62, msg="writing registry provisioning (graphics driver, app compat)")
-    # 2. Registry provisioning (only affects newly-started processes; shared-safe).
-    # ⛔ Always the Wayland driver, session or not. This wrote `x11` whenever provision ran without a
-    # Wayland session (over SSH, from cron, from a shell started before the compositor), and the
-    # prefix stayed that way until its next desktop launch set it back. `launch` refuses X11 unless
-    # NEUTRON_ALLOW_X11=1 and sets the driver itself; provision has no reason to choose one.
-    reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", "wayland")
-    steps.append({"step": "graphics", "ok": True})
+    event(args, event="progress", stage="registry", pct=62, msg="writing registry provisioning (app compat)")
+    # 2. Registry provisioning (only affects newly-started processes; shared-safe). The graphics driver was written
+    # right after wineboot, above.
 
     # 2b. Photoshop 2026 caption buttons: on a prefix reporting Windows 11 the
     # Adobe chrome DEFERS its min/max/close caption buttons to DWM (real
