@@ -7009,6 +7009,38 @@ def stage_natives(wine, prefix):
     return step
 
 
+# Every Wine process `prefix provision` starts carries this variable (os.environ, which every step's environment
+# copies), and so does everything those start: Wine passes the environment on to a child, and the prefix's services
+# are started by the session's first process. A process of the prefix without this provision's value was started by
+# something else (an app or program the user launched meanwhile).
+PROVISION_SESSION_VAR = "NEUTRON_PROVISION_SESSION"
+
+
+def _end_provision_session(wine, prefix, token):
+    """At the end of `prefix provision`: when the prefix's wine session is still up and everything keeping it up was
+    started by this provision (the services a program installed register as auto-start, e.g. AutoCAD's licensing
+    services, 19 processes, lab 2026-11-21), end it the way a prefix is closed (cmd_teardown: windows asked to close,
+    then the server and every survivor). On Windows nothing of a configuration step keeps running after it, and a
+    leftover service held AutoCAD's licensing port for the next copy of the prefix (acadlic). A session that an app
+    or program the user started keeps up is left alone. Returns the step record, or None when nothing was running."""
+    wineserver_wait(wine, prefix)              # a session nobody keeps up ends by itself, as before
+    procs = _prefix_procs(prefix)
+    if not procs:
+        return None
+    apps = [(pid, c) for pid, c, is_app in procs if is_app]
+    others = sorted({c for pid, c in apps if _proc_env_var(pid, PROVISION_SESSION_VAR) != token})
+    if others:
+        log("the wine session stays up for %s, which this provision did not start; left running" % ", ".join(others))
+        return {"step": "session_end", "ok": True, "left_running": others}
+    names = sorted({c for _pid, c in apps})
+    cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None), _emitted=True)
+    left = _prefix_procs(prefix)
+    if names:
+        log("stopped what this provision started in the prefix: %s" % ", ".join(names))
+    return {"step": "session_end", "ok": not left, "stopped": names, **({"still_alive": sorted({c for _p, c, _a in left})}
+                                                                       if left else {})}
+
+
 def cmd_prefix_provision(args):
     """Make a (possibly freshly-staged) prefix Neutron-ready. Idempotent. This is
     the single source of truth for the provisioning recipe — Mud Hut calls it
@@ -7047,6 +7079,8 @@ def cmd_prefix_provision(args):
                      _emitted=True)
         steps.append({"step": "closed_helpers", "ok": not _prefix_procs(prefix),
                       "closed": sorted(set(leftover))})
+    session_token = "%d-%d" % (os.getpid(), time.time_ns())
+    os.environ[PROVISION_SESSION_VAR] = session_token
 
     event(args, event="progress", stage="init", pct=5, msg="initialising the wine prefix (wineboot) — this is the slow part")
     # 1. Initialize / update the prefix under Mono+Gecko suppression. Run wineboot -u
@@ -7144,7 +7178,9 @@ def cmd_prefix_provision(args):
     steps.append(install_microsoft(wine, prefix, args.json,
                                    vc2013=getattr(args, "microsoft_only", False)))
     if getattr(args, "microsoft_only", False):
-        wineserver_wait(wine, prefix)
+        st = _end_provision_session(wine, prefix, session_token)
+        if st:
+            steps.append(st)
         ok = all(st.get("ok", True) for st in steps)
         emit({"ok": ok, "prefix": prefix, "steps": steps}, args.json,
              streaming=getattr(args, "progress", False))
@@ -7541,6 +7577,11 @@ def cmd_prefix_provision(args):
             per_app[_app_id] = "error"
     steps.append({"step": "dxvk_conf_per_app", "apps": per_app, "ok": True})
 
+
+    # The last Wine step is done: end the session it leaves running (_end_provision_session).
+    st = _end_provision_session(wine, prefix, session_token)
+    if st:
+        steps.append(st)
 
     deferred = ["licensing/activation (inside the Adobe app)"]
     if not wv2:
