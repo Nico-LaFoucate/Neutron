@@ -7419,7 +7419,14 @@ def cmd_prefix_provision(args):
     # Desktop identity: a .desktop + extracted icon per installed app. Gives each app its own
     # dock icon (StartupWMClass = Wine's app_id) instead of inheriting Collider's, and puts the
     # suite in the application menu. See register_app_desktop_entries().
+    # Programs already in the Start menu without a record get one first (record_start_menu_programs), so this step
+    # makes their entries too, pinned as the apps' are.
+    rescanned, missing = record_start_menu_programs(prefix)
     desktop_entries = register_app_desktop_entries(prefix)
+    steps.append(_programs_added_step([(prefix, f, None) for f in rescanned] + [(prefix, None, m) for m in missing],
+                                      {(prefix, e["program"]): e["file"] for e in desktop_entries["programs"]}))
+    if rescanned:
+        log("menu entries added for programs already in the Start menu: " + ", ".join(f["name"] for f in rescanned))
     steps.append({"step": "desktop_entries", "ok": True,
                   "count": len(desktop_entries["entries"]),
                   "icons": sum(1 for e in desktop_entries["entries"] if e["icon"]),
@@ -12252,7 +12259,7 @@ def _changed_shortcuts(prefix, before):
     return sorted(p for p, st in _shortcut_state(prefix).items() if before.get(p) != st)
 
 
-def _programs_from_shortcuts(prefix, paths, taken=()):
+def _programs_from_shortcuts(prefix, paths, taken=(), skipped=None):
     """The programs these shortcuts start: [{id, name, exe, args, workdir, icon, icon_index, shortcut}], one per exe and
     arguments, a Start-menu shortcut before a desktop one. A desktop shortcut to an exe the Start menu already starts is
     that program, whatever its arguments (CapCut's two differ only in a --src tracking argument); two Start-menu
@@ -12260,7 +12267,8 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
     the prefix, uninstallers, and shortcuts in the Startup folder (Start Menu\\Programs\\Startup, "StartUp" as Avid's
     installers spell it): Windows starts those at login and they are not apps a person opens -- Avid Link already has its
     own Start-menu shortcut, and Avid Background Services Manager is a login helper (his call 2026-11-15). `taken` are
-    ids already in use."""
+    ids already in use. `skipped`, a list, gets {shortcut, name, target} for each shortcut that names a program on C:
+    that is not there (an uninstall that left its shortcut behind): not a program, but worth saying."""
     out, seen, ids, in_start_menu = [], set(), set(taken), set()
     for p in sorted(paths, key=lambda p: ("/Start Menu/" not in p, p)):
         if "/start menu/programs/startup/" in p.lower():
@@ -12274,6 +12282,10 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
             exe = _prefix_unix_path(prefix, _win_path(prefix, rel))
         name = os.path.splitext(os.path.basename(p))[0]
         if not (exe and os.path.isfile(exe) and exe.lower().endswith(".exe")):
+            leaf = re.split(r"[\\/]", lnk["target"] or "")[-1].lower()
+            if (skipped is not None and re.match(r"^[Cc]:", lnk["target"] or "") and not (exe and os.path.exists(exe))
+                    and (leaf.endswith(".exe") or "." not in leaf) and "uninstall" not in name.lower()):
+                skipped.append({"shortcut": _win_path(prefix, p), "name": name, "target": lnk["target"]})
             continue
         if os.path.basename(exe).lower().startswith("unins") or "uninstall" in name.lower():
             continue
@@ -12294,15 +12306,31 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
     return out
 
 
-def _record_programs(prefix, shortcuts, adobe=True):
+def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None):
     """Record the programs these shortcuts start (_programs_from_shortcuts) in neutron-programs.json and return them.
     A reinstall or an update keeps the program's id, so its menu entry and dock pin stay. adobe=False leaves out
-    shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program)."""
+    shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program).
+    new_only=True records only programs that have no record yet and leaves every record as it is: a shortcut already
+    recorded, an exe and arguments already recorded (as recorded, or as its shortcut says now), and a desktop shortcut
+    to an exe a record starts are that program. `skipped`: as for _programs_from_shortcuts."""
     progs = _load_programs(prefix)
-    found = _programs_from_shortcuts(prefix, shortcuts, taken={p["id"] for p in progs})
+    if new_only:
+        have_sc = {(p.get("shortcut") or "").lower() for p in progs}
+        shortcuts = [s for s in shortcuts if (_win_path(prefix, s) or "").lower() not in have_sc]
+    found = _programs_from_shortcuts(prefix, shortcuts, taken={p["id"] for p in progs}, skipped=skipped)
     if not adobe:
         found = [f for f in found if not _ADOBE_PROGRAM_DIR.match(f["exe"].replace("\\", "/").lower())]
+        if skipped:
+            skipped[:] = [m for m in skipped if not _ADOBE_PROGRAM_DIR.match(m["target"].replace("\\", "/").lower())]
     by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
+    if new_only:
+        keys = set(by_key)
+        for p in progs:
+            now = _program_now(prefix, p)
+            keys.add((now["exe"].lower(), now.get("args", "")))
+        exes = {k[0] for k in keys}
+        found = [f for f in found if (f["exe"].lower(), f["args"]) not in keys
+                 and ("\\start menu\\" in f["shortcut"].lower() or f["exe"].lower() not in exes)]
     for f in found:
         i = by_key.get((f["exe"].lower(), f["args"]))
         if i is None:
@@ -12319,6 +12347,70 @@ def _record_programs(prefix, shortcuts, adobe=True):
 
 # Where Adobe's installers put its apps and their helpers (C:\Program Files\Adobe, ...\Common Files\Adobe).
 _ADOBE_PROGRAM_DIR = re.compile(r"^c:/program files( \(x86\))?/(common files/)?adobe/")
+
+
+# A program already in a prefix's Start menu with no record has no menu entry: installed by another program before
+# 1.0.0-beta.44 watched launches for that (VEGAS Pro from Boris FX Hub), or while the watch was off. `prefix provision`
+# and `neutron update` record those (his call 2026-11-27), so nobody has to reinstall a program for its entry. Windows'
+# Start menu shows every shortcut in it, so every one that starts a program counts ("If Windows puts it there too then
+# it's fine": VEGAS's "Install RLM License"); Adobe's apps keep their own entries. Kill switch NEUTRON_PROGRAMS_RESCAN=0,
+# its own: the launch watch (NEUTRON_PROGRAM_SCHEME_WATCH) is a separate path, and each needs an arm without the other.
+def record_start_menu_programs(prefix):
+    """Record every program the prefix's Start menus (all users, each user) and desktops start that has no record yet,
+    Adobe's folders left out, records already there left as they are. Returns (added, skipped): the new records, and
+    {shortcut, name, target} for shortcuts naming a program that is not there. ([], []) with NEUTRON_PROGRAMS_RESCAN=0."""
+    if os.environ.get("NEUTRON_PROGRAMS_RESCAN") == "0":
+        return [], []
+    skipped = []
+    added = _record_programs(prefix, sorted(_shortcut_state(prefix)), adobe=False, new_only=True, skipped=skipped)
+    return added, skipped
+
+
+def _programs_added_step(added, entries):
+    """The `programs_added` step of provision and update. `added`: [(prefix, record)], `entries`: {(prefix, id): entry
+    file}; skipped shortcuts ride along as added's (prefix, None, skipped) rows."""
+    progs = [{"prefix": pfx, "program": f["id"], "name": f["name"], "shortcut": f["shortcut"],
+              "entry": entries.get((pfx, f["id"]))} for pfx, f, _m in added if f]
+    missing = [{"prefix": pfx, **m} for pfx, f, m in added if not f]
+    step = {"step": "programs_added", "ok": True, "programs": progs, "skipped": missing}
+    if os.environ.get("NEUTRON_PROGRAMS_RESCAN") == "0":
+        step.update(off=True, detail="NEUTRON_PROGRAMS_RESCAN=0: Start menus not looked at")
+        return step
+    detail = ("menu entries added for programs already in the Start menu: "
+              + ", ".join(p["name"] for p in progs)) if progs else "no program in the Start menu without a menu entry"
+    if missing:
+        detail += "; not added, the program a shortcut starts is not there: " + ", ".join(
+            "%s (%s)" % (m["name"], m["target"]) for m in missing)
+    step["detail"] = detail
+    return step
+
+
+def _prefix_runtime_version(prefix):
+    """The runtime version a menu entry for this prefix pins without re-stamping it (wine_for_prefix), or None."""
+    wine, _why = wine_for_prefix(prefix)
+    root = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(wine)))) if wine else ""
+    return root[len("neutron-wine-"):] if root.startswith("neutron-wine-") else None
+
+
+def _record_start_menu_programs_everywhere():
+    """`neutron update`: record_start_menu_programs for every Neutron prefix, and their menu entries, pinned to the
+    runtime each prefix is on (a prefix update then moves gets them re-pinned by its provision). A prefix with no
+    installed runtime for its stamp is left for its next provision."""
+    added, entries, later = [], {}, []
+    for pfx in neutron_prefixes():
+        pin = _prefix_runtime_version(pfx)
+        if not pin:
+            later.append(pfx)
+            continue
+        new, missing = record_start_menu_programs(pfx)
+        added += [(pfx, f, None) for f in new] + [(pfx, None, m) for m in missing]
+        if new:
+            for e in register_program_desktop_entries(pfx, pin):
+                entries[(pfx, e["program"])] = e["file"]
+    step = _programs_added_step(added, entries)
+    if later:
+        step["not_looked_at"] = later
+    return step
 
 
 def _load_programs(prefix):
@@ -14766,6 +14858,9 @@ def cmd_setup(args, updating=False):
     if not getattr(args, "no_ntsync", False):
         st = _ntsync_step(args, ntsync_tried)
         steps.append({"step": "ntsync", "ok": True, "status": st, "detail": NTSYNC_DETAIL.get(st)})
+    if updating:
+        step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
+                                        if k not in ("step", "ok")})
     if updating and inst.get("neutron_wine"):
         event(args, event="progress", stage="prefixes", msg="update: moving prefixes to the new runtime")
         steps.append(_reprovision_prefixes(inst["neutron_wine"], args.json))
