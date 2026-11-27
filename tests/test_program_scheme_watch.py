@@ -170,6 +170,58 @@ class ProgramSchemeWatch(unittest.TestCase):
             self.cli._start_program_scheme_watch(self.prefix, "fl-studio-2026", 2 ** 22 + 1)
         fork.assert_not_called()
 
+    # --- programs a running program installs (VEGAS Pro from Boris FX Hub, 2026-11-17) ---------------------------
+
+    VEGAS = r"C:\Program Files\VEGAS\VEGAS Pro 23.0\vegas230.exe"
+
+    def install_vegas(self):
+        """What VEGAS Pro's installer, started by the Hub, leaves: its exe and a Start-menu shortcut, and the registry
+        written (the shortcut alone does not wake the watch; the installer's registry writes do)."""
+        self.file(self.VEGAS[3:])
+        self.shortcut(os.path.join(self.start, "VEGAS"), "VEGAS Pro 23.0", self.VEGAS)
+        self.write_user_reg(USER_REG)
+
+    def test_a_program_installed_while_a_program_runs_gets_a_record_and_a_menu_entry(self):
+        self.install(writes=self.product_manager)
+        self.watch(alive_polls=6, on_poll=lambda n: n == 3 and self.install_vegas())
+        progs = {p["id"]: p for p in self.cli._load_programs(self.prefix)}
+        self.assertIn("vegas-pro-23-0", progs)
+        self.assertEqual(progs["vegas-pro-23-0"]["exe"], self.VEGAS)
+        body = self.entry("vegas-pro-23-0")
+        # the runtime is the one the installing program's entry pins
+        self.assertIn("NEUTRON_WINE_VERSION=11.10-172", body)
+        self.entry("mister-horse-product-manager")        # the installing program keeps its own
+
+    def test_a_program_installed_after_the_program_exited_is_found_by_the_last_look(self):
+        """The Hub closed while VEGAS' installer finished: the watch's look after the exit still finds it."""
+        self.install(writes=self.product_manager)
+        self.watch(alive_polls=2, on_poll=lambda n: n == 5 and self.install_vegas())
+        self.assertIn("vegas-pro-23-0", {p["id"] for p in self.cli._load_programs(self.prefix)})
+
+    def test_shortcuts_from_before_the_watch_and_to_adobe_apps_are_not_programs(self):
+        """A shortcut that was there before the program started is not its install, and an Adobe app (Mud Hut
+        installing one meanwhile) has its own entry, never a program's."""
+        self.install(writes=self.product_manager)
+        self.file(r"Program Files\Other\other.exe")
+        self.shortcut(os.path.join(self.start, "Other"), "Other", r"C:\Program Files\Other\other.exe")
+        ps = r"C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe"
+
+        def mud_hut_installs_photoshop(n):
+            if n == 3:
+                self.file(ps[3:])
+                self.shortcut(self.start, "Adobe Photoshop 2026", ps)
+                self.write_user_reg(USER_REG)
+        self.watch(alive_polls=6, on_poll=mud_hut_installs_photoshop)
+        self.assertEqual([p["id"] for p in self.cli._load_programs(self.prefix)], ["mister-horse-product-manager"])
+
+    def test_a_program_its_installer_left_running_is_watched(self):
+        def started(prefix, pid_of=None):
+            return {"mister-horse-product-manager": 6161}
+        with mock.patch.object(self.cli, "_program_pids", side_effect=started), \
+             mock.patch.object(self.cli, "_start_program_scheme_watch") as self.scheme_watch_started:
+            self.install(writes=self.product_manager)
+        self.scheme_watch_started.assert_called_once_with(self.prefix, "mister-horse-product-manager", 6161)
+
     # --- composition swap chains --------------------------------------------------------------------------------
 
     def global_lines(self, conf):

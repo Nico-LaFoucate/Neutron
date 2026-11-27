@@ -12252,6 +12252,33 @@ def _programs_from_shortcuts(prefix, paths, taken=()):
     return out
 
 
+def _record_programs(prefix, shortcuts, adobe=True):
+    """Record the programs these shortcuts start (_programs_from_shortcuts) in neutron-programs.json and return them.
+    A reinstall or an update keeps the program's id, so its menu entry and dock pin stay. adobe=False leaves out
+    shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program)."""
+    progs = _load_programs(prefix)
+    found = _programs_from_shortcuts(prefix, shortcuts, taken={p["id"] for p in progs})
+    if not adobe:
+        found = [f for f in found if not _ADOBE_PROGRAM_DIR.match(f["exe"].replace("\\", "/").lower())]
+    by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
+    for f in found:
+        i = by_key.get((f["exe"].lower(), f["args"]))
+        if i is None:
+            progs.append(f)
+        else:
+            f["id"] = progs[i]["id"]
+            progs[i] = f
+    if found:
+        _save_programs(prefix, progs)
+        # From now on, however it starts (the Start menu, another program, a plugin), before any `neutron launch`.
+        _write_appenv_conf_quietly(prefix)
+    return found
+
+
+# Where Adobe's installers put its apps and their helpers (C:\Program Files\Adobe, ...\Common Files\Adobe).
+_ADOBE_PROGRAM_DIR = re.compile(r"^c:/program files( \(x86\))?/(common files/)?adobe/")
+
+
 def _load_programs(prefix):
     """The programs recorded in this prefix (<prefix>/neutron-programs.json), [] when there are none."""
     try:
@@ -12825,8 +12852,25 @@ def _proc_start_time(pid):
 
 def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_exit=_SCHEME_WATCH_AFTER_EXIT):
     """While the program (pid, or the copy it handed over to) runs: refresh_program_schemes whenever user.reg or
-    system.reg changed on disk; after it exits, once more when the registry is next written, or after `after_exit` s."""
+    system.reg changed on disk; after it exits, once more when the registry is next written, or after `after_exit` s.
+
+    At the same moments it records the programs this program INSTALLED while it ran: a Start-menu shortcut written
+    since the watch started is a program, as one `programs install` finds after an installer (VEGAS Pro installed from
+    Boris FX Hub, lab 2026-11-17: no menu entry and no record, because only `programs install` looked). Shortcuts to
+    Adobe's folders are left out (Mud Hut installing an app meanwhile). Then the program entries are re-made."""
     regs = [os.path.join(prefix, n) for n in ("user.reg", "system.reg")]
+    shortcuts = _shortcut_state(prefix)
+
+    def refresh():
+        nonlocal shortcuts
+        now_sc = _shortcut_state(prefix)
+        changed = _changed_shortcuts(prefix, shortcuts) if now_sc != shortcuts else []
+        shortcuts = now_sc
+        added = _record_programs(prefix, changed, adobe=False) if changed else []
+        if added:
+            log("programs installed by %s: %s; menu entries made" % (prog_id, ", ".join(f["name"] for f in added)))
+            return register_program_desktop_entries(prefix, _program_entry_pin(prefix, prog_id))
+        return refresh_program_schemes(prefix, prog_id)
 
     def stamp():
         out = []
@@ -12837,7 +12881,7 @@ def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_e
                 out.append(0)
         return out
     seen, started, ended = stamp(), _proc_start_time(pid), None
-    refresh_program_schemes(prefix, prog_id)
+    refresh()
     while True:
         time.sleep(poll)
         if ended is None and (started is None or _proc_start_time(pid) != started):
@@ -12848,11 +12892,11 @@ def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_e
         now = stamp()
         if now != seen:
             seen = now
-            refresh_program_schemes(prefix, prog_id)
+            refresh()
             if ended is not None:
                 return
         if ended is not None and time.monotonic() - ended > after_exit:
-            refresh_program_schemes(prefix, prog_id)
+            refresh()
             return
 
 
@@ -13340,26 +13384,20 @@ def cmd_programs_install(args):
     # started any other way does (write_appenv_conf). Best-effort, as at launch.
     _write_appenv_conf_quietly(prefix)
     r = _run_installer(args, prefix, path, wine, kind="program")
-    progs = _load_programs(prefix)
-    found = _programs_from_shortcuts(prefix, _changed_shortcuts(prefix, before), taken={p["id"] for p in progs})
-    # A reinstall or an update keeps the program's id, so its menu entry and dock pin stay.
-    by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
-    for f in found:
-        i = by_key.get((f["exe"].lower(), f["args"]))
-        if i is None:
-            progs.append(f)
-        else:
-            f["id"] = progs[i]["id"]
-            progs[i] = f
-    if found:
-        _save_programs(prefix, progs)
-        # From now on, however it starts (the Start menu, another program, a plugin), before any `neutron launch`.
-        _write_appenv_conf_quietly(prefix)
+    found = _record_programs(prefix, _changed_shortcuts(prefix, before))
     # The menu entries read the URL schemes and file types the installer registered from system.reg/user.reg, which
     # the wine session may not have written yet (it stays up while the program the installer started, or a helper it
     # set up, runs).
     registry_to_disk(wine, prefix)
     entries = register_program_desktop_entries(prefix)
+    # A program its installer started at the end ("Launch now") runs unwatched: no `neutron launch` started it. Watch it
+    # as a launch would, so the programs it installs (Boris FX Hub installs VEGAS Pro) and the URL schemes it registers
+    # reach the menu while it runs.
+    if found and os.environ.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0":
+        running = _program_pids(prefix)
+        for f in found:
+            if running.get(f["id"]):
+                _start_program_scheme_watch(prefix, f["id"], running[f["id"]])
     names = [f["name"] for f in found]
     out = {"ok": bool(found), "prefix": prefix, "file": path, "programs": found, "entries": entries,
            "exit_code": r.get("exit_code"), "log": r.get("log"), **({"msi_log": r["msi_log"]} if r.get("msi_log") else {})}
