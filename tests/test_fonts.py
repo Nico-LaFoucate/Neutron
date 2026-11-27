@@ -198,9 +198,13 @@ class FontsVerdict(unittest.TestCase):
 
     def test_one_genuine_face_is_enough(self):
         """CoolType falls back. An earlier version failed on any fake and told a user to delete
-        a correct cache -- the false PASS, mirrored. Do not regress it."""
+        a correct cache -- the false PASS, mirrored. Do not regress it.
+        The genuine Arial carries its family name (nameID 1 "Arial") as Microsoft's file does: Arial is
+        Microsoft Sans Serif's stand-in since 510d1f0, and a replacement target is verified by its family
+        name, so a fake ArialMT without one read as "Tahoma absent" (the fixture, not the check, was wrong;
+        genuine_roman() got the family in 510d1f0, this test did not)."""
         self.p.font("times.ttf", "WineTimesNewRoman")
-        self.p.font("arial.ttf", "ArialMT", mac_record=True)
+        self.p.font("arial.ttf", "ArialMT", mac_record=True, family="Arial")
         self.p.font("cour.ttf", "WineCourierNew")
         self.p.core_six()
         self.p.adobe_clean()
