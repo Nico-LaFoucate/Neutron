@@ -4134,6 +4134,120 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
     return {"ok": True, "written": written, "skipped": skipped, "shell_dlg": shell}
 
 
+# Font links for Microsoft's GDI+: Japanese, Chinese and Korean text in the UI fonts.
+# What was seen (2026-11-29, InDesign 2027 installed in Japanese, runtime 11.10-234): the menu bar read
+# "□□□□(F) □□(E) ..." while every drop-down menu under it was Japanese. InDesign draws that bar with Microsoft's GDI+
+# (the gdiplus.dll provision installs; with Wine's builtin GDI+ the same bar is Japanese), and so do Illustrator and
+# Animate (see UI_FONT_SUBSTITUTES).
+# Windows: GDI+ takes characters the font lacks from the font's links, HKLM ...\FontLink\SystemLink "<family>" =
+# "FILE,Family" entries, in order; on Windows the UI font is Segoe UI and its links name MS UI Gothic, Yu Gothic UI,
+# Microsoft YaHei UI, Malgun Gothic and the rest, all TrueType files GDI+ can read.
+# Here: GDI+ looks the links up under the family it RESOLVED (FontSubstitutes "Segoe UI" = Selawik -> key "Selawik";
+# a link under "Segoe UI" does nothing, lab), there is no such key, and under "Tahoma" (Wine writes that one) no
+# entry names a family GDI+ has: it lists families by their files' own names and reads TrueType outlines only, so
+# Wine's Replacements (MS UI Gothic -> Noto Sans CJK JP) do not exist for it and Noto Sans CJK / Source Han Sans
+# (PostScript outlines) never will. FontSubstitutes for the link names do not help either (lab).
+# The runtime ships one TrueType font with Japanese, Chinese and Korean glyphs: Wine's own msyh.ttf (family
+# "Microsoft Yahei", WenQuanYi Micro Hei under the hood, share/wine/fonts, in every Neutron runtime). Each family
+# GDI+ resolves a UI font to gets Windows' link list (Wine's "Tahoma" value for the prefix's code page, so Wine's
+# own GDI linking is unchanged) with that font appended LAST: GDI and DirectWrite, which honor the Replacements,
+# still reach Noto Sans CJK first. Lab (gdip-cjk harness, Microsoft's GDI+): kana, kanji, hanzi, hangul and the
+# rating stars all drawn nothing/boxes before, all drawn after, for "Segoe UI" and "Tahoma"; InDesign's Japanese
+# menu bar readable.
+# Stays imperfect: one font for all three languages, so GDI+-drawn Japanese uses Chinese glyph shapes where the two
+# differ, and its weight does not follow bold. A TrueType CJK font from the host is not preferred over it.
+# NEUTRON_GDIPLUS_CJK_LINKS=0 (environment or neutron-env.conf) takes the appended entry out again.
+SYSTEM_LINK_KEY = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"
+GDIPLUS_CJK_FONT_FILE = "msyh.ttf"
+GDIPLUS_LINK_ALWAYS = ("Tahoma",)             # MS Shell Dlg 2, and the family Wine itself writes links for
+SELAWIK_STYLE_FAMILIES = ("Selawik Light", "Selawik Semibold", "Selawik Semilight")
+# Windows 11's link list for Segoe UI / Tahoma on a Western system: what a new key gets while the prefix has no
+# "Tahoma" value on disk yet (a first provision; a later provision or repair follows Wine's own value).
+SYSTEM_LINK_WINDOWS_DEFAULT = (
+    "MSGOTHIC.TTC,MS UI Gothic", "MINGLIU.TTC,PMingLiU", "SIMSUN.TTC,SimSun", "GULIM.TTC,Gulim",
+    "YUGOTHM.TTC,Yu Gothic UI", "MSJH.TTC,Microsoft JhengHei UI", "MSYH.TTC,Microsoft YaHei UI",
+    "MALGUN.TTF,Malgun Gothic", "SEGUISYM.TTF,Segoe UI Symbol",
+)
+
+
+def gdiplus_cjk_links_enabled(prefix=None):
+    """False when NEUTRON_GDIPLUS_CJK_LINKS=0 (environment first, else the prefix's neutron-env.conf)."""
+    v = os.environ.get("NEUTRON_GDIPLUS_CJK_LINKS", "").strip()
+    if not v and prefix:
+        v = _read_env_conf(prefix).get("NEUTRON_GDIPLUS_CJK_LINKS", "").strip()
+    return v != "0"
+
+
+def runtime_cjk_truetype_family(wine):
+    """The family name of the runtime's TrueType CJK font (share/wine/fonts/msyh.ttf), as its file says it -- the
+    name Microsoft's GDI+ lists it under -- or None for a runtime without it."""
+    wfd = _wine_fonts_dir(wine) if wine else None
+    path = os.path.join(wfd, GDIPLUS_CJK_FONT_FILE) if wfd else None
+    if not path or not os.path.isfile(path) or not _font_file_has_truetype_outlines(path):
+        return None
+    # font_family_names gives both decodings of every record: only a printable-ASCII one is the Latin family name.
+    names = sorted(n for n in font_family_names(path) if n and all(32 <= ord(c) < 127 for c in n))
+    return names[0] if names else None
+
+
+def gdiplus_link_families(substitutes):
+    """The families Microsoft's GDI+ resolves the UI fonts to: the FontSubstitutes targets ensure_ui_font_substitutes
+    wrote ({name: family}), Selawik's style families with Selawik, and Tahoma."""
+    fams = []
+    for name in UI_FONT_SUBSTITUTES:
+        fam = (substitutes or {}).get(name)
+        if fam and fam not in fams:
+            fams.append(fam)
+            if fam == SELAWIK:
+                fams += [f for f in SELAWIK_STYLE_FAMILIES if f not in fams]
+    return fams + [f for f in GDIPLUS_LINK_ALWAYS if f not in fams]
+
+
+def ensure_gdiplus_cjk_links(wine, prefix, substitutes):
+    """Append the runtime's TrueType CJK font to the SystemLink value of every family Microsoft's GDI+ resolves a UI
+    font to (see the comment above), or take it out again when the switch is off. `substitutes` is the "written" map
+    of ensure_ui_font_substitutes. Every family but Tahoma gets Tahoma's list (Wine's, for the prefix's code page;
+    Windows' Western list while the prefix has none on disk); Tahoma's own value is only ever extended, never made up.
+    Returns {ok, family, written: [families], kept: [families already right]}."""
+    cjk = runtime_cjk_truetype_family(wine)
+    on = gdiplus_cjk_links_enabled(prefix)
+    if not cjk:
+        return {"ok": True, "family": None, "written": [], "kept": [],
+                "detail": "this runtime ships no TrueType CJK font"}
+    ours = "%s,%s" % (GDIPLUS_CJK_FONT_FILE.upper(), cjk)
+
+    def is_ours(entry):
+        return "," in entry and entry.split(",", 1)[0].strip().lower() == GDIPLUS_CJK_FONT_FILE
+
+    def as_list(value):
+        return [e for e in (list(value) if isinstance(value, (tuple, list)) else [value]) if e]
+
+    have = _reg_section_values(os.path.join(prefix, "system.reg"),
+                               r"Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink", multi=True) or {}
+    tahoma = [e for e in as_list(have.get("Tahoma", ())) if not is_ours(e)]
+    written, kept = [], []
+    for fam in gdiplus_link_families(substitutes):
+        cur = as_list(have.get(fam, ()))
+        if fam == "Tahoma":
+            base = tahoma
+            if not base:            # not on disk yet: Wine writes it; the next provision or repair extends it
+                kept.append(fam)
+                continue
+        else:
+            base = tahoma or list(SYSTEM_LINK_WINDOWS_DEFAULT)
+        if not on and not any(is_ours(e) for e in cur):
+            kept.append(fam)
+            continue
+        want = base + [ours] if on else base
+        if cur == want:
+            kept.append(fam)
+            continue
+        reg_set(wine, prefix, SYSTEM_LINK_KEY, fam, "REG_MULTI_SZ", "\\0".join(want))
+        written.append(fam)
+    return {"ok": True, "family": cjk if on else None, "written": written, "kept": kept,
+            **({} if on else {"detail": "NEUTRON_GDIPLUS_CJK_LINKS=0"})}
+
+
 # --- System text settings, as Windows has them (2026-11-19; the Beta 2 prefix default, his decision 2026-11-20) ---------
 #
 # Two per-user Windows settings that a new Wine prefix starts with in their Windows 95 state:
@@ -4754,6 +4868,8 @@ def repair_prefix_fonts(wine, prefix):
     n = register_prefix_fonts(wine, prefix)
     steps.append({"step": "font_register", "ok": n > 0, "count": n})
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, expected)})
+    # ... and Japanese, Chinese and Korean text in those fonts for Microsoft's GDI+ (see ensure_gdiplus_cjk_links).
+    steps.append({"step": "gdiplus_cjk_links", **ensure_gdiplus_cjk_links(wine, prefix, steps[-1].get("written"))})
     steps.append({"step": "system_text_settings", **ensure_system_text_settings(wine, prefix)})
     # 🚨 WAIT FOR THE REGISTRY TO REACH DISK before judging. `reg import` returns as soon as its
     # own process exits, but the prefix's wineserver lingers ~3 s behind wine's system processes
@@ -7340,6 +7456,8 @@ def cmd_prefix_provision(args):
     steps.append({"step": "font_register", "count": nfonts, "ok": True})
     # Segoe UI as a Windows font substitute too, so Microsoft's GDI+ finds it (see UI_FONT_SUBSTITUTES).
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, fonts)})
+    # ... and Japanese, Chinese and Korean text in those fonts for Microsoft's GDI+ (see ensure_gdiplus_cjk_links).
+    steps.append({"step": "gdiplus_cjk_links", **ensure_gdiplus_cjk_links(wine, prefix, steps[-1].get("written"))})
     # ClearType and Segoe UI 9 pt system fonts, as a Windows desktop has them (see ensure_system_text_settings).
     steps.append({"step": "system_text_settings", **ensure_system_text_settings(wine, prefix)})
 
