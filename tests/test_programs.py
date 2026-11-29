@@ -342,6 +342,13 @@ class Programs(unittest.TestCase):
             self.cli.register_program_desktop_entries(self.prefix, "11.10-172")
         self.assertIn("Categories=AudioVideo;Audio;\n", self.entry("fl-studio-2026"))
 
+    def test_an_entry_without_an_icon_of_its_own_names_the_icon_setup_installs(self):
+        """Fedora 45 and Ubuntu 26.04 VMs (2026-11-29): a program with no icon got Icon=collider, a name nothing
+        installs (setup puts Collider's icon in as neutron-collider), so the menu showed a generic icon."""
+        self.install()
+        self.assertIn("Icon=%s\n" % self.cli.COLLIDER_ICON, self.entry("fl-studio-2026"))
+        self.assertEqual(self.cli.COLLIDER_ICON, "neutron-collider")
+
     def test_reinstall_keeps_the_id(self):
         self.install()
         rc, out = self.install()            # the same installer again rewrites the same shortcuts

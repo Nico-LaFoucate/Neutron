@@ -10071,7 +10071,7 @@ def register_app_desktop_entries(prefix):
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % wm_class), app_id,
                desktop_exec_arg(prefix), exec_arg,
-               icon_name if have_icon else "collider",
+               icon_name if have_icon else COLLIDER_ICON,
                APP_CATEGORIES.get(app_id, "Graphics;"),
                ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "",
                wm_class))
@@ -12958,7 +12958,7 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
             "Name=Windows links (%s)\n"
             "Comment=Opens links that programs in this Neutron prefix registered for\n"
             "Exec=env %s %s neutron programs open-link --prefix %s %%u\n"
-            "Icon=collider\n"
+            "Icon=%s\n"
             "Terminal=false\n"
             "NoDisplay=true\n"
             "MimeType=%s\n"
@@ -12966,7 +12966,7 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
             % (os.path.basename(os.path.normpath(prefix)),
                desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % (pinned_version or _menu_runtime_version())),
-               desktop_exec_arg(prefix), "".join(m + ";" for m in mimes)))
+               desktop_exec_arg(prefix), COLLIDER_ICON, "".join(m + ";" for m in mimes)))
     changed = False
     try:
         os.makedirs(APPS_DIR, exist_ok=True)
@@ -13051,7 +13051,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                    desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
                    desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                    desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
-                   desktop_exec_arg(prefix), " %u" if mimes else "", ident if have_icon else "collider",
+                   desktop_exec_arg(prefix), " %u" if mimes else "", ident if have_icon else COLLIDER_ICON,
                    _program_categories(prefix, prog),
                    ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "", ident))
         desktop = os.path.join(APPS_DIR, entry_file)
@@ -14404,6 +14404,11 @@ NEUTRON_BIN_DIR = os.path.join(NEUTRON_DATA_DIR, "bin")          # the installed
 NEUTRON_COLLIDER_DIR = os.path.join(NEUTRON_DATA_DIR, "collider")
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
 APPS_DIR = os.path.join(DATA_HOME, "applications")
+# The icon name setup installs Collider's icon under (hicolor/256x256/apps/neutron-collider.png), and the icon of
+# every menu entry the CLI writes for an app or program that has no icon of its own. These entries used to say
+# Icon=collider, a name nothing installs: on a fresh system the menu showed a generic icon for them (Fedora 45 and
+# Ubuntu 26.04 VMs, 2026-11-29).
+COLLIDER_ICON = "neutron-collider"
 # piece -> (GitHub repo, how to recognize its release asset)
 RELEASE_PIECES = {
     "cli": ("neutron", lambda n: n == "neutron"),
@@ -14616,10 +14621,10 @@ def _collider_desktop_entry(appimage):
     Collider.desktop): without it GNOME could not tie the window to this entry and showed a gear
     in the dock (Ubuntu 26.04 VM, 2026-10-27)."""
     import tempfile
-    if os.path.exists(os.path.join(APPS_DIR, "collider.desktop")):
-        return "kept the existing collider.desktop"
-    icon = "neutron-collider"
+    icon = COLLIDER_ICON
     icon_dir = os.path.join(os.path.dirname(APPS_DIR), "icons", "hicolor", "256x256", "apps")
+    # The icon goes in even when a collider.desktop of the user's own is kept: COLLIDER_ICON is also the
+    # icon of every menu entry the CLI writes for an app or program without one of its own.
     with tempfile.TemporaryDirectory() as d:
         try:
             subprocess.run([appimage, "--appimage-extract", "*.png"], cwd=d, timeout=60,
@@ -14631,6 +14636,9 @@ def _collider_desktop_entry(appimage):
                 shutil.copyfile(pngs[-1], os.path.join(icon_dir, icon + ".png"))
         except (OSError, subprocess.SubprocessError):
             pass
+    if os.path.exists(os.path.join(APPS_DIR, "collider.desktop")):
+        refresh_desktop_caches(APPS_DIR)
+        return "kept the existing collider.desktop"
     path = ":".join([LOCAL_BIN, "/usr/local/bin", "/usr/bin", "/bin"])
     os.makedirs(APPS_DIR, exist_ok=True)
     with open(os.path.join(APPS_DIR, "neutron-collider.desktop"), "w") as f:
