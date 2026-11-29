@@ -11200,8 +11200,13 @@ def doctor_checks(prefix_arg=None):
             # would read as "unhealthy" and gate the whole UI.
             installed = [p["name"] for p in APP_PROFILES.values()
                          if os.path.isfile(_resolve_app_exe(prefix, p["exe"]))]
-            check("adobe-app", bool(installed),
-                  ", ".join(installed) if installed else "no known Adobe app found")
+            # A prefix with no Adobe app yet (just made, or holding only programs) is pending, not a
+            # problem: nothing in it is broken, and Mud Hut installs the apps (Fedora 45 + Ubuntu 26.04
+            # VMs, 2026-11-29: doctor read "2 problems" on a fresh prefix holding one program).
+            check("adobe-app", True,
+                  ", ".join(installed) if installed else
+                  "no Adobe app in this prefix yet; Mud Hut installs them",
+                  pending=not installed)
             # The ROCm override some AMD GPUs need, from this prefix's neutron-env.conf (or the caller's
             # environment). Only on AMD machines, and only when there is something to say.
             try:
@@ -11336,9 +11341,17 @@ def doctor_checks(prefix_arg=None):
                   % (len(_present), ", ".join(_missing)))
             # The font replacement map, from the same engine `fonts check` uses (2026-09-13).
             _rep = next(c for c in fonts_verdict(prefix)["checks"] if c["name"] == "replacements")
-            check("font-replacements", _rep["status"] != "bad",
-                  _rep["detail"] + ("" if _rep["status"] != "bad" else
-                                    "  Run `neutron fonts repair --prefix <prefix>`."))
+            if (_rep["status"] == "bad" and not installed and not _rep.get("missing")
+                    and _rep.get("absent_targets") == [ADOBE_CLEAN]):
+                # The map is in place and points at Adobe Clean, which only an Adobe app brings: with no
+                # app in the prefix nothing can use the map yet, and `fonts repair` cannot help.
+                check("font-replacements", True,
+                      "the font replacements are in place; Adobe Clean, which they point "
+                      "at, comes with the first Adobe app installed in this prefix", pending=True)
+            else:
+                check("font-replacements", _rep["status"] != "bad",
+                      _rep["detail"] + ("" if _rep["status"] != "bad" else
+                                        "  Run `neutron fonts repair --prefix <prefix>`."))
             # CEP extension signatures. CEP refuses an extension whose signed files are missing or
             # changed, and the only trace is "Signature verification failed" in CEP12-<HOST>.log:
             # the panel never opens (Light Equalizer, 119 signed files missing, 2026-10-12).
