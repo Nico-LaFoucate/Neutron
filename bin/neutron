@@ -2880,6 +2880,11 @@ def register_webview2(wine, prefix, as_json=True):
     The Adobe installer's Common Files copy is NOT registered, hence blank sign-in."""
     ew = os.path.join(prefix, "drive_c", "Program Files (x86)", "Microsoft", "EdgeWebView")
     app = os.path.join(ew, "Application")
+    # A link to a shared copy that is gone (deleted with the data folder, or an older version) is dropped: one is
+    # staged again below, and a dangling one would keep marking the prefix as needing it (_prefix_missing_shared).
+    for link, _target in _prefix_shared_links(prefix):
+        if not os.path.exists(link):
+            os.remove(link)
     # Adobe's own copy wins whenever it is there, even over a runtime staged earlier: only some
     # Adobe apps bring it (Illustrator's "UXP WebView Support"), so a prefix whose first app was
     # another one got Microsoft's fallback, and must move to Adobe's copy once it arrives.
@@ -2940,6 +2945,42 @@ def register_webview2(wine, prefix, as_json=True):
 
 def webview2_untested(version):
     return bool(version) and int(version.split(".")[0]) not in WEBVIEW2_TESTED_MAJORS
+
+
+def _prefix_shared_links(prefix):
+    """[(link, target)] for every link this prefix holds into Neutron's own data folder.
+
+    There is one kind: Microsoft's WebView2 fallback. register_webview2 links the prefix's
+    EdgeWebView\\Application\\<version> to MICROSOFT_DIR/webview2/<version>, one shared copy (~670 MB)
+    instead of one per prefix. Everything else provisioning puts into a prefix is a copy (the VC++
+    runtimes, UCRT, d3dcompiler, GDI+, the core fonts), the vkd3d-proton cache folder is made again
+    at every launch, and Adobe's own WebView2 copy is linked inside the prefix. So a kept prefix
+    breaks when that shared folder goes (uninstall, or the data folder deleted by hand), and works
+    again once it is back. The target is compared by real path, so a dangling link (the folder is
+    gone) still counts, and so does a home reached through a symlink."""
+    app = os.path.join(prefix, "drive_c", "Program Files (x86)", "Microsoft", "EdgeWebView", "Application")
+    root = os.path.realpath(NEUTRON_DATA_DIR) + os.sep
+    out = []
+    try:
+        names = sorted(os.listdir(app))
+    except OSError:
+        return out
+    for d in names:
+        link = os.path.join(app, d)
+        if not os.path.islink(link):
+            continue
+        try:
+            target = os.path.realpath(os.path.join(app, os.readlink(link)))
+        except OSError:
+            continue
+        if target.startswith(root):
+            out.append((link, target))
+    return out
+
+
+def _prefix_missing_shared(prefix):
+    """The targets of this prefix's links into Neutron's data folder that are gone (see _prefix_shared_links)."""
+    return [t for link, t in _prefix_shared_links(prefix) if not os.path.exists(link)]
 
 
 def _mono_gecko_versions(wine):
@@ -15087,6 +15128,17 @@ def cmd_setup(args, updating=False):
                                            keep_test_builds=not getattr(args, "runtime_version", None),
                                            online=not src))
         left = steps[-1].get("left") or []
+    # Prefixes an uninstall kept (or whose shared WebView2 copy is gone): provisioned again, without the user
+    # running anything (_restore_kept_prefixes). Needs the runtime and the Microsoft files, installed above.
+    if inst.get("neutron_wine") and os.path.isfile(os.path.join(
+            NEUTRON_RUNTIMES_DIR, f"neutron-wine-{inst['neutron_wine']}", "bin", "wine")):
+        event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
+        moved = next((s.get("moved") or [] for s in steps if s["step"] == "prefixes"), [])
+        kept = _restore_kept_prefixes(inst["neutron_wine"], args.json,
+                                      after_uninstall=not updating and not inst.get("installed_at"),
+                                      done=moved)
+        if kept:
+            steps.append(kept)
     inst["updated_at" if updating else "installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _save_installed(inst)
 
@@ -15214,6 +15266,85 @@ def _move_to_latest_command(prefix, latest):
     return f"{pin}neutron prefix provision {_sh(prefix)}"
 
 
+def _busy_for_provision(prefix):
+    """What runs in this prefix that a provision would disturb ([] when nothing): an Adobe app, a program, a
+    third-party program (a plugin's own app; provisioning would close its session), or Mud Hut updating Adobe apps
+    (provisioning would boot wine beside the installer)."""
+    running = _running_app_ids(prefix) + _running_program_ids(prefix) + _third_party_names(prefix)
+    if running:
+        return running
+    _mh = mudhut_busy(prefix)
+    return ["Mud Hut " + (_mh.get("command") or "update")] if _mh is not None else []
+
+
+def _provision_quietly(prefix, version):
+    """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded."""
+    r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
+                        "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+    return r.returncode == 0
+
+
+def _runtime_prefix_is_on(prefix, default):
+    """The installed runtime this prefix is booted onto, so that restoring it does not move it: `default` when the
+    stamp is default's (or unreadable, or no installed runtime has it), else the one its menu entries pin, else the
+    newest with that stamp (the same reading as _left_on_test_build)."""
+    stamp = _prefix_stamp(prefix)
+    cands = _runtimes_matching_stamp(stamp) if stamp is not None else []
+    if not cands or default in cands:
+        return default
+    pins = [v for v in _menu_pins(prefix) if v in cands]
+    return pins[0] if pins else max(cands, key=_runtime_version_key)
+
+
+def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
+    """Setup and update bring back the prefixes an uninstall kept: `prefix provision` (what doctor tells the user to
+    run) re-records the prefix, restages WebView2 and writes its menu entries and file types again.
+      * a prefix whose links into Neutron's data folder dangle (_prefix_missing_shared): the shared WebView2 copy was
+        deleted (an uninstall before 1.0.0-beta.44 removed it with the prefix kept, or the folder was deleted by
+        hand), so the prefix has no registered WebView2 and Adobe's sign-in window is blank. Found among the recorded
+        prefixes and among every discovered one: an older uninstall deleted the record too, and only a prefix Neutron
+        provisioned holds a link into its data folder;
+      * after_uninstall (the first setup with prefixes recorded: uninstall keeps the record of the prefixes it
+        keeps): every recorded prefix, whose menu entries that uninstall removed.
+    `done` are prefixes this run provisioned already (update moved them). Each one is restored on the runtime it is
+    on when that is installed (a prefix update leaves on a test build stays there), else on `version`, the runtime
+    setup just installed. Returns a step, or None when no prefix needs it."""
+    done = {os.path.realpath(p) for p in done}
+    cands, seen = [], set()
+    recorded = neutron_prefixes()
+    for p in recorded + discover_prefixes():
+        r = os.path.realpath(p)
+        if r in seen or r in done:
+            continue
+        seen.add(r)
+        missing = _prefix_missing_shared(r)
+        if missing or (after_uninstall and r in recorded):
+            cands.append((r, missing))
+    if not cands:
+        return None
+    restored, skipped, failed = [], [], []
+    for p, missing in cands:
+        running = _busy_for_provision(p)
+        if running:
+            skipped.append({"prefix": p, "running": running})
+            continue
+        if not as_json:
+            log(f"restoring {p}" + (" (its WebView2 copy was deleted)" if missing else ""))
+        (restored if _provision_quietly(p, _runtime_prefix_is_on(p, version)) else failed).append(p)
+    step = {"step": "kept_prefixes", "ok": not failed, "restored": restored, "skipped": skipped,
+            "failed": failed, "status": f"{len(restored)} restored"}
+    if skipped:
+        step["detail"] = ("not restored while an app runs in them: "
+                          + "; ".join(f'{x["prefix"]} ({", ".join(x["running"])})' for x in skipped)
+                          + ". Close the apps and run `neutron setup` again.")
+    if failed:
+        step["detail"] = " ".join(filter(None, (step.get("detail"), "could not restore "
+                                                + ", ".join(failed) + ": run `neutron prefix provision "
+                                                "<prefix>` to see why.")))
+    return step
+
+
 def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False):
     """`neutron update` moves every Neutron prefix onto the new runtime (DECISIONS C16): a
     provision under that version re-stamps the prefix, restages the runtime's DLLs and re-pins its
@@ -15231,22 +15362,13 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
             left.append({"prefix": p, **why, "latest": version,
                          "command": _move_to_latest_command(p, version)})
             continue
-        # A third-party program (a plugin's own app) is skipped the same way: provisioning would close its session.
-        running = _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p)
+        running = _busy_for_provision(p)
         if running:
             skipped.append({"prefix": p, "running": running})
             continue
-        # Mud Hut is updating Adobe apps in it: provisioning would boot wine beside the installer.
-        _mh = mudhut_busy(p)
-        if _mh is not None:
-            skipped.append({"prefix": p, "running": ["Mud Hut " + (_mh.get("command") or "update")]})
-            continue
         if not as_json:
             log(f"moving {p} to neutron-wine {version}")
-        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
-                            "provision", p], env={**os.environ, "NEUTRON_WINE_VERSION": version},
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
-        (moved if r.returncode == 0 else failed).append(p)
+        (moved if _provision_quietly(p, version) else failed).append(p)
     step = {"step": "prefixes", "ok": not failed, "moved": moved, "skipped": skipped,
             "failed": failed, "left": left}
     detail = []
@@ -15298,6 +15420,21 @@ def cmd_update(args):
     return cmd_setup(args, updating=True)
 
 
+def _paths_outside(path, keep):
+    """What to delete so that `path` goes except the paths in `keep` (real paths) and the folders above them:
+    [path] when nothing in `keep` is inside it, else its other entries, folder by folder."""
+    real = os.path.realpath(path)
+    if real in keep:
+        return []
+    if os.path.islink(path) or not os.path.isdir(path) or \
+            not any(k.startswith(real + os.sep) for k in keep):
+        return [path]
+    out = []
+    for name in sorted(os.listdir(path)):
+        out += _paths_outside(os.path.join(path, name), keep)
+    return out
+
+
 def cmd_uninstall(args):
     """Remove what `neutron setup` installed (DECISIONS C17): runtimes, downloads and caches,
     logs, menu entries and icons, file associations, Collider's settings, the KWin script and rule,
@@ -15325,7 +15462,24 @@ def cmd_uninstall(args):
              % ", ".join(p for p, _ in busy), "mudhut": [b for _, b in busy]}, EX_RUNNING, args.json)
     keep = [d for d in owned if any(os.path.realpath(p).startswith(os.path.realpath(d) + os.sep)
                                     for p in discover_prefixes() + prefixes)]
-    remove = [d for d in owned if d not in keep and os.path.lexists(d)]
+    # A prefix that stays keeps what it is made of. Its WebView2 can be a link into the shared copy in
+    # microsoft/webview2 (_prefix_shared_links): deleting that left the kept prefix with a dangling link, no
+    # registered WebView2 and a blank Adobe sign-in window after the next setup (vme2e2, Ubuntu + Fedora,
+    # 11-29). The record that the prefix is Neutron's (prefixes.json) stays with it, so the next setup finds it
+    # and brings back its menu entries (_restore_kept_prefixes). Both go when the prefixes go.
+    linked = sorted({t for p in prefixes for _l, t in _prefix_shared_links(p) if os.path.exists(t)})
+
+    def removal(keeping_prefixes):
+        out = []
+        for d in owned:
+            if d in keep or not os.path.lexists(d):
+                continue
+            if keeping_prefixes and prefixes and d == NEUTRON_PREFIXES_JSON:
+                continue
+            out += _paths_outside(d, linked if keeping_prefixes else [])
+        return out
+    del_prefixes = bool(getattr(args, "delete_prefixes", False))
+    remove = removal(not del_prefixes)
     links = [os.path.join(LOCAL_BIN, n) for n in ("neutron", "mudhut")
              if os.path.islink(os.path.join(LOCAL_BIN, n))
              and os.path.realpath(os.path.join(LOCAL_BIN, n)).startswith(
@@ -15336,8 +15490,9 @@ def cmd_uninstall(args):
     mime = [m for m in (os.path.join(DATA_HOME, "mime", "packages", n)
                         for n in ("neutron-adobe.xml", "neutron-file-icons.xml")) if os.path.exists(m)]
     plan = {"remove": remove + links + entries + icons + mime,
-            "kept_because_a_prefix_is_inside": keep}
-    del_prefixes = bool(getattr(args, "delete_prefixes", False))
+            "kept_because_a_prefix_is_inside": keep,
+            "kept_for_your_prefixes": [] if del_prefixes else
+            linked + ([NEUTRON_PREFIXES_JSON] if prefixes and os.path.exists(NEUTRON_PREFIXES_JSON) else [])}
     if not getattr(args, "yes", False):
         if args.json or not sys.stdin.isatty():
             die({"ok": False, "reason": "pass --yes to uninstall", **plan,
@@ -15357,7 +15512,8 @@ def cmd_uninstall(args):
         if busy:
             die({"ok": False, "reason": "close the Adobe apps first; they are running in "
                  + ", ".join(busy)}, EX_RUNNING, args.json)
-        plan["remove"] += prefixes
+        plan["remove"] = removal(False) + links + entries + icons + mime + prefixes
+        plan["kept_for_your_prefixes"] = []
     # The KWin rule lives in kwinrulesrc next to the user's own rules: removed key by key.
     try:
         _kwin_home_rule_remove()
@@ -15383,7 +15539,7 @@ def cmd_uninstall(args):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     kept = [] if del_prefixes else prefixes
     out = {"ok": not failed, "removed": len(plan["remove"]) - len(failed), "failed": failed,
-           "prefixes_not_removed": kept,
+           "prefixes_not_removed": kept, "kept_for_your_prefixes": plan["kept_for_your_prefixes"],
            "note": "ntsync stays enabled (it is a system setting other Wine programs use too)"}
     if args.json:
         emit(out, True)
@@ -15391,6 +15547,9 @@ def cmd_uninstall(args):
         print(f"[neutron] Removed {out['removed']} items." + (f" Failed: {failed}" if failed else ""))
         for p in kept:
             print(f"[neutron] Kept prefix {p}.")
+        if kept and plan["kept_for_your_prefixes"]:
+            print("[neutron] Kept what your prefixes need: " + ", ".join(plan["kept_for_your_prefixes"])
+                  + ". `neutron setup` brings the rest back.")
         print("[neutron] " + out["note"] + ".")
     return EX_OK if out["ok"] else EX_FAIL
 
