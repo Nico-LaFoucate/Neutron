@@ -13,7 +13,8 @@ hanzi, hangul drawn; the same entry appended to "Tahoma": drawn there too; the f
 
 The invariants checked here:
 - every family GDI+ resolves a UI font to (the FontSubstitutes targets, Selawik's style families, Tahoma) gets the
-  runtime's TrueType CJK family as its LAST link, after the prefix's own "Tahoma" list (so Wine's GDI linking, which
+  runtime's TrueType CJK family as its LAST links (one per name of the font: in a Chinese prefix GDI+ knows the
+  family by its Chinese name; lab zh_CN: the Latin name alone left InDesign's Chinese menu bar as boxes), after the prefix's own "Tahoma" list (so Wine's GDI linking, which
   honors the Replacements, still reaches Noto Sans CJK first, in the code page's order);
 - Tahoma's own value is only extended: while the prefix has none on disk it is left to Wine;
 - a second run writes nothing; NEUTRON_GDIPLUS_CJK_LINKS=0 takes the entry out; a runtime without the font, or with
@@ -46,13 +47,13 @@ def _load_cli():
 
 N = _load_cli()
 LINK = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"
-OURS = "MSYH.TTF,Microsoft Yahei"
+OURS = ["MSYH.TTF,Microsoft Yahei", "MSYH.TTF,\u6587\u6cc9\u9a5b\u5fae\u7c73\u9ed1", "MSYH.TTF,\u6587\u6cc9\u9a7f\u5fae\u7c73\u9ed1"]
 WESTERN = ["MSGOTHIC.TTC,MS UI Gothic", "MINGLIU.TTC,PMingLiU", "SIMSUN.TTC,SimSun", "GULIM.TTC,Gulim"]
 JAPANESE = ["MSGOTHIC.TTC,MS UI Gothic", "MINGLIU.TTC,PMingLiU", "SIMSUN.TTC,SimSun", "GULIM.TTC,Gulim",
             "YUGOTHM.TTC,Yu Gothic UI"]
 # What font_family_names returns for the runtime's msyh.ttf: both decodings of every name record. KNOWN-BAD: the first
 # version took the 'M\x00i\x00c...' one and reg.exe wrote nothing (lab, Lg-ja, 2026-11-29).
-RUNTIME_FONT_NAMES = ["\u6587\u6cc9\u9a5b\u5fae\u7c73\u9ed1", "e\x87l\xc9\x9a[_\xae|s\x9e\xd1",
+RUNTIME_FONT_NAMES = ["\u6587\u6cc9\u9a5b\u5fae\u7c73\u9ed1", "\u6587\u6cc9\u9a7f\u5fae\u7c73\u9ed1", "e\x87l\xc9\x9a\x7f_\xae|s\x9e\xd1", "e\x87l\xc9\x9a[_\xae|s\x9e\xd1",
                       "M\x00i\x00c\x00r\x00o\x00s\x00o\x00f\x00t\x00 \x00Y\x00a\x00h\x00e\x00i", "Microsoft Yahei"]
 SUBS = {"Segoe UI": "Selawik", "Microsoft Sans Serif": "Arial"}
 FAMILIES = ["Selawik", "Selawik Light", "Selawik Semibold", "Selawik Semilight", "Arial", "Tahoma"]
@@ -107,35 +108,43 @@ class GdiplusCjkLinks(unittest.TestCase):
         self.assertEqual(r["family"], "Microsoft Yahei")
         self.assertEqual(sorted(r["written"]), sorted(FAMILIES))
         for fam in FAMILIES:
-            self.assertEqual(self.writes[fam], WESTERN + [OURS], fam)
+            self.assertEqual(self.writes[fam], WESTERN + OURS, fam)
 
     def test_a_japanese_prefix_keeps_its_link_order(self):
         self.links({"Tahoma": JAPANESE})
         N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
-        self.assertEqual(self.writes["Selawik"], JAPANESE + [OURS])
-        self.assertEqual(self.writes["Tahoma"], JAPANESE + [OURS])
+        self.assertEqual(self.writes["Selawik"], JAPANESE + OURS)
+        self.assertEqual(self.writes["Tahoma"], JAPANESE + OURS)
 
     def test_a_second_run_writes_nothing(self):
-        self.links({fam: WESTERN + [OURS] for fam in FAMILIES})
+        self.links({fam: WESTERN + OURS for fam in FAMILIES})
         r = N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
         self.assertEqual((r["written"], self.writes), ([], {}))
         self.assertEqual(sorted(r["kept"]), sorted(FAMILIES))
+
+    def test_a_second_run_reads_wines_escapes(self):        # KNOWN-BAD: rewritten at every provision (lab, Lg-zh)
+        """Wine writes the font's Chinese names as \\xNNNN in system.reg."""
+        esc = [e.encode("ascii", "backslashreplace").decode().replace("\\u", "\\x") for e in OURS]
+        self.assertIn("\\x6587", esc[1])
+        self.links({fam: WESTERN + esc for fam in FAMILIES})
+        r = N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
+        self.assertEqual((r["written"], self.writes), ([], {}))
 
     def test_tahoma_is_left_to_wine_until_it_is_on_disk(self):
         self.links({})
         r = N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
         self.assertNotIn("Tahoma", self.writes)
         self.assertIn("Tahoma", r["kept"])
-        self.assertEqual(self.writes["Selawik"], list(N.SYSTEM_LINK_WINDOWS_DEFAULT) + [OURS])
+        self.assertEqual(self.writes["Selawik"], list(N.SYSTEM_LINK_WINDOWS_DEFAULT) + OURS)
 
     def test_the_other_families_follow_tahoma_when_it_changes(self):
         """Written from Windows' Western list on a first provision, then Wine's Japanese list appears."""
-        self.links({"Tahoma": JAPANESE, "Selawik": list(N.SYSTEM_LINK_WINDOWS_DEFAULT) + [OURS]})
+        self.links({"Tahoma": JAPANESE, "Selawik": list(N.SYSTEM_LINK_WINDOWS_DEFAULT) + OURS})
         N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
-        self.assertEqual(self.writes["Selawik"], JAPANESE + [OURS])
+        self.assertEqual(self.writes["Selawik"], JAPANESE + OURS)
 
     def test_the_kill_switch_takes_the_entry_out(self):
-        self.links({fam: WESTERN + [OURS] for fam in FAMILIES})
+        self.links({fam: WESTERN + OURS for fam in FAMILIES})
         os.environ["NEUTRON_GDIPLUS_CJK_LINKS"] = "0"
         r = N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
         self.assertIsNone(r["family"])
@@ -158,11 +167,12 @@ class GdiplusCjkLinks(unittest.TestCase):
     def test_postscript_outlines_are_not_a_gdiplus_font(self):
         self.links({"Tahoma": WESTERN})
         self.cjk_font(b"OTTO")
-        self.assertIsNone(N.runtime_cjk_truetype_family(self.wine))
+        self.assertEqual(N.runtime_cjk_truetype_family(self.wine), [])
         self.assertEqual(N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)["written"], [])
 
-    def test_the_family_name_is_the_files_latin_one(self):
-        self.assertEqual(N.runtime_cjk_truetype_family(self.wine), "Microsoft Yahei")
+    def test_every_name_of_the_font_latin_first(self):      # KNOWN-BAD: Latin name only = boxes in a Chinese prefix
+        self.assertEqual(N.runtime_cjk_truetype_family(self.wine),
+                         ["Microsoft Yahei", "\u6587\u6cc9\u9a5b\u5fae\u7c73\u9ed1", "\u6587\u6cc9\u9a7f\u5fae\u7c73\u9ed1"])
 
     def test_the_families_are_the_substitute_targets_and_tahoma(self):
         self.assertEqual(N.gdiplus_link_families(SUBS), FAMILIES)

@@ -3894,6 +3894,10 @@ def _reg_unescape_multi(s):
             n = s[i + 1]
             if n == "0":
                 out.append("".join(cur)); cur = []
+            elif n == "x" and re.fullmatch(r"[0-9a-fA-F]{4}", s[i + 2:i + 6]):   # a non-ASCII character, as Wine writes it
+                cur.append(chr(int(s[i + 2:i + 6], 16)))
+                i += 6
+                continue
             else:
                 cur.append(n)
             i += 2
@@ -4150,7 +4154,8 @@ def ensure_ui_font_substitutes(wine, prefix, replacements):
 # The runtime ships one TrueType font with Japanese, Chinese and Korean glyphs: Wine's own msyh.ttf (family
 # "Microsoft Yahei", WenQuanYi Micro Hei under the hood, share/wine/fonts, in every Neutron runtime). Each family
 # GDI+ resolves a UI font to gets Windows' link list (Wine's "Tahoma" value for the prefix's code page, so Wine's
-# own GDI linking is unchanged) with that font appended LAST: GDI and DirectWrite, which honor the Replacements,
+# own GDI linking is unchanged) with that font appended LAST, once per name its file carries (GDI+ knows a family by
+# the name in the system's language: a Chinese prefix needs the font's Chinese name, see runtime_cjk_truetype_family): GDI and DirectWrite, which honor the Replacements,
 # still reach Noto Sans CJK first. Lab (gdip-cjk harness, Microsoft's GDI+): kana, kanji, hanzi, hangul and the
 # rating stars all drawn nothing/boxes before, all drawn after, for "Segoe UI" and "Tahoma"; InDesign's Japanese
 # menu bar readable.
@@ -4179,15 +4184,20 @@ def gdiplus_cjk_links_enabled(prefix=None):
 
 
 def runtime_cjk_truetype_family(wine):
-    """The family name of the runtime's TrueType CJK font (share/wine/fonts/msyh.ttf), as its file says it -- the
-    name Microsoft's GDI+ lists it under -- or None for a runtime without it."""
+    """The names of the runtime's TrueType CJK font family (share/wine/fonts/msyh.ttf) as its file says them, the Latin
+    one first -- the names Microsoft's GDI+ lists it under -- or [] for a runtime without it.
+    All of them, because GDI+ knows a family by the name in the system's language when the file has one: in a
+    Chinese prefix (zh_CN, lab 2026-11-29) "Microsoft Yahei" named nothing, InDesign's Chinese menu bar stayed boxes,
+    and the link drew once it named the font's Chinese family name."""
     wfd = _wine_fonts_dir(wine) if wine else None
     path = os.path.join(wfd, GDIPLUS_CJK_FONT_FILE) if wfd else None
     if not path or not os.path.isfile(path) or not _font_file_has_truetype_outlines(path):
-        return None
-    # font_family_names gives both decodings of every record: only a printable-ASCII one is the Latin family name.
-    names = sorted(n for n in font_family_names(path) if n and all(32 <= ord(c) < 127 for c in n))
-    return names[0] if names else None
+        return []
+    # font_family_names gives both decodings of every record: a real name is printable ASCII, or all CJK characters.
+    names = font_family_names(path)
+    latin = sorted(n for n in names if n and all(32 <= ord(c) < 127 for c in n))
+    local = sorted(n for n in names if n and all(0x2E80 <= ord(c) <= 0x9FFF or 0xAC00 <= ord(c) <= 0xD7A3 for c in n))
+    return latin[:1] + local if latin else []
 
 
 def gdiplus_link_families(substitutes):
@@ -4214,7 +4224,7 @@ def ensure_gdiplus_cjk_links(wine, prefix, substitutes):
     if not cjk:
         return {"ok": True, "family": None, "written": [], "kept": [],
                 "detail": "this runtime ships no TrueType CJK font"}
-    ours = "%s,%s" % (GDIPLUS_CJK_FONT_FILE.upper(), cjk)
+    ours = ["%s,%s" % (GDIPLUS_CJK_FONT_FILE.upper(), name) for name in cjk]
 
     def is_ours(entry):
         return "," in entry and entry.split(",", 1)[0].strip().lower() == GDIPLUS_CJK_FONT_FILE
@@ -4238,13 +4248,13 @@ def ensure_gdiplus_cjk_links(wine, prefix, substitutes):
         if not on and not any(is_ours(e) for e in cur):
             kept.append(fam)
             continue
-        want = base + [ours] if on else base
+        want = base + ours if on else base
         if cur == want:
             kept.append(fam)
             continue
         reg_set(wine, prefix, SYSTEM_LINK_KEY, fam, "REG_MULTI_SZ", "\\0".join(want))
         written.append(fam)
-    return {"ok": True, "family": cjk if on else None, "written": written, "kept": kept,
+    return {"ok": True, "family": cjk[0] if on else None, "written": written, "kept": kept,
             **({} if on else {"detail": "NEUTRON_GDIPLUS_CJK_LINKS=0"})}
 
 
