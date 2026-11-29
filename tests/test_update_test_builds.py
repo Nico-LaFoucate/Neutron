@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Two beta.44 fixes (2026-11-28, cli44c; DECISIONS C703/C704/C726):
+
+  * `neutron runtime install --manifest <file>` in a home with no runtime installed refused ("no runtime version:
+    none installed and NEUTRON_WINE_VERSION unset") BEFORE reading the manifest, although the manifest names its
+    version. A manifest now supplies it; the refusal stays for no --version, no manifest and nothing installed.
+  * Plain `neutron update` moved every prefix whose stamp differed to Latest, which silently undid a tester's test
+    build (C704: his prefixes on lab builds 225 and 230 went to Latest 231). It now leaves a prefix alone when the
+    runtime its stamp names is NEWER than the release update installed, or a test build that was never published,
+    and names it with the command that moves it. The normal path is unchanged: a prefix on an older release, or on
+    an older published pre-release (the 227/231 notes promise update takes testers back), moves.
+
+Nothing here starts wine: runtimes are folders with a bin/wine and a share/wine/wine.inf whose mtime is the stamp.
+
+Run:  python3 tests/test_update_test_builds.py
+"""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_loader(
+        "neutron_cli_testbuilds", importlib.machinery.SourceFileLoader("neutron_cli_testbuilds", _CLI))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+N = _load_cli()
+
+
+def _fake_dist(d, version):
+    """A neutron-wine tarball + manifest (file:// url) in `d`; returns the manifest path."""
+    root = f"neutron-wine-{version}"
+    src = os.path.join(d, "src", root)
+    os.makedirs(os.path.join(src, "bin"))
+    os.makedirs(os.path.join(src, "share", "wine"))
+    with open(os.path.join(src, "bin", "wine"), "w") as f:
+        f.write("#!/bin/sh\n")
+    open(os.path.join(src, "share", "wine", "wine.inf"), "w").close()
+    tarball = os.path.join(d, root + ".tar.xz")
+    with tarfile.open(tarball, "w:xz") as t:
+        t.add(src, arcname=root)
+    with open(tarball, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    man = {"name": "neutron-wine", "version": version, "artifact": root + ".tar.xz",
+           "sha256": sha,
+           "url": "file://" + tarball, "unpack_root": root}
+    mp = os.path.join(d, root + ".manifest.json")
+    with open(mp, "w") as f:
+        json.dump(man, f)
+    return mp
+
+
+class RuntimeInstallManifestInEmptyHome(unittest.TestCase):
+    def _run(self, home, *args, env_extra=None):
+        env = dict(os.environ, HOME=home, XDG_DATA_HOME=os.path.join(home, "share"),
+                   XDG_CONFIG_HOME=os.path.join(home, "config"), XDG_CACHE_HOME=os.path.join(home, "cache"))
+        env.pop("NEUTRON_WINE_VERSION", None)
+        env.update(env_extra or {})
+        r = subprocess.run([sys.executable, _CLI, "--json", "runtime", "install", *args],
+                           capture_output=True, text=True, env=env, timeout=120)
+        return r, json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_a_manifest_supplies_the_version_when_nothing_is_installed(self):
+        with tempfile.TemporaryDirectory() as t:
+            mp = _fake_dist(os.path.join(t, "dist"), "11.10-233")
+            r, out = self._run(os.path.join(t, "home"), "--manifest", mp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((out["status"], out["version"]), ("installed", "11.10-233"))
+            rt = os.path.join(t, "home", "share", "neutron", "runtimes", "neutron-wine-11.10-233")
+            self.assertTrue(os.path.isfile(os.path.join(rt, "bin", "wine")))
+            # a manifest's own download (file://, not a GitHub release) is a test build
+            with open(os.path.join(rt, N.RUNTIME_ORIGIN_FILE)) as f:
+                self.assertEqual(json.load(f)["origin"], "local")
+            r, out = self._run(os.path.join(t, "home"), "--manifest", mp)
+            self.assertEqual((r.returncode, out["status"]), (0, "already-installed"))
+
+    def test_still_refuses_with_no_version_no_manifest_and_nothing_installed(self):
+        with tempfile.TemporaryDirectory() as t:
+            r, out = self._run(os.path.join(t, "home"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("pass --version", out["reason"])
+
+    def test_refuses_a_manifest_that_names_no_version_when_nothing_is_installed(self):
+        with tempfile.TemporaryDirectory() as t:
+            mp = _fake_dist(os.path.join(t, "dist"), "11.10-233")
+            with open(mp) as f:
+                man = json.load(f)
+            del man["version"]
+            with open(mp, "w") as f:
+                json.dump(man, f)
+            r, out = self._run(os.path.join(t, "home"), "--manifest", mp)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("the manifest names none", out["reason"])
+
+    def test_the_release_channel_marks_its_runtime_published(self):
+        with tempfile.TemporaryDirectory() as t:
+            dist = os.path.join(t, "dist")
+            _fake_dist(dist, "11.10-232")
+            rtdir = os.path.join(t, "runtimes")
+            with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", rtdir), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                ver, status = N._install_runtime(types.SimpleNamespace(json=True), dist)
+            self.assertEqual((ver, status), ("11.10-232", "installed"))
+            with open(os.path.join(rtdir, "neutron-wine-11.10-232", N.RUNTIME_ORIGIN_FILE)) as f:
+                self.assertEqual(json.load(f)["origin"], "published")
+
+
+class UpdateLeavesTestBuilds(unittest.TestCase):
+    """_reprovision_prefixes with runtimes on disk: Latest 11.10-232 (what update just installed)."""
+
+    STAMPS = {"11.10-231": 1001, "11.10-231.2": 1001, "11.10-232": 1002, "11.10-232.2": 1002,
+              "11.10-233": 1003, "11.10-233b": 1004, "11.10-230": 1005, "11.10-227.1": 1006,
+              "11.10-229": 1007}
+    ORIGIN = {"11.10-231": "published", "11.10-232": "published", "11.10-233": "local",
+              "11.10-230": "local", "11.10-227.1": "published"}     # 233b, 231.2, 232.2, 229: no record
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp()
+        self.rt = os.path.join(self.t, "runtimes")
+        for v, stamp in self.STAMPS.items():
+            d = os.path.join(self.rt, f"neutron-wine-{v}")
+            os.makedirs(os.path.join(d, "bin"))
+            os.makedirs(os.path.join(d, "share", "wine"))
+            open(os.path.join(d, "bin", "wine"), "w").close()
+            inf = os.path.join(d, "share", "wine", "wine.inf")
+            open(inf, "w").close()
+            os.utime(inf, (stamp, stamp))
+            if v in self.ORIGIN:
+                with open(os.path.join(d, N.RUNTIME_ORIGIN_FILE), "w") as f:
+                    json.dump({"version": v, "origin": self.ORIGIN[v]}, f)
+        self.prefixes = {}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.t, ignore_errors=True)
+
+    def _prefix(self, on):
+        p = os.path.join(self.t, "pfx-" + on)
+        os.makedirs(os.path.join(p, "drive_c"), exist_ok=True)
+        with open(os.path.join(p, ".update-timestamp"), "w") as f:
+            f.write("%d\r\n" % self.STAMPS[on])
+        self.prefixes[on] = p
+        return p
+
+    def _update(self, *on, keep_test_builds=True, online=False, published=None):
+        for v in on:
+            self._prefix(v)
+        calls = []
+
+        def run(cmd, env=None, **_k):        # `prefix provision` re-stamps the prefix onto the runtime it was given
+            calls.append((cmd[-1], env.get("NEUTRON_WINE_VERSION")))
+            with open(os.path.join(cmd[-1], ".update-timestamp"), "w") as f:
+                f.write("%d\r\n" % self.STAMPS[env["NEUTRON_WINE_VERSION"]])
+            return subprocess.CompletedProcess(cmd, 0)
+        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt), \
+                mock.patch.object(N, "neutron_prefixes", lambda: list(self.prefixes.values())), \
+                mock.patch.object(N, "_running_app_ids", lambda _p: []), \
+                mock.patch.object(N, "_running_program_ids", lambda _p: []), \
+                mock.patch.object(N, "_third_party_names", lambda _p: []), \
+                mock.patch.object(N, "mudhut_busy", lambda _p: None), \
+                mock.patch.object(N, "_gh_runtime_release_exists", lambda v: (published or {}).get(v)), \
+                mock.patch.object(N.subprocess, "run", run):
+            step = N._reprovision_prefixes("11.10-232", True, keep_test_builds=keep_test_builds, online=online)
+            behind = N._prefixes_behind("11.10-232", [x["prefix"] for x in step["left"]])
+        return step, calls, behind
+
+    def test_the_normal_path_moves_prefixes_on_an_older_release(self):
+        step, calls, _ = self._update("11.10-231")
+        self.assertEqual(step["moved"], [self.prefixes["11.10-231"]])
+        self.assertEqual(calls, [(self.prefixes["11.10-231"], "11.10-232")])
+        self.assertEqual(step["left"], [])
+
+    def test_an_older_published_pre_release_still_moves(self):
+        # the 227 / 231 release notes: "If you tried one of the test builds, `neutron update` moves the prefixes"
+        step, _, _ = self._update("11.10-227.1")
+        self.assertEqual(step["moved"], [self.prefixes["11.10-227.1"]])
+
+    def test_a_test_build_newer_than_latest_is_left_alone_and_named(self):
+        step, calls, behind = self._update("11.10-231", "11.10-233", "11.10-233b")
+        self.assertEqual(calls, [(self.prefixes["11.10-231"], "11.10-232")])
+        left = {x["runtime"]: x for x in step["left"]}
+        self.assertEqual(set(left), {"11.10-233", "11.10-233b"})
+        self.assertIn("newer than 11.10-232", left["11.10-233"]["why"])
+        # the newest installed runtime is 233, so a plain provision would pick it: the command pins Latest
+        self.assertEqual(left["11.10-233"]["command"],
+                         "NEUTRON_WINE_VERSION=11.10-232 neutron prefix provision " + self.prefixes["11.10-233"])
+        self.assertIn("left on a test build", step["detail"])
+        self.assertTrue(step["ok"])
+        self.assertEqual(behind, [], "a left prefix is not listed again as on an older runtime")
+
+    def test_an_unpublished_lab_build_older_than_latest_is_left_alone(self):
+        # C704: his prefixes on lab builds 225 and 230 were moved to Latest 231
+        step, calls, _ = self._update("11.10-230")
+        self.assertEqual(calls, [])
+        self.assertEqual(step["left"][0]["runtime"], "11.10-230")
+        self.assertIn("not a published release", step["left"][0]["why"])
+
+    def test_a_same_stamp_pre_release_stays_as_before(self):
+        step, calls, _ = self._update("11.10-232.2")
+        self.assertEqual((calls, step["moved"], step["left"]), ([], [], []))
+
+    def test_an_unrecorded_release_moves_offline_and_github_decides_online(self):
+        step, _, _ = self._update("11.10-229")                       # installed before the record existed
+        self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
+        self.prefixes.clear()
+        step, _, _ = self._update("11.10-229", online=True, published={"11.10-229": False})
+        self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-229"])
+        self.prefixes.clear()
+        step, _, _ = self._update("11.10-229", online=True, published={"11.10-229": True})
+        self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
+        self.prefixes.clear()
+        step, _, _ = self._update("11.10-229", online=True, published={})   # GitHub could not tell
+        self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
+
+    def test_runtime_version_moves_every_prefix(self):
+        step, calls, _ = self._update("11.10-233", "11.10-230", keep_test_builds=False)
+        self.assertEqual(sorted(c[0] for c in calls), sorted(self.prefixes.values()))
+        self.assertEqual(step["left"], [])
+
+    def test_a_menu_pin_names_the_runtime_when_runtimes_share_a_stamp(self):
+        # 231 (published) and 231.2 share a stamp; with Latest 11.10-231.1 the pin decides newer-or-not
+        p = self._prefix("11.10-231")
+        apps = os.path.join(self.t, "apps")
+        os.makedirs(apps)
+        with open(os.path.join(apps, "neutron-photoshop-x.desktop"), "w") as f:
+            f.write("[Desktop Entry]\nExec=env NEUTRON_WINE_VERSION=11.10-231 neutron launch photoshop --prefix %s\n" % p)
+        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt), mock.patch.object(N, "APPS_DIR", apps):
+            self.assertIsNone(N._left_on_test_build(p, "11.10-231.1"))
+            os.remove(os.path.join(apps, "neutron-photoshop-x.desktop"))
+            self.assertEqual(N._left_on_test_build(p, "11.10-231.1")["runtime"], "11.10-231.2")
+
+
+if __name__ == "__main__":
+    unittest.main()

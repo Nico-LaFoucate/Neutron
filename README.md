@@ -212,7 +212,9 @@ package from Adobe, and installs [Collider](https://github.com/Nico-LaFoucate/Co
 entry. It may ask for your password once, to turn on ntsync, which makes the apps much faster. Then
 open **Neutron Collider** and install your apps from its Mud Hut tab.
 
-`neutron update` updates everything and moves your prefixes to the new runtime.
+`neutron update` updates everything and moves your prefixes to the new runtime. A prefix on a
+test build (a build newer than the release, or one you were given to test) stays where it is;
+`update` names it and prints the command that moves it.
 `neutron uninstall` removes Neutron; it asks before deleting any prefix.
 
 ### The `neutron` CLI
@@ -231,7 +233,7 @@ put `--json` before the command: `neutron --json doctor --prefix <path>`.
 | `neutron report` | Print everything a bug report needs: distribution, desktop, GPU, versions, `doctor` for each prefix, the display scale and the end of the newest app log, with its age and a note when it is not from the latest launch (a launch from a terminal keeps no log unless you add `--log`). Your user name, home folder, computer name, email addresses and sign-in tokens are replaced with placeholders. |
 | `neutron teardown [--app <id>]` | Close one app, or the whole prefix, cleanly — apps save their preferences, and Adobe's orphaned daemons are swept so they can't wedge the next launch. |
 | `neutron display` | Show the display scale Neutron will use, and whether it is one Adobe's UI lays out cleanly. A scale set in Collider's Preferences applies to every launch, including the app menu and desktop icons. |
-| `neutron runtime install --version <v>` | Install a specific [neutron-wine](https://github.com/Nico-LaFoucate/neutron-wine) version (e.g. a pre-release), verified against its sha256. |
+| `neutron runtime install --version <v>` | Install a specific [neutron-wine](https://github.com/Nico-LaFoucate/neutron-wine) version (e.g. a pre-release), verified against its sha256. `--manifest <file or URL>` installs the build a manifest names. |
 | `neutron plugins install <file>...` | Install plugins into a prefix where their Windows installers would put them: `.aex`/`.prm`, Photoshop and Illustrator plugin files, `.zxp` extension panels (signature checked first), `.ccx` UXP plugins, `.vst3`, scripts (`--app` says which app), or a plugin vendor's `.exe`/`.msi` installer, run in the prefix. A whole program goes in with `neutron programs install`. |
 | `neutron plugins list` / `folder` | List the third-party plugins and programs in a prefix, or print the folder each kind of plugin goes into. |
 | `neutron programs install <installer>` | Install another Windows program into an Adobe prefix, beside the apps, the way programs share one Windows install. Neutron runs the program's `.exe` or `.msi` installer, and each program it adds to the Start menu gets its own entry in your app menu. A program that installs others (Boris FX Hub installs VEGAS Pro) adds them to your app menu too, while it runs through Neutron. `neutron update` and `neutron prefix provision` add an entry for each program already in a prefix's Start menu that has none (one installed before this version), except Adobe's apps, which have their own. |

@@ -19,6 +19,7 @@
 # stdout only. In --json mode, stdout carries exactly one JSON object.
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -8293,6 +8294,9 @@ def _safe_extract(tar, path):
     tar.extractall(path)
 
 
+RUNTIME_ORIGIN_FILE = ".neutron-origin.json"
+
+
 def cmd_runtime_install(args):
     """Download + verify + unpack a neutron-wine release so `launch` runs the
     patched, Neutron-owned wine. Resolves the release manifest (download URL +
@@ -8302,13 +8306,6 @@ def cmd_runtime_install(args):
     import urllib.error
 
     version = args.version or NEUTRON_WINE_VERSION
-    if not version:
-        # No installed runtime to derive from and no explicit version: refuse rather than
-        # silently choose. A wrong default here repoints every launch surface (see
-        # _default_wine_version()).
-        die({"ok": False, "reason": "no runtime version: none installed and "
-                                    "NEUTRON_WINE_VERSION unset; pass --version"},
-            EX_FAIL, getattr(args, "json", False))
     repo = args.repo or NEUTRON_WINE_REPO
     manifest = None
 
@@ -8330,7 +8327,7 @@ def cmd_runtime_install(args):
                     manifest = json.load(f)
             mver = manifest.get("version")
             if mver and str(mver) != version:
-                if not args.json:
+                if not args.json and version:
                     log(f"manifest names version {mver} (CLI default {version}) - installing {mver}")
                 version = str(mver)
         except (urllib.error.URLError, OSError, ValueError) as e:
@@ -8344,6 +8341,17 @@ def cmd_runtime_install(args):
                  "hint": "pass --version to install a specific runtime without a manifest"},
                 EX_FAIL, args.json)
 
+    if not version:
+        # No --version, no manifest naming one, and no installed runtime to derive one from:
+        # refuse rather than silently choose. A wrong default here repoints every launch surface
+        # (see _default_wine_version()). The manifest is read FIRST: in a home with nothing
+        # installed yet, `runtime install --manifest <file>` refused here although the manifest
+        # names its version (beta.44; every lab hand-off needed NEUTRON_WINE_VERSION set).
+        die({"ok": False, "reason": "no runtime version: none installed, NEUTRON_WINE_VERSION "
+                                    "unset" + (" and the manifest names none" if args.manifest else "")
+                                    + "; pass --version"},
+            EX_FAIL, getattr(args, "json", False))
+
     name = f"neutron-wine-{version}"
     dest_root = NEUTRON_RUNTIMES_DIR
     install_dir = os.path.join(dest_root, name)
@@ -8353,6 +8361,14 @@ def cmd_runtime_install(args):
                 or os.path.isfile(os.path.join(d, "bin", "wine64")))
 
     if _has_wine(install_dir) and not args.force:
+        if getattr(args, "origin", None) == "published":
+            # Installed earlier as a test build, now what the release channel installs (a lab copy
+            # of a build that was then published): it counts as published from now on.
+            try:
+                with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
+                    json.dump({"version": version, "origin": "published"}, f)
+            except OSError:
+                pass
         emit({"ok": True, "status": "already-installed", "version": version,
               "path": install_dir, "wine": os.path.join(install_dir, "bin", "wine")},
              args.json)
@@ -8424,6 +8440,17 @@ def cmd_runtime_install(args):
         if os.path.isdir(install_dir):
             shutil.rmtree(install_dir, ignore_errors=True)
         shutil.move(unpacked, install_dir)
+        # Where it came from, for `neutron update` (_runtime_published): from the release channel
+        # (setup/update) or a release on GitHub = a published build; any other manifest's download
+        # (a lab build's file://, someone's server) = a test build that update leaves alone.
+        origin = getattr(args, "origin", None) or (
+            "published" if art_url.startswith(f"https://github.com/{repo}/releases/download/")
+            else "local")
+        try:
+            with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
+                json.dump({"version": version, "origin": origin}, f)
+        except OSError:
+            pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -14414,7 +14441,8 @@ def _install_runtime(args, src_dir=None, version=None):
     a named version (testers: pre-releases), or the newest manifest in --from DIR."""
     import tempfile, types
     ns = types.SimpleNamespace(version=version, repo=None, manifest=None, force=False,
-                               json=True, show_progress=not args.json)
+                               json=True, show_progress=not args.json,
+                               origin=None if version and not src_dir else "published")
     if src_dir:
         mans = sorted((n for n in os.listdir(src_dir) if n.endswith(".manifest.json")),
                       key=lambda n: [int(x) if x.isdigit() else x
@@ -14901,15 +14929,23 @@ def cmd_setup(args, updating=False):
     if updating:
         step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
                                         if k not in ("step", "ok")})
+    left = []
     if updating and inst.get("neutron_wine"):
         event(args, event="progress", stage="prefixes", msg="update: moving prefixes to the new runtime")
-        steps.append(_reprovision_prefixes(inst["neutron_wine"], args.json))
+        # Plain `update` leaves a prefix on a test build alone; `--runtime-version X` names the runtime to move
+        # every prefix to, so it moves them all.
+        steps.append(_reprovision_prefixes(inst["neutron_wine"], args.json,
+                                           keep_test_builds=not getattr(args, "runtime_version", None),
+                                           online=not src))
+        left = steps[-1].get("left") or []
     inst["updated_at" if updating else "installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _save_installed(inst)
 
     out = {"ok": all(s["ok"] for s in steps), "steps": steps, "warnings": warnings}
     if updating:
-        out["prefixes_on_older_runtimes"] = _prefixes_behind(inst.get("neutron_wine"))
+        out["prefixes_on_older_runtimes"] = _prefixes_behind(inst.get("neutron_wine"),
+                                                             [x["prefix"] for x in left])
+        out["prefixes_left_on_test_builds"] = left
     if args.json:
         emit(out, True, streaming=getattr(args, "progress", False))
     else:
@@ -14922,6 +14958,9 @@ def cmd_setup(args, updating=False):
         for p in out.get("prefixes_on_older_runtimes", []):
             print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}; move it to "
                   f"{p['latest']} with: {p['command']}")
+        for p in out.get("prefixes_left_on_test_builds", []):
+            print(f"[neutron]   {p['prefix']} left on {p['runtime']}, {p['why']}: run "
+                  f"{p['command']} to move it to {p['latest']}")
         if out["ok"]:
             for line in setup_done_lines(updating, first):
                 print("[neutron] " + line)
@@ -14951,15 +14990,97 @@ def setup_rerun_hint(updating):
             "error.")
 
 
-def _reprovision_prefixes(version, as_json):
+def _runtime_version_key(version):
+    """Sort key for runtime versions: 11.10-231 < 11.10-231.2 < 11.10-232 (233b counts as 233)."""
+    return [int(x) for x in re.findall(r"\d+", version or "")]
+
+
+@functools.lru_cache(maxsize=None)
+def _gh_runtime_release_exists(version):
+    """True when neutron-wine has a release (or pre-release) v<version> on GitHub, False when GitHub answers
+    404, None when it cannot tell (offline, rate limit). One request, no retries: a guess costs nothing here."""
+    import urllib.error, urllib.request
+    req = urllib.request.Request(f"https://api.github.com/repos/{NEUTRON_WINE_REPO}/releases/tags/v{version}",
+                                 headers={"User-Agent": "neutron-cli", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return True
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def _runtime_published(version, online=False):
+    """Whether an installed runtime is a published build (a release or pre-release from the release
+    channel), as far as can be told: True, False (a test build: a lab build or any other manifest's
+    download), or None (cannot tell).
+      1. what `runtime install` recorded when it installed it (RUNTIME_ORIGIN_FILE);
+      2. a folder name that is no release's (11.10-233b, 11.10-gpufix): never published;
+      3. online, whether GitHub has a release of that version."""
+    try:
+        with open(os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", RUNTIME_ORIGIN_FILE)) as f:
+            origin = json.load(f).get("origin")
+        if origin in ("published", "local"):
+            return origin == "published"
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not re.match(r"^\d+\.\d+-\d+(\.\d+)?$", version):
+        return False
+    return _gh_runtime_release_exists(version) if online else None
+
+
+def _left_on_test_build(prefix, latest, online=False):
+    """None, or why plain `neutron update` leaves this prefix where it is instead of moving it to `latest`:
+    {"runtime", "why"} when its stamp is that of an installed runtime that is NEWER than the release update
+    installed (a pre-release like 11.10-231.2 or a lab build after Latest), or a test build that was never
+    published (a lab build such as 11.10-230 handed to a tester while Latest is 11.10-231).
+
+    Update used to move every prefix whose stamp differed, which silently undid a tester's test build
+    (DECISIONS C704). A published pre-release OLDER than Latest is still moved: Latest supersedes it, and the
+    release notes tell testers `neutron update` takes them back (rel227 and rel231 tested that).
+    Which runtime a prefix is on is read from its stamp, preferring the runtime its menu entries pin when
+    several installed runtimes share the stamp; a prefix with no stamp, or none that an installed runtime
+    has, is moved as before."""
+    stamp = _prefix_stamp(prefix)
+    if stamp is None:
+        return None
+    cands = [v for v in _runtimes_matching_stamp(stamp) if v != latest]
+    if not cands:
+        return None
+    pins = [v for v in _menu_pins(prefix) if v in cands]
+    on = pins[0] if pins else max(cands, key=_runtime_version_key)
+    if _runtime_version_key(on) > _runtime_version_key(latest):
+        return {"runtime": on, "why": f"a test build newer than {latest}"}
+    if _runtime_published(on, online) is False:
+        return {"runtime": on, "why": "a test build (not a published release)"}
+    return None
+
+
+def _move_to_latest_command(prefix, latest):
+    """The command that moves `prefix` to `latest`: a plain `neutron prefix provision` takes the newest
+    installed runtime, so the version is pinned whenever that is a different one."""
+    installed = _installed_runtime_versions()
+    pin = "" if installed[:1] == [latest] else f"NEUTRON_WINE_VERSION={latest} "
+    return f"{pin}neutron prefix provision {_sh(prefix)}"
+
+
+def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False):
     """`neutron update` moves every Neutron prefix onto the new runtime (DECISIONS C16): a
     provision under that version re-stamps the prefix, restages the runtime's DLLs and re-pins its
     menu entries. A prefix with an Adobe app running is skipped (provisioning boots wine in it)
-    and named, so the user can close the app and update again."""
-    moved, skipped, failed = [], [], []
+    and named, so the user can close the app and update again.
+    keep_test_builds (plain `update`, not `--runtime-version`): a prefix on a test build is left where
+    it is and named with the command that moves it (_left_on_test_build)."""
+    moved, skipped, failed, left = [], [], [], []
     newest = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", "bin", "wine")
     for p in neutron_prefixes():
         if not stamp_mismatch(p, newest):
+            continue
+        why = _left_on_test_build(p, version, online) if keep_test_builds else None
+        if why:
+            left.append({"prefix": p, **why, "latest": version,
+                         "command": _move_to_latest_command(p, version)})
             continue
         # A third-party program (a plugin's own app) is skipped the same way: provisioning would close its session.
         running = _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p)
@@ -14978,15 +15099,21 @@ def _reprovision_prefixes(version, as_json):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
         (moved if r.returncode == 0 else failed).append(p)
     step = {"step": "prefixes", "ok": not failed, "moved": moved, "skipped": skipped,
-            "failed": failed}
+            "failed": failed, "left": left}
+    detail = []
     if skipped:
-        step["detail"] = ("not moved while an app runs in them: "
-                          + "; ".join(f'{x["prefix"]} ({", ".join(x["running"])})' for x in skipped)
-                          + ". Close the apps and run `neutron update` again.")
+        detail.append("not moved while an app runs in them: "
+                      + "; ".join(f'{x["prefix"]} ({", ".join(x["running"])})' for x in skipped)
+                      + ". Close the apps and run `neutron update` again.")
+    if left:
+        detail.append("left on a test build: " + "; ".join(f'{x["prefix"]} ({x["runtime"]})' for x in left)
+                      + ".")
+    if detail:
+        step["detail"] = " ".join(detail)
     return step
 
 
-def _prefixes_behind(version=None):
+def _prefixes_behind(version=None, left=()):
     """Discovered prefixes whose stamp is not that of `version`: the runtime `neutron update` just
     installed and moved the prefixes to (the release GitHub marks Latest, or --runtime-version).
     Default, or when that runtime is not installed: the CLI's default runtime.
@@ -15007,6 +15134,8 @@ def _prefixes_behind(version=None):
     pin = "" if installed[:1] == [latest] else f"NEUTRON_WINE_VERSION={latest} "
     out = []
     for p in neutron_prefixes():
+        if p in left:                       # update left it on a test build and says so (_reprovision_prefixes)
+            continue
         mm = stamp_mismatch(p, newest)
         if mm:
             out.append({"prefix": p, "runtime": ", ".join(mm["prefix_runtimes"]) or "older",
