@@ -15,7 +15,7 @@ Premiere Pro · After Effects · Photoshop · Lightroom Classic · Illustrator �
 
 <br>
 
-![Status](https://img.shields.io/badge/status-beta-2BB673)
+![Status](https://img.shields.io/badge/status-beta_2-2BB673)
 ![Platform](https://img.shields.io/badge/platform-Linux-informational)
 ![Built on Wine](https://img.shields.io/badge/built_on-Wine-8A2BE2)
 ![GPU](https://img.shields.io/badge/GPU-Vulkan_·_CUDA_·_NVENC-76B900)
@@ -28,6 +28,8 @@ Premiere Pro · After Effects · Photoshop · Lightroom Classic · Illustrator �
 > [!WARNING]
 > **Neutron is in beta.** Things break, and you must bring your own legally licensed Adobe software.
 >
+> - **Beta 2** came out on December 3, 2026: runtime 11.10-238, Neutron 1.0.0-beta.44, Mud Hut 0.3.13
+>   and Collider 0.1.20. Other Windows programs now run beside the Adobe apps ([Windows programs](#windows-programs)).
 > - The applications below are used for real work, including paid client work. They are developed
 >   on CachyOS with KDE Plasma (Wayland).
 > - Neutron runs on **NVIDIA, AMD and Intel GPUs**. Users also run it on Fedora, Ubuntu, Bazzite, Nobara
@@ -91,6 +93,7 @@ patched Wine foundation and shipping the fixes those applications need to run.
 > | 🔴 `Not working` | Confirmed broken |
 > | ⚪ `Untested` | Assume broken |
 > | 🟣 `Planned` | Not supported yet |
+> | 🔬 `Experimental` | Runs, not yet Beta |
 >
 > Support is tracked **per release** — a fix landing on one version does not automatically carry
 > to the next.
@@ -114,6 +117,7 @@ patched Wine foundation and shipping the fixes those applications need to run.
 | **NVIDIA (CUDA / NVENC)** | 🟢 `Beta` | The primary hardware used in development (RTX 5070, nvidia-open). |
 | **AMD GPUs** | 🟢 `Beta` | Photoshop 2026 and Premiere Pro 2026 use the GPU (Premiere through AMD's ROCm OpenCL), and Illustrator 2026 runs. Hardware video encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)). |
 | **Intel GPUs** | 🟢 `Beta` | Premiere Pro 2026 runs very well and Photoshop 2026 works on Iris Xe graphics with Intel's OpenCL runtime and media driver (`intel-opencl intel-compute-runtime intel-media-driver` on Fedora) ([#32](https://github.com/Nico-LaFoucate/Neutron/discussions/32)). |
+| **X11 sessions** | 🔬 `Experimental` | On an X11 session, Neutron stays Experimental: the window fixes in beta 2 are made for Wayland. |
 | **Third-party plugins** | 🟢 `Beta` | In daily use: Captioneer and other third-party panels in Premiere Pro, and VST3 audio plugins in Premiere Pro. Install them with Collider's Plugins page or `neutron plugins install`: plugin files, extension panels (`.zxp`), UXP plugins (`.ccx`), VST3 plugins, scripts and vendors' Windows installers ([how-to](https://neutronproject.org/wiki/start/basics/plugins/)). The aescripts + aeplugins manager runs; installing plugins through it hasn't been tested yet. |
 
 ### Creative Cloud 2026
@@ -147,7 +151,37 @@ The table above is the 2025 line; the 2026 and 2027 lines are below.
 | **Animate 2027** | 🟢 `Beta` | Runs on this release the same as 2026: canvas, drawing, frames and playback. |
 | **Audition 2027** | 🟢 `Beta` | `neutron launch audition`: playback with level meters, effects and multitrack sessions, the same as 2026. |
 | **InDesign 2027** | 🟢 `Beta` | `neutron launch indesign`: new documents, typing, the Type → Font menu and PDF export. On its first launch InDesign analyzes every installed font once for its Find Similar Fonts feature. This runs in the background on one CPU core for about 10 to 15 minutes, and InDesign can be used meanwhile. If InDesign is closed before it finishes, it starts over on the next launch. |
+| **Bridge 2027** | 🟢 `Beta` | `mudhut install bridge`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **InCopy 2027** | 🟢 `Beta` | `mudhut install incopy`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **Acrobat** | 🔬 `Experimental` | `neutron launch acrobat`. Acrobat's Protected Mode sandbox cannot run under Wine, and with it on Acrobat does not open, so Neutron turns Protected Mode off when it sets up the prefix and at each launch. Needs Neutron 1.0.0-beta.44 or later. |
 | **Lightroom CC** | 🟢 `Beta` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
+
+### Windows programs
+
+Other Windows programs install into your Adobe prefix with `neutron programs install <installer>` (or
+"Install a program…" in Collider), the way programs share one Windows install, and each one gets its own
+entry in your app menu. They need Neutron 1.0.0-beta.44 or newer, and their fixes are in runtime
+11.10-238. These were tested in our lab during the beta 2 work, the Avid apps also on our own desktop. Their known issues are on the
+[Known issues](https://neutronproject.org/wiki/start/help/known-issues/) page.
+
+| Program | Status | Notes |
+| :--- | :--- | :--- |
+| **Avid Media Composer** | 🟢 `Works` | |
+| **Avid Pro Tools** | 🟢 `Works` | |
+| **FL Studio 2026** | 🟢 `Works` | |
+| **VEGAS Pro 2027** | 🟢 `Works` | It needs Microsoft .NET Framework 4.8, which `neutron programs dotnet` adds. |
+| **Toon Boom Harmony 27.1** | 🟢 `Works` | |
+| **Toon Boom Storyboard Pro 27.1** | 🟢 `Works` | |
+| **AutoCAD 2027** | 🟢 `Works` | |
+| **DaVinci Resolve 21.2** | 🟢 `Works` | Editing, playback, and rendering to DNxHR, H.264 and H.265. |
+| **Affinity** | 🟢 `Works` | |
+| **Cavalry** | 🟢 `Works` | |
+| **Ableton Live 12** | 🟢 `Works` | |
+| **vMix 29** | 🟢 `Works` | Including recording (MP4, AVI and the FFMPEG page) and GT Title Designer. |
+| **CapCut** | 🟢 `Works` | |
+| **Filmora** | 🟢 `Works` | |
+| **VSDC** | 🟢 `Works` | |
+| **Topaz Photo** | `Up to sign-in` | Installs and opens; we tested it up to sign-in. |
 
 The [status board](https://neutronproject.org) tracks every release and is the canonical view. [What Neutron does today](https://neutronproject.org/wiki/start/basics/what-neutron-does/) covers the rest: installing and updating apps straight from Adobe, GPU acceleration, pen tablets, plugins and more.
 
@@ -188,7 +222,8 @@ patched Wine runtime.
 **Requirements**
 
 - 64-bit Linux with glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, current Arch / CachyOS /
-  Manjaro, openSUSE Tumbleweed) and a **Wayland** session.
+  Manjaro, openSUSE Tumbleweed) and a **Wayland** session. On an X11 session, Neutron stays
+  Experimental: the window fixes in beta 2 are made for Wayland.
 - An **NVIDIA**, **AMD** or **Intel GPU**. On AMD, Premiere Pro needs AMD's ROCm OpenCL for GPU acceleration
   (`neutron doctor` checks for it). AMD hardware video encoding (new in 11.10-133) uses Mesa;
   Fedora's and openSUSE's Mesa leave out H.264 and HEVC (RPM Fusion and Packman provide the full
@@ -225,7 +260,7 @@ put `--json` before the command: `neutron --json doctor --prefix <path>`.
 | Command | What it does |
 | :--- | :--- |
 | `neutron setup` / `update` / `uninstall` | Install, update or remove everything (see above). |
-| `neutron launch <app> [file]` | Launch an app through the Neutron stack. Apps: `premiere`, `photoshop`, `lightroom`, `aftereffects`, `illustrator`, `animate`, `mediaencoder`, `audition`, `indesign` and `lightroomcc` (Lightroom, the cloud app). Supports `--prefix`, `--scale`, and opening a project file. |
+| `neutron launch <app> [file]` | Launch an app through the Neutron stack. Apps: `premiere`, `photoshop`, `lightroom`, `aftereffects`, `illustrator`, `animate`, `mediaencoder`, `audition`, `indesign`, `bridge`, `incopy`, `lightroomcc` (Lightroom, the cloud app) and `acrobat` (experimental). Supports `--prefix`, `--scale`, and opening a project file. |
 | `neutron prefix provision <path>` | Make a Wine prefix Neutron-ready: Microsoft's components, the runtime's DXVK / vkd3d-proton / NVIDIA DLLs, fonts, display fixes. |
 | `neutron prefix info <path>` | Report the paths and state Collider needs. |
 | `neutron apps --prefix <path>` | List apps and install status in a prefix. |
