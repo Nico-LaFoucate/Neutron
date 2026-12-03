@@ -8,9 +8,10 @@
 
 # Neutron
 
-**Run Adobe Creative Cloud apps on Linux: a Wine-based compatibility engine tuned for professional creative software.**
+**Your creative apps, running on Linux: Adobe Creative Cloud and other Windows creative software, on a Wine-based compatibility engine tuned for professional work.**
 
-Premiere Pro · After Effects · Photoshop · Lightroom Classic · Illustrator · Animate · Media Encoder
+Premiere Pro · After Effects · Photoshop · Lightroom Classic · Illustrator · InDesign · Audition · Media Encoder<br>
+DaVinci Resolve · VEGAS Pro · Pro Tools · Media Composer · FL Studio · Ableton Live · Toon Boom Harmony
 — accelerated on your GPU, running on Linux.
 
 <br>
@@ -87,38 +88,38 @@ patched Wine foundation and shipping the fixes those applications need to run.
 >
 > | Tier | Meaning |
 > | :--- | :--- |
-> | 🟢 `Beta` | Usable for real work |
+> | 🟢 `Works` | Usable for real work |
 > | 🟡 `Partial` | Launches, major gaps |
 > | 🔵 `Likely` | Inherits fixes from another release, unverified |
 > | 🔴 `Not working` | Confirmed broken |
 > | ⚪ `Untested` | Assume broken |
 > | 🟣 `Planned` | Not supported yet |
-> | 🔬 `Experimental` | Runs, not yet Beta |
+> | 🔬 `Experimental` | Runs, with caveats |
 >
 > Support is tracked **per release** — a fix landing on one version does not automatically carry
 > to the next.
 
 | Application / Feature | Status | Notes |
 | :--- | :--- | :--- |
-| **Premiere Pro 2025** | 🟢 `Beta` | GPU/Mercury rendering, timeline playback, and hardware **NVENC** export that muxes natively into a valid MP4. |
-| **After Effects 2025** | 🟢 `Beta` | Workspace, dialogs, and **composition rendering** (Wine's Direct2D was missing the un-premultiply effect AE treats as fatal). Rulers, guides and layer handles draw too. |
-| **Photoshop 2025** | 🟢 `Beta` | Stable for day-to-day work. The full workspace docks on **File → New**; GPU canvas drawing (~56 fps in testing). |
-| **Lightroom Classic** | 🟢 `Beta` | Imports 1000+ RAW files, SD-card hotplug, masking, AI Denoise, Edit-in-Photoshop. UI load-in is slow. |
-| **Illustrator 2025** | 🟢 `Beta` | Artboard, panels and toolbars render correctly (a whole-window shear traced to `CreateBitmapIndirect` discarding the caller's stride). |
-| **Media Encoder 2025** | 🟢 `Beta` | Queue, render and export end-to-end, including native muxing. |
+| **Premiere Pro 2025** | 🟢 `Works` | GPU/Mercury rendering, timeline playback, and hardware **NVENC** export that muxes natively into a valid MP4. |
+| **After Effects 2025** | 🟢 `Works` | Workspace, dialogs, and **composition rendering** (Wine's Direct2D was missing the un-premultiply effect AE treats as fatal). Rulers, guides and layer handles draw too. |
+| **Photoshop 2025** | 🟢 `Works` | Stable for day-to-day work. The full workspace docks on **File → New**; GPU canvas drawing (~56 fps in testing). |
+| **Lightroom Classic** | 🟢 `Works` | Imports 1000+ RAW files, SD-card hotplug, masking, AI Denoise, Edit-in-Photoshop. UI load-in is slow. |
+| **Illustrator 2025** | 🟢 `Works` | Artboard, panels and toolbars render correctly (a whole-window shear traced to `CreateBitmapIndirect` discarding the caller's stride). |
+| **Media Encoder 2025** | 🟢 `Works` | Queue, render and export end-to-end, including native muxing. |
 | **Audition 2025** | 🔵 `Likely` | Tested on 2026 (below). Its fixes are in Neutron's Wine, so the 2025 build should run as well, but it hasn't been tried. Launch it with `neutron launch audition`. |
 | **InDesign 2025** | 🔵 `Likely` | Tested on 2026 (below). Its fixes are in Neutron's Wine, so the 2025 build should run as well, but it hasn't been tried. Launch it with `neutron launch indesign`. |
-| **Lightroom CC** | 🟢 `Beta` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
-| **Animate 2024** | 🟢 `Beta` | Canvas, panels and playback. Its home screen is sometimes blank — a bug that also happens on Windows; File → New works. |
-| **Dynamic Link** (Premiere ↔ After Effects) | 🟢 `Beta` | Full round trip, and either app can open the other from its Dynamic Link menu (runtime 11.10-118 or later). |
-| **CEP / UXP panels** | 🟢 `Beta` | Third-party panels render and stay interactive inside their docks. |
-| **Pen / tablet input** | 🟢 `Beta` | Pressure, tilt and eraser via WinTab, at the tablet's native resolution. The first-stroke stray is fixed — Wine's WinTab context declared `lcOutExt` in tablet units where a real Wacom declares screen pixels, a factor-of-UPP error in the mapping Photoshop uses before it calibrates. |
-| **Drag and drop from the file manager** | 🟢 `Beta` | Dropping files from Dolphin into an application. |
-| **NVIDIA (CUDA / NVENC)** | 🟢 `Beta` | The primary hardware used in development (RTX 5070, nvidia-open). |
-| **AMD GPUs** | 🟢 `Beta` | Photoshop 2026 and Premiere Pro 2026 use the GPU (Premiere through AMD's ROCm OpenCL), and Illustrator 2026 runs. Hardware video encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)). |
-| **Intel GPUs** | 🟢 `Beta` | Premiere Pro 2026 runs very well and Photoshop 2026 works on Iris Xe graphics with Intel's OpenCL runtime and media driver (`intel-opencl intel-compute-runtime intel-media-driver` on Fedora) ([#32](https://github.com/Nico-LaFoucate/Neutron/discussions/32)). |
+| **Lightroom CC** | 🟢 `Works` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
+| **Animate 2024** | 🟢 `Works` | Canvas, panels and playback. Its home screen is sometimes blank — a bug that also happens on Windows; File → New works. |
+| **Dynamic Link** (Premiere ↔ After Effects) | 🟢 `Works` | Full round trip, and either app can open the other from its Dynamic Link menu (runtime 11.10-118 or later). |
+| **CEP / UXP panels** | 🟢 `Works` | Third-party panels render and stay interactive inside their docks. |
+| **Pen / tablet input** | 🟢 `Works` | Pressure, tilt and eraser via WinTab, at the tablet's native resolution. The first-stroke stray is fixed — Wine's WinTab context declared `lcOutExt` in tablet units where a real Wacom declares screen pixels, a factor-of-UPP error in the mapping Photoshop uses before it calibrates. |
+| **Drag and drop from the file manager** | 🟢 `Works` | Dropping files from Dolphin into an application. |
+| **NVIDIA (CUDA / NVENC)** | 🟢 `Works` | The primary hardware used in development (RTX 5070, nvidia-open). |
+| **AMD GPUs** | 🟢 `Works` | Photoshop 2026 and Premiere Pro 2026 use the GPU (Premiere through AMD's ROCm OpenCL), and Illustrator 2026 runs. Hardware video encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)). |
+| **Intel GPUs** | 🟢 `Works` | Premiere Pro 2026 runs very well and Photoshop 2026 works on Iris Xe graphics with Intel's OpenCL runtime and media driver (`intel-opencl intel-compute-runtime intel-media-driver` on Fedora) ([#32](https://github.com/Nico-LaFoucate/Neutron/discussions/32)). |
 | **X11 sessions** | 🔬 `Experimental` | On an X11 session, Neutron stays Experimental: the window fixes in beta 2 are made for Wayland. |
-| **Third-party plugins** | 🟢 `Beta` | In daily use: Captioneer and other third-party panels in Premiere Pro, and VST3 audio plugins in Premiere Pro. Install them with Collider's Plugins page or `neutron plugins install`: plugin files, extension panels (`.zxp`), UXP plugins (`.ccx`), VST3 plugins, scripts and vendors' Windows installers ([how-to](https://neutronproject.org/wiki/start/basics/plugins/)). The aescripts + aeplugins manager runs; installing plugins through it hasn't been tested yet. |
+| **Third-party plugins** | 🟢 `Works` | In daily use: Captioneer and other third-party panels in Premiere Pro, and VST3 audio plugins in Premiere Pro. Install them with Collider's Plugins page or `neutron plugins install`: plugin files, extension panels (`.zxp`), UXP plugins (`.ccx`), VST3 plugins, scripts and vendors' Windows installers ([how-to](https://neutronproject.org/wiki/start/basics/plugins/)). The aescripts + aeplugins manager runs; installing plugins through it hasn't been tested yet. |
 
 ### Creative Cloud 2026
 
@@ -126,35 +127,35 @@ The table above is the 2025 line; the 2026 and 2027 lines are below.
 
 | Application | Status | Notes |
 | :--- | :--- | :--- |
-| **Premiere Pro 2026** | 🟢 `Beta` | Runs on this release, inheriting the 2025 fixes with no new engine work. |
-| **Photoshop 2026** | 🟢 `Beta` | Stable for day-to-day work on this release. |
-| **After Effects 2026** | 🟢 `Beta` | Installs and runs on this release. It has been used for day-to-day work. |
-| **Illustrator 2026** | 🟢 `Beta` | Installs and runs on this release. |
-| **Media Encoder 2026** | 🟢 `Beta` | Installs and runs on this release. |
-| **Lightroom Classic 2026** | 🟢 `Beta` | Installs and runs on this release. |
-| **Animate** | 🟢 `Beta` | Adobe stopped updating Animate in 2024, so Creative Cloud 2026 installs the same app as 2025. Canvas, panels and playback; its home screen is sometimes blank — a bug that also happens on Windows; File → New works. |
-| **Audition 2026** | 🟢 `Beta` | `neutron launch audition`: recording, playback and effects work, and its Learn panel renders. |
-| **InDesign 2026** | 🟢 `Beta` | `neutron launch indesign`: new documents, typing and the Type → Font menu work. |
-| **Lightroom CC** | 🟢 `Beta` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
-| **Dynamic Link** (Premiere ↔ After Effects) | 🟢 `Beta` | Full round trip, and either app can open the other from its Dynamic Link menu — tested both ways on this release (runtime 11.10-118 or later). |
+| **Premiere Pro 2026** | 🟢 `Works` | Runs on this release, inheriting the 2025 fixes with no new engine work. |
+| **Photoshop 2026** | 🟢 `Works` | Stable for day-to-day work on this release. |
+| **After Effects 2026** | 🟢 `Works` | Installs and runs on this release. It has been used for day-to-day work. |
+| **Illustrator 2026** | 🟢 `Works` | Installs and runs on this release. |
+| **Media Encoder 2026** | 🟢 `Works` | Installs and runs on this release. |
+| **Lightroom Classic 2026** | 🟢 `Works` | Installs and runs on this release. |
+| **Animate** | 🟢 `Works` | Adobe stopped updating Animate in 2024, so Creative Cloud 2026 installs the same app as 2025. Canvas, panels and playback; its home screen is sometimes blank — a bug that also happens on Windows; File → New works. |
+| **Audition 2026** | 🟢 `Works` | `neutron launch audition`: recording, playback and effects work, and its Learn panel renders. |
+| **InDesign 2026** | 🟢 `Works` | `neutron launch indesign`: new documents, typing and the Type → Font menu work. |
+| **Lightroom CC** | 🟢 `Works` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
+| **Dynamic Link** (Premiere ↔ After Effects) | 🟢 `Works` | Full round trip, and either app can open the other from its Dynamic Link menu — tested both ways on this release (runtime 11.10-118 or later). |
 
 ### Creative Cloud 2027
 
 | Application | Status | Notes |
 | :--- | :--- | :--- |
-| **Premiere Pro 2027** | 🟢 `Beta` | Runs on this release the same as 2026: projects, playback, Effect Controls and export. |
-| **Photoshop 2027** | 🟢 `Beta` | Runs on this release the same as 2026. Its tip videos play with runtime 11.10-206 or later. |
-| **After Effects 2027** | 🟢 `Beta` | Runs on this release the same as 2026: compositions, preview and Render Queue export. With After Effects 2026 installed beside it, use Neutron 1.0.0-beta.42 or later, which sets up the 2027 app. |
-| **Illustrator 2027** | 🟢 `Beta` | Runs on this release the same as 2026. Installing it needs Mud Hut 0.3.11 or later (`neutron update` installs it). |
-| **Media Encoder 2027** | 🟢 `Beta` | Runs on this release the same as 2026: queue and export. |
-| **Lightroom Classic 16** | 🟢 `Beta` | Runs the same as 15.6: Library, Develop, AI Denoise, export and Edit In. |
-| **Animate 2027** | 🟢 `Beta` | Runs on this release the same as 2026: canvas, drawing, frames and playback. |
-| **Audition 2027** | 🟢 `Beta` | `neutron launch audition`: playback with level meters, effects and multitrack sessions, the same as 2026. |
-| **InDesign 2027** | 🟢 `Beta` | `neutron launch indesign`: new documents, typing, the Type → Font menu and PDF export. On its first launch InDesign analyzes every installed font once for its Find Similar Fonts feature. This runs in the background on one CPU core for about 10 to 15 minutes, and InDesign can be used meanwhile. If InDesign is closed before it finishes, it starts over on the next launch. |
-| **Bridge 2027** | 🟢 `Beta` | `mudhut install bridge`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
-| **InCopy 2027** | 🟢 `Beta` | `mudhut install incopy`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **Premiere Pro 2027** | 🟢 `Works` | Runs on this release the same as 2026: projects, playback, Effect Controls and export. |
+| **Photoshop 2027** | 🟢 `Works` | Runs on this release the same as 2026. Its tip videos play with runtime 11.10-206 or later. |
+| **After Effects 2027** | 🟢 `Works` | Runs on this release the same as 2026: compositions, preview and Render Queue export. With After Effects 2026 installed beside it, use Neutron 1.0.0-beta.42 or later, which sets up the 2027 app. |
+| **Illustrator 2027** | 🟢 `Works` | Runs on this release the same as 2026. Installing it needs Mud Hut 0.3.11 or later (`neutron update` installs it). |
+| **Media Encoder 2027** | 🟢 `Works` | Runs on this release the same as 2026: queue and export. |
+| **Lightroom Classic 16** | 🟢 `Works` | Runs the same as 15.6: Library, Develop, AI Denoise, export and Edit In. |
+| **Animate 2027** | 🟢 `Works` | Runs on this release the same as 2026: canvas, drawing, frames and playback. |
+| **Audition 2027** | 🟢 `Works` | `neutron launch audition`: playback with level meters, effects and multitrack sessions, the same as 2026. |
+| **InDesign 2027** | 🟢 `Works` | `neutron launch indesign`: new documents, typing, the Type → Font menu and PDF export. On its first launch InDesign analyzes every installed font once for its Find Similar Fonts feature. This runs in the background on one CPU core for about 10 to 15 minutes, and InDesign can be used meanwhile. If InDesign is closed before it finishes, it starts over on the next launch. |
+| **Bridge 2027** | 🟢 `Works` | `mudhut install bridge`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **InCopy 2027** | 🟢 `Works` | `mudhut install incopy`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
 | **Acrobat** | 🔬 `Experimental` | `neutron launch acrobat`. Acrobat's Protected Mode sandbox cannot run under Wine, and with it on Acrobat does not open, so Neutron turns Protected Mode off when it sets up the prefix and at each launch. Needs Neutron 1.0.0-beta.44 or later. |
-| **Lightroom CC** | 🟢 `Beta` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
+| **Lightroom CC** | 🟢 `Works` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
 
 ### Windows programs
 
