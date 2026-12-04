@@ -116,9 +116,27 @@ NEUTRON_RUNTIMES_DIR = os.path.join(
     DATA_HOME, "neutron", "runtimes")
 
 
+# A runtime version that is a release's: 11.10-238, or a point release 11.10-238.1 (a hotfix or a pre-release
+# published between two numbers). Lab and test builds carry letters or a word (11.10-238ic, 11.10-239sd,
+# 11.10-gpufix, 11.10-perf-test) and never match, so nothing picks them on its own.
+# 🚨 2026-12-03 (DECISIONS C908/C909): this was ^(\d+)\.(\d+)-(\d+)$ in every copy. With the hotfix 11.10-238.1
+# as Latest, `neutron update` installed it and then ignored it: the default stayed 238, the menu entries stayed
+# pinned to 238, and `runtime list` called the published 238.1 (and the pre-releases 231.1, 231.2, 217.2, 1.2 GB
+# each) "not a released build", so `runtime prune` never removed them. The hotfix had to be republished as 239.
+# One pattern, used by every place that asks "is this a release's version".
+RUNTIME_RELEASE_RE = re.compile(r"^(\d+)\.(\d+)-(\d+)(?:\.(\d+))?$")
+
+
+def _runtime_release_tuple(ver):
+    """(11, 10, 238) or (11, 10, 238, 1) for a release's version, None for a lab or test build (RUNTIME_RELEASE_RE).
+    Tuples put a point release between its base and the next number: 238 < 238.1 < 238.2 < 239."""
+    m = RUNTIME_RELEASE_RE.match(ver or "")
+    return tuple(int(g) for g in m.groups() if g is not None) if m else None
+
+
 def _installed_runtime_versions():
-    """Installed runtime versions, newest first. Only numeric releases (11.10-72);
-    dev trees like `neutron-wine-11.10-gpufix` are never auto-selected."""
+    """Installed runtime versions, newest first. Only releases (11.10-72, and point releases such as
+    11.10-238.1); dev trees like `neutron-wine-11.10-gpufix` or `11.10-239sd` are never auto-selected."""
     out = []
     try:
         names = os.listdir(NEUTRON_RUNTIMES_DIR)
@@ -128,12 +146,12 @@ def _installed_runtime_versions():
         if not name.startswith("neutron-wine-"):
             continue
         ver = name[len("neutron-wine-"):]
-        m = re.match(r"^(\d+)\.(\d+)-(\d+)$", ver)
-        if not m:
+        key = _runtime_release_tuple(ver)
+        if not key:
             continue
         if not os.path.isfile(os.path.join(NEUTRON_RUNTIMES_DIR, name, "bin", "wine")):
             continue
-        out.append((tuple(int(g) for g in m.groups()), ver))
+        out.append((key, ver))
     out.sort(reverse=True)
     return [v for _, v in out]
 
@@ -6273,8 +6291,9 @@ LRC_LAYERS_MIN_RUNTIME = (11, 10, 141)
 
 
 def runtime_version_of(wine):
-    """(major, minor, build) of the Neutron runtime `wine` belongs to, from its NEUTRON_WINE_VERSION stamp, else its
-    directory name (neutron-wine-11.10-141); None for anything else (a dev tree, system wine)."""
+    """(major, minor, build) -- (major, minor, build, point) for a point release such as 11.10-238.1 -- of the Neutron
+    runtime `wine` belongs to, from its NEUTRON_WINE_VERSION stamp, else its directory name (neutron-wine-11.10-141);
+    None for anything else (a dev tree, system wine). Compares against a 3-tuple minimum as expected."""
     root = os.path.dirname(os.path.dirname(os.path.realpath(wine)))
     try:
         with open(os.path.join(root, "NEUTRON_WINE_VERSION"), encoding="utf-8") as f:
@@ -6282,8 +6301,7 @@ def runtime_version_of(wine):
     except OSError:
         name = os.path.basename(root)
         ver = name[len("neutron-wine-"):] if name.startswith("neutron-wine-") else ""
-    m = re.match(r"^(\d+)\.(\d+)-(\d+)$", ver)
-    return tuple(int(g) for g in m.groups()) if m else None
+    return _runtime_release_tuple(ver)
 
 
 def ensure_lightroom_system_dpi(wine, prefix):
@@ -8203,8 +8221,12 @@ def runtime_usage():
     A runtime is kept when it is the newest installed (what a launch uses when nothing pins one),
     when $NEUTRON_WINE_VERSION names it, when a Neutron menu entry pins it, when it is the newest
     runtime a prefix's stamp matches (what Mud Hut and `prefix provision` pick for that prefix), or
-    while anything runs from it. Folders that are not a numeric release (dev builds) are listed and
-    never removed."""
+    while anything runs from it. Folders that are not a released build are listed and never removed: a
+    lab or test build's name (11.10-239sd, 11.10-gpufix; see RUNTIME_RELEASE_RE), or a release-shaped
+    one that `runtime install` recorded as a test build (_runtime_published says False: a lab build's
+    file:// manifest). A point release (11.10-238.1, a published pre-release such as 11.10-231.2) is a
+    released build like any other and goes when nothing uses it (12-03: they never did, 1.2 GB each).
+    Offline on purpose: a folder with no install record counts as released by its name, as before."""
     versions = _installed_runtime_versions()
     menu, stamped = {}, {}
     seen = set()
@@ -8247,7 +8269,7 @@ def runtime_usage():
             r["version"] = None
             if time.time() - os.path.getmtime(path) < 86400:
                 r["used_by"].append("a download from the last 24 hours, maybe still running")
-        elif not (ver and ver in versions):
+        elif not (ver and ver in versions) or _runtime_published(ver) is False:
             r["used_by"].append("not a released build; left alone")
         if r["running"]:
             r["used_by"].append("running now")
@@ -14631,9 +14653,14 @@ def _install_runtime(args, src_dir=None, version=None):
                                json=True, show_progress=not args.json,
                                origin=None if version and not src_dir else "published")
     if src_dir:
-        mans = sorted((n for n in os.listdir(src_dir) if n.endswith(".manifest.json")),
-                      key=lambda n: [int(x) if x.isdigit() else x
-                                     for x in re.split(r"[.-]", n)])
+        # Newest by release version (238 < 238.1 < 239). The old key split the name on . and - and mixed ints
+        # with strings: "11.10-238.1.manifest.json" beside "11.10-238.manifest.json" compared 1 with "manifest"
+        # and raised TypeError (12-03, point releases). A lab build's manifest (238ic) sorts below the releases.
+        def newest_last(n):
+            ver = n[:-len(".manifest.json")].replace("neutron-wine-", "", 1)
+            rel = _runtime_release_tuple(ver)
+            return (1, rel) if rel else (0, tuple(_runtime_version_key(ver)))
+        mans = sorted((n for n in os.listdir(src_dir) if n.endswith(".manifest.json")), key=newest_last)
         if not mans:
             raise RuntimeError(f"no neutron-wine-*.manifest.json in {src_dir}")
         with open(os.path.join(src_dir, mans[-1])) as f:
@@ -15226,7 +15253,7 @@ def _runtime_published(version, online=False):
             return origin == "published"
     except (OSError, ValueError, AttributeError):
         pass
-    if not re.match(r"^\d+\.\d+-\d+(\.\d+)?$", version):
+    if not _runtime_release_tuple(version):
         return False
     return _gh_runtime_release_exists(version) if online else None
 
@@ -15256,6 +15283,16 @@ def _left_on_test_build(prefix, latest, online=False):
     if _runtime_published(on, online) is False:
         return {"runtime": on, "why": "a test build (not a published release)"}
     return None
+
+
+def _pinned_elsewhere(prefix, version):
+    """The runtimes other than `version` this prefix's menu entries pin, [] when none (or no menu entries).
+
+    🚨 2026-12-03 (C908/C909): a point release or a repack keeps its base's wine.inf mtime (11.10-238.1 has 238's
+    stamp 1796135452), so its prefixes show no stamp mismatch. Update used to skip every prefix whose stamp matched
+    the new runtime, and the menu entries kept launching 238: the hotfix installed and reached nobody. The stamp
+    says whether wineboot would re-stamp the prefix; only the menu pins say which runtime it is launched with."""
+    return [v for v in _menu_pins(prefix) if v != version]
 
 
 def _move_to_latest_command(prefix, latest):
@@ -15351,11 +15388,13 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     menu entries. A prefix with an Adobe app running is skipped (provisioning boots wine in it)
     and named, so the user can close the app and update again.
     keep_test_builds (plain `update`, not `--runtime-version`): a prefix on a test build is left where
-    it is and named with the command that moves it (_left_on_test_build)."""
+    it is and named with the command that moves it (_left_on_test_build).
+    A prefix whose stamp already is the new runtime's is moved too when its menu entries pin another runtime
+    (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only."""
     moved, skipped, failed, left = [], [], [], []
     newest = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", "bin", "wine")
     for p in neutron_prefixes():
-        if not stamp_mismatch(p, newest):
+        if not stamp_mismatch(p, newest) and not _pinned_elsewhere(p, version):
             continue
         why = _left_on_test_build(p, version, online) if keep_test_builds else None
         if why:
@@ -15410,6 +15449,9 @@ def _prefixes_behind(version=None, left=()):
         mm = stamp_mismatch(p, newest)
         if mm:
             out.append({"prefix": p, "runtime": ", ".join(mm["prefix_runtimes"]) or "older",
+                        "latest": latest, "command": f"{pin}neutron prefix provision {p}"})
+        elif _pinned_elsewhere(p, latest):  # same stamp, menu entries launch another runtime (_pinned_elsewhere)
+            out.append({"prefix": p, "runtime": ", ".join(_pinned_elsewhere(p, latest)),
                         "latest": latest, "command": f"{pin}neutron prefix provision {p}"})
     return out
 

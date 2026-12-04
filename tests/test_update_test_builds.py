@@ -21,6 +21,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -121,14 +122,12 @@ class RuntimeInstallManifestInEmptyHome(unittest.TestCase):
                 self.assertEqual(json.load(f)["origin"], "published")
 
 
-class UpdateLeavesTestBuilds(unittest.TestCase):
-    """_reprovision_prefixes with runtimes on disk: Latest 11.10-232 (what update just installed)."""
+class RuntimesOnDisk(unittest.TestCase):
+    """Runtimes as folders (STAMPS: version -> wine.inf mtime, ORIGIN: install records) and prefixes stamped for
+    them; _update runs _reprovision_prefixes + _prefixes_behind with a fake `prefix provision`. No tests here."""
 
-    STAMPS = {"11.10-231": 1001, "11.10-231.2": 1001, "11.10-232": 1002, "11.10-232.2": 1002,
-              "11.10-233": 1003, "11.10-233b": 1004, "11.10-230": 1005, "11.10-227.1": 1006,
-              "11.10-229": 1007}
-    ORIGIN = {"11.10-231": "published", "11.10-232": "published", "11.10-233": "local",
-              "11.10-230": "local", "11.10-227.1": "published"}     # 233b, 231.2, 232.2, 229: no record
+    STAMPS = {}
+    ORIGIN = {}
 
     def setUp(self):
         self.t = tempfile.mkdtemp()
@@ -158,17 +157,31 @@ class UpdateLeavesTestBuilds(unittest.TestCase):
         self.prefixes[on] = p
         return p
 
-    def _update(self, *on, keep_test_builds=True, online=False, published=None):
+    def _update(self, *on, keep_test_builds=True, online=False, published=None, latest="11.10-232", pins=None):
         for v in on:
             self._prefix(v)
+        apps = os.path.join(self.t, "apps")
+        os.makedirs(apps, exist_ok=True)
+        for v, pin in (pins or {}).items():       # a menu entry for the prefix on `v` that pins `pin`
+            with open(os.path.join(apps, "neutron-photoshop-%s.desktop" % v), "w") as f:
+                f.write("[Desktop Entry]\nExec=env NEUTRON_WINE_VERSION=%s neutron launch photoshop --prefix %s\n"
+                        % (pin, self.prefixes[v]))
         calls = []
 
         def run(cmd, env=None, **_k):        # `prefix provision` re-stamps the prefix onto the runtime it was given
             calls.append((cmd[-1], env.get("NEUTRON_WINE_VERSION")))
             with open(os.path.join(cmd[-1], ".update-timestamp"), "w") as f:
                 f.write("%d\r\n" % self.STAMPS[env["NEUTRON_WINE_VERSION"]])
+            for e in os.listdir(apps):        # ... and re-pins its menu entries
+                path = os.path.join(apps, e)
+                with open(path) as f:
+                    text = f.read()
+                if cmd[-1] in text:
+                    with open(path, "w") as f:
+                        f.write(re.sub(r"NEUTRON_WINE_VERSION=\S+", "NEUTRON_WINE_VERSION=" + env["NEUTRON_WINE_VERSION"],
+                                       text))
             return subprocess.CompletedProcess(cmd, 0)
-        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt), \
+        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt), mock.patch.object(N, "APPS_DIR", apps), \
                 mock.patch.object(N, "neutron_prefixes", lambda: list(self.prefixes.values())), \
                 mock.patch.object(N, "_running_app_ids", lambda _p: []), \
                 mock.patch.object(N, "_running_program_ids", lambda _p: []), \
@@ -176,9 +189,20 @@ class UpdateLeavesTestBuilds(unittest.TestCase):
                 mock.patch.object(N, "mudhut_busy", lambda _p: None), \
                 mock.patch.object(N, "_gh_runtime_release_exists", lambda v: (published or {}).get(v)), \
                 mock.patch.object(N.subprocess, "run", run):
-            step = N._reprovision_prefixes("11.10-232", True, keep_test_builds=keep_test_builds, online=online)
-            behind = N._prefixes_behind("11.10-232", [x["prefix"] for x in step["left"]])
+            step = N._reprovision_prefixes(latest, True, keep_test_builds=keep_test_builds, online=online)
+            behind = N._prefixes_behind(latest, [x["prefix"] for x in step["left"]])
         return step, calls, behind
+
+
+
+class UpdateLeavesTestBuilds(RuntimesOnDisk):
+    """_reprovision_prefixes with runtimes on disk: Latest 11.10-232 (what update just installed)."""
+
+    STAMPS = {"11.10-231": 1001, "11.10-231.2": 1001, "11.10-232": 1002, "11.10-232.2": 1002,
+              "11.10-233": 1003, "11.10-233b": 1004, "11.10-230": 1005, "11.10-227.1": 1006,
+              "11.10-229": 1007}
+    ORIGIN = {"11.10-231": "published", "11.10-232": "published", "11.10-233": "local",
+              "11.10-230": "local", "11.10-227.1": "published"}     # 233b, 231.2, 232.2, 229: no record
 
     def test_the_normal_path_moves_prefixes_on_an_older_release(self):
         step, calls, _ = self._update("11.10-231")
@@ -244,6 +268,68 @@ class UpdateLeavesTestBuilds(unittest.TestCase):
             self.assertIsNone(N._left_on_test_build(p, "11.10-231.1"))
             os.remove(os.path.join(apps, "neutron-photoshop-x.desktop"))
             self.assertEqual(N._left_on_test_build(p, "11.10-231.1")["runtime"], "11.10-231.2")
+
+
+class PointReleases(RuntimesOnDisk):
+    """2026-12-03 (DECISIONS C908/C909): with the hotfix 11.10-238.1 as Latest, CLI beta.44 installed it and moved
+    no prefix: the version regex had no point, so 238.1 was never installed/newest/default, and 238.1 kept 238's
+    wine.inf mtime, so no prefix showed a stamp mismatch and the menu entries stayed pinned to 238. `runtime list`
+    called it, and the published pre-releases 231.1/231.2/217.2, "not a released build", so prune kept them."""
+
+    STAMPS = {"11.10-238": 2001, "11.10-238.1": 2001, "11.10-239": 2002, "11.10-238ic": 2001, "11.10-239sd": 2002,
+              "11.10-gpufix": 2003}
+    ORIGIN = {"11.10-238": "published", "11.10-238.1": "published", "11.10-239": "published"}
+
+    def _installed(self):
+        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt):
+            return N._installed_runtime_versions()
+
+    def test_point_releases_order_between_numbers_and_lab_builds_never_count(self):
+        self.assertEqual(self._installed(), ["11.10-239", "11.10-238.1", "11.10-238"])
+        import shutil
+        shutil.rmtree(os.path.join(self.rt, "neutron-wine-11.10-239"))
+        self.assertEqual(self._installed()[0], "11.10-238.1")
+        with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", self.rt), mock.patch.dict(os.environ):
+            os.environ.pop("NEUTRON_WINE_VERSION", None)
+            self.assertEqual(N._default_wine_version(), "11.10-238.1")
+
+    def test_version_tuples(self):
+        self.assertEqual(N._runtime_release_tuple("11.10-238.1"), (11, 10, 238, 1))
+        self.assertTrue((11, 10, 238) < N._runtime_release_tuple("11.10-238.1") < (11, 10, 239))
+        for lab in ("11.10-238ic", "11.10-239sd", "11.10-gpufix", "11.10-perf-test", "11.10-238.1b", "", None):
+            self.assertIsNone(N._runtime_release_tuple(lab), lab)
+        self.assertGreaterEqual(N._runtime_release_tuple("11.10-238.1"), N.LRC_LAYERS_MIN_RUNTIME)
+
+    def test_the_12_03_case_a_same_stamp_point_release_moves_and_repins(self):
+        step, calls, behind = self._update("11.10-238", latest="11.10-238.1", pins={"11.10-238": "11.10-238"})
+        self.assertEqual(calls, [(self.prefixes["11.10-238"], "11.10-238.1")])
+        self.assertEqual((step["moved"], step["left"], behind), ([self.prefixes["11.10-238"]], [], []))
+
+    def test_same_stamp_and_already_pinned_is_left_as_is(self):
+        step, calls, behind = self._update("11.10-238", latest="11.10-238.1", pins={"11.10-238": "11.10-238.1"})
+        self.assertEqual((calls, step["moved"], behind), ([], [], []))
+
+    def test_a_same_stamp_lab_build_pin_is_left_on_its_test_build(self):
+        step, calls, behind = self._update("11.10-239", latest="11.10-239", pins={"11.10-239": "11.10-239sd"})
+        self.assertEqual(calls, [])
+        self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-239sd"])
+        self.assertEqual(behind, [])
+
+    def test_runtime_version_back_to_the_base_repins_too(self):
+        step, calls, _ = self._update("11.10-238", latest="11.10-238", keep_test_builds=False,
+                                      pins={"11.10-238": "11.10-238.1"})
+        self.assertEqual(calls, [(self.prefixes["11.10-238"], "11.10-238")])
+
+    def test_from_dir_picks_the_newest_manifest_by_version(self):
+        with tempfile.TemporaryDirectory() as t:
+            dist = os.path.join(t, "dist")
+            for v in ("11.10-238", "11.10-238.1", "11.10-238ic"):
+                _fake_dist(dist, v)
+            rtdir = os.path.join(t, "runtimes")
+            with mock.patch.object(N, "NEUTRON_RUNTIMES_DIR", rtdir), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                ver, status = N._install_runtime(types.SimpleNamespace(json=True), dist)
+            self.assertEqual((ver, status), ("11.10-238.1", "installed"))
 
 
 if __name__ == "__main__":

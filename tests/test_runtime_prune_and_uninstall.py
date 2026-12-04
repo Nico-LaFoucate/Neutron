@@ -165,6 +165,47 @@ class Prune(FakeHome):
         self.assertTrue(os.path.isdir(os.path.join(self.rt, ".dl-now")))
 
 
+class PrunePointReleases(FakeHome):
+    """2026-12-03 (DECISIONS C908): `runtime list` called the published point releases 238.1 and the pre-releases
+    231.1, 231.2, 217.2 "not a released build; left alone", so prune never removed them (1.2 GB each)."""
+
+    def origin(self, root, origin):
+        with open(os.path.join(root, self.cli.RUNTIME_ORIGIN_FILE), "w") as f:
+            json.dump({"origin": origin}, f)
+
+    def setup_machine(self):
+        self.origin(self.runtime("neutron-wine-11.10-231.2", 1000), "published")   # nothing uses it
+        self.runtime("neutron-wine-11.10-217.2", 900)                              # no record: released by name
+        self.origin(self.runtime("neutron-wine-11.10-238.1", 2000), "published")   # pinned by a menu entry
+        self.runtime("neutron-wine-11.10-238", 2000)                               # its base, same stamp, unused
+        self.origin(self.runtime("neutron-wine-11.10-237.5", 1500), "local")       # a lab build's manifest
+        self.runtime("neutron-wine-11.10-238ic", 2000)                             # lab builds: never touched
+        self.runtime("neutron-wine-11.10-239sd", 3000)
+        self.runtime("neutron-wine-11.10-239", 3000)                               # newest
+        p = self.prefix("Adobe", 2000)
+        self.menu_entry(p, "11.10-238.1")
+
+    def test_list_labels(self):
+        self.setup_machine()
+        rc, text = self.call("--json", "runtime", "list")
+        self.assertEqual(rc, 0)
+        rs = {r["version"]: r["used_by"] for r in json.loads(text)["runtimes"]}
+        self.assertEqual(rs["11.10-239"], ["newest"])
+        self.assertTrue(rs["11.10-238.1"][0].startswith("menu entries for ~/Adobe"), rs["11.10-238.1"])
+        for v in ("11.10-231.2", "11.10-217.2", "11.10-238"):
+            self.assertEqual(rs[v], [], v)
+        for v in ("11.10-238ic", "11.10-239sd", "11.10-237.5"):
+            self.assertEqual(rs[v], ["not a released build; left alone"], v)
+
+    def test_prune_removes_unused_point_releases_only(self):
+        self.setup_machine()
+        rc, text = self.call("--json", "runtime", "prune", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(sorted(os.listdir(self.rt)),
+                         ["neutron-wine-11.10-237.5", "neutron-wine-11.10-238.1", "neutron-wine-11.10-238ic",
+                          "neutron-wine-11.10-239", "neutron-wine-11.10-239sd"])
+
+
 class Uninstall(FakeHome):
     def test_mudhut_cache_and_tools_are_removed(self):
         cache = os.path.join(self.env["XDG_CACHE_HOME"], "mudhut", "AME-26.5.2.2-win64")
