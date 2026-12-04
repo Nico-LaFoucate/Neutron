@@ -12936,10 +12936,18 @@ def _program_icon_png(prefix, prog):
 
 
 # A program's menu category (2026-11-04, the main session's call, his to override): one MAIN category by what the program
-# does, as the apps' entries have one (register_app_desktop_entries). Windows' Start menu has no categories, so the
-# programs Neutron is tested with are named here, and any other one is read from its shortcut's description, its name
-# and its exe; with nothing to go by it is a Utility. Audio, Video and 3DGraphics are the spec's own sub-categories of
-# AudioVideo and Graphics, listed with them.
+# does, as the apps' entries have one (register_app_desktop_entries). Windows' Start menu has no categories (Windows 11's
+# category view sorts by a list of its own, not by anything an installer writes), so a program's category comes from
+# what its installer DECLARES about it, in this order (2026-12-04, beta.45):
+#   1. the programs Neutron was tested with before this rule, named here (kept as they were; no name is added here);
+#   2. its file types: the extensions whose registered open command (the extension's ProgID or one in its
+#      OpenWithProgids) starts its exe, and its Applications\<exe>\SupportedTypes. Each type's kind is what Windows
+#      says (the extension's PerceivedType, else its Content Type), else what the desktop's shared-mime-info says; the
+#      kind most of its types share (image -> Graphics, audio -> Audio, video -> Video, model -> 3DGraphics) decides,
+#      a tie going to video, then audio, then 3D, then image (an editor that opens video opens stills and sound too);
+#   3. the words of its shortcut's description, its name, its exe and its Start-menu folder (Start Menu\Programs\<folder>);
+#   4. nothing of the above: Utility, the neutral default.
+# Audio, Video, 2DGraphics and 3DGraphics are the spec's own sub-categories of AudioVideo and Graphics, listed with them.
 _PROGRAM_CATEGORIES_KNOWN = (
     (("fl studio", "fl cloud plugins", "image-line"), "AudioVideo;Audio;"),
     (("vsdc", "vmix", "filmora", "capcut"), "AudioVideo;Video;"),
@@ -12951,20 +12959,132 @@ _PROGRAM_CATEGORY_WORDS = (
     (r"\b(photo\w*|image (?:edit\w*|viewer)|paint\w*|draw\w*|illustrat\w*|raster|vector)\b", "Graphics;"),
     (r"\b(video|movie|film|stream\w*|broadcast\w*|screen recorder|video capture)\b", "AudioVideo;Video;"),
 )
+# A file type's kind -> the category, in the order a tie is decided.
+_PROGRAM_FILE_KIND_CATEGORIES = (("video", "AudioVideo;Video;"), ("audio", "AudioVideo;Audio;"),
+                                 ("model", "Graphics;3DGraphics;"), ("image", "Graphics;"))
 
 
-def _program_categories(prefix, prog):
-    """The Categories value of a program's menu entry (see _PROGRAM_CATEGORIES_KNOWN)."""
+def _command_starts_exe(cmd, exe):
+    """True when the registered command line `cmd` starts `exe` (a Windows path): its quoted first token, its first
+    word, or, unquoted, the exe's whole path with spaces as CreateProcess reads it (see _program_url_schemes)."""
+    exe = (exe or "").replace("/", "\\").lower()
+    cmd = (cmd or "").strip()
+    if not exe or not cmd:
+        return False
+    m = re.match(r'"([^"]+)"|(\S+)', cmd)
+    if m and (m.group(1) or m.group(2)).replace("/", "\\").lower() == exe:
+        return True
+    if " " in exe and not cmd.startswith('"'):
+        low = cmd.replace("/", "\\").lower()
+        return low.startswith(exe) and (len(low) == len(exe) or low[len(exe)].isspace())
+    return False
+
+
+def _program_file_types(classes, exe):
+    """The file extensions (lowercase, no dot, sorted) a program's installer registered for its exe: those whose ProgID
+    (the extension's default, or one in its OpenWithProgids) has an open command that starts the exe, and the ones in
+    Classes\\Applications\\<exe name>\\SupportedTypes. `classes` is _reg_classes(prefix)."""
+    if not exe:
+        return []
+    opens = {}
+    out = set()
+    for key, vals in classes.items():
+        if not key.startswith(".") or "\\" in key:
+            continue
+        for progid in [vals.get("")] + list(classes.get(key + "\\openwithprogids", {})):
+            if not progid:
+                continue
+            pk = progid.lower()
+            if pk not in opens:
+                opens[pk] = _command_starts_exe(classes.get(pk + "\\shell\\open\\command", {}).get(""), exe)
+            if opens[pk]:
+                out.add(key[1:])
+                break
+    leaf = exe.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    for name in classes.get("applications\\%s\\supportedtypes" % leaf, {}):
+        if name.startswith(".") and len(name) > 1:
+            out.add(name[1:].lower())
+    return sorted(out)
+
+
+_SHARED_MIME_GLOBS = None
+
+
+def _shared_mime_ext_types():
+    """{extension: MIME type} from the desktop's shared-mime-info (mime/globs2 in the XDG data folders, the
+    highest-weight plain *.ext glob of each), read once."""
+    global _SHARED_MIME_GLOBS
+    if _SHARED_MIME_GLOBS is None:
+        best = {}
+        dirs = [DATA_HOME] + [d for d in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+                              if d]
+        for d in reversed(dirs):                            # earlier folders win, as the spec says
+            try:
+                with open(os.path.join(d, "mime", "globs2"), encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                parts = line.split(":")
+                if line.startswith("#") or len(parts) < 3:
+                    continue
+                m = re.fullmatch(r"\*\.([A-Za-z0-9_+-]+)", parts[2])
+                if not m or not parts[0].isdigit():
+                    continue
+                ext, w = m.group(1).lower(), int(parts[0])
+                if ext not in best or w >= best[ext][0]:
+                    best[ext] = (w, parts[1])
+        _SHARED_MIME_GLOBS = {e: t for e, (w, t) in best.items()}
+    return _SHARED_MIME_GLOBS
+
+
+def _file_type_kind(classes, ext):
+    """"image", "audio", "video" or "model" for a file extension, else None: Windows' PerceivedType of it, else its
+    registered Content Type, else the desktop's MIME type for it (_shared_mime_ext_types)."""
+    vals = classes.get("." + ext, {})
+    perceived = (vals.get("PerceivedType") or "").strip().lower()
+    if perceived in ("image", "audio", "video"):
+        return perceived
+    for mime in (vals.get("Content Type"), _shared_mime_ext_types().get(ext)):
+        top = (mime or "").strip().lower().partition("/")[0]
+        if top in ("image", "audio", "video", "model"):
+            return top
+    return None
+
+
+def _start_menu_folder(shortcut):
+    """The folder a Start-menu shortcut is in, under Start Menu\\Programs ("" at its top, or for any other shortcut)."""
+    parts = re.split(r"[\\/]", shortcut or "")
+    low = [p.lower() for p in parts]
+    for i in range(len(low) - 1):
+        if low[i] == "start menu" and low[i + 1] == "programs":
+            return " ".join(parts[i + 2:-1])
+    return ""
+
+
+def _program_categories(prefix, prog, classes=None):
+    """The Categories value of a program's menu entry (see _PROGRAM_CATEGORIES_KNOWN for the order). `classes` is
+    _reg_classes(prefix), read here when not given."""
     exe = (prog.get("exe") or "").lower()
     named = "%s %s" % ((prog.get("name") or "").lower(), exe)
     for words, cats in _PROGRAM_CATEGORIES_KNOWN:
         if any(w in named for w in words):
             return cats
+    if os.environ.get("NEUTRON_PROGRAM_FILE_TYPE_CATEGORY") != "0":
+        if classes is None:
+            classes = _reg_classes(prefix)
+        kinds = [k for k in (_file_type_kind(classes, e) for e in _program_file_types(classes, prog.get("exe")))
+                 if k]
+        if kinds:
+            order = [k for k, _c in _PROGRAM_FILE_KIND_CATEGORIES]
+            top = max(set(kinds), key=lambda k: (kinds.count(k), -order.index(k)))
+            return dict(_PROGRAM_FILE_KIND_CATEGORIES)[top]
     desc = prog.get("description")
     if desc is None:                                        # recorded before descriptions were kept
         lnk = _read_lnk(_prefix_unix_path(prefix, prog.get("shortcut") or "") or "")
         desc = (lnk or {}).get("description", "")
-    text = " ".join((prog.get("name") or "", desc or "", exe.replace("\\", "/").rsplit("/", 1)[-1])).lower()
+    text = " ".join((prog.get("name") or "", desc or "", exe.replace("\\", "/").rsplit("/", 1)[-1],
+                     _start_menu_folder(prog.get("shortcut")))).lower()
     for pattern, cats in _PROGRAM_CATEGORY_WORDS:
         if re.search(pattern, text):
             return cats
@@ -13211,7 +13331,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                    desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                    desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
                    desktop_exec_arg(prefix), " %u" if mimes else "", ident if have_icon else COLLIDER_ICON,
-                   _program_categories(prefix, prog),
+                   _program_categories(prefix, dict(prog, exe=now["exe"]), classes),
                    ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "", ident))
         desktop = os.path.join(APPS_DIR, entry_file)
         try:
