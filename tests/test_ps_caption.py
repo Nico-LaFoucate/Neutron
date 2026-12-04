@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Tests for Photoshop's title bar setting (bin/neutron: ensure_photoshop_caption, runtime_dwm_caption).
+
+"the top edge is not grabbable" (Photoshop 2027, his words 12-04): provision wrote AppDefaults\\Photoshop.exe
+Version=win10 so AdobeOwl kept its Windows 10 title bar (no top resize band). A runtime whose dwmapi carries the marker
+NEUTRON_DWM_CAPTION draws DWM's caption buttons, and there the value must go (and be removed from prefixes provisioned
+before); an older runtime, or NEUTRON_DWM_CAPTION=0, keeps or writes "win10". Only our own "win10" is ever removed.
+Checked against a KNOWN-BAD: the CLI before this change (which always wrote "win10" and never removed it) fails
+test_removes_win10_on_dwm_runtime and test_fresh_prefix_stays_windows11.
+
+Nothing here starts wine: reg_set and _wine_run are recorded; the prefix and the runtime are synthetic.
+
+Run:  python3 tests/test_ps_caption.py
+"""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_loader(
+        "neutron_cli", importlib.machinery.SourceFileLoader("neutron_cli", _CLI))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+N = _load_cli()
+
+USER_REG_WIN10 = ('WINE REGISTRY Version 2\n\n'
+                  '[Software\\\\Wine\\\\AppDefaults\\\\Photoshop.exe] 1700000000\n'
+                  '"Version"="win10"\n\n'
+                  '[Software\\\\Wine\\\\AppDefaults\\\\InDesign.exe] 1700000000\n'
+                  '"Version"="win10"\n')
+USER_REG_NONE = 'WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\Drivers] 1700000000\n"Graphics"="wayland"\n'
+USER_REG_OTHER = ('WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\AppDefaults\\\\Photoshop.exe] 1700000000\n'
+                  '"Version"="win81"\n')
+
+
+class PhotoshopCaption(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.prefix = os.path.join(self.tmp.name, "pfx")
+        os.makedirs(self.prefix)
+        self.runtime = os.path.join(self.tmp.name, "rt")
+        os.makedirs(os.path.join(self.runtime, "bin"))
+        os.makedirs(os.path.join(self.runtime, "lib", "wine", "x86_64-windows"))
+        self.wine = os.path.join(self.runtime, "bin", "wine")
+        open(self.wine, "w").close()
+        self.sets, self.runs = [], []
+        self.patches = [
+            mock.patch.object(N, "reg_set", lambda wine, prefix, key, name, vtype, data:
+                              self.sets.append((key, name, data))),
+            mock.patch.object(N, "_wine_run", lambda wine, prefix, argv, timeout=120, overrides=None:
+                              self.runs.append(argv) or 0),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ]
+        for p in self.patches:
+            p.start()
+        os.environ.pop("NEUTRON_DWM_CAPTION", None)
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _user_reg(self, text):
+        with open(os.path.join(self.prefix, "user.reg"), "w") as f:
+            f.write(text)
+
+    def _dwmapi(self, marked):
+        with open(os.path.join(self.runtime, "lib", "wine", "x86_64-windows", "dwmapi.dll"), "wb") as f:
+            f.write(b"MZ...NEUTRON_DWM_CAPTION..." if marked else b"MZ...stub dwmapi...")
+
+    def test_marker(self):
+        self._dwmapi(True)
+        self.assertTrue(N.runtime_dwm_caption(self.wine))
+        self._dwmapi(False)
+        self.assertFalse(N.runtime_dwm_caption(self.wine))
+        self.assertFalse(N.runtime_dwm_caption(None))
+
+    def test_removes_win10_on_dwm_runtime(self):
+        self._dwmapi(True)
+        self._user_reg(USER_REG_WIN10)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "removed")
+        self.assertEqual(self.runs, [["reg", "delete", r"HKCU\Software\Wine\AppDefaults\Photoshop.exe",
+                                      "/v", "Version", "/f"]])
+        self.assertEqual(self.sets, [])
+
+    def test_fresh_prefix_stays_windows11(self):
+        self._dwmapi(True)
+        self._user_reg(USER_REG_NONE)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "windows11")
+        self.assertEqual((self.sets, self.runs), ([], []))
+
+    def test_old_runtime_writes_win10(self):
+        self._dwmapi(False)
+        self._user_reg(USER_REG_NONE)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "set-win10")
+        self.assertEqual(self.sets, [(r"HKCU\Software\Wine\AppDefaults\Photoshop.exe", "Version", "win10")])
+        self._user_reg(USER_REG_WIN10)
+        self.sets.clear()
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "kept-win10")
+        self.assertEqual((self.sets, self.runs), ([], []))
+
+    def test_kill_switch_keeps_win10(self):
+        self._dwmapi(True)
+        self._user_reg(USER_REG_NONE)
+        os.environ["NEUTRON_DWM_CAPTION"] = "0"
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "set-win10")
+        os.environ.pop("NEUTRON_DWM_CAPTION")
+        with open(os.path.join(self.prefix, "neutron-env.conf"), "w") as f:
+            f.write("NEUTRON_DWM_CAPTION=0\n")
+        self.assertFalse(N.dwm_caption_enabled(self.prefix))
+
+    def test_other_version_left_alone(self):
+        for marked in (True, False):
+            self._dwmapi(marked)
+            self._user_reg(USER_REG_OTHER)
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "kept-other")
+        self.assertEqual((self.sets, self.runs), ([], []))
+
+    def test_unreadable_user_reg(self):
+        self._dwmapi(True)
+        self.assertIsNone(N.ensure_photoshop_caption(self.wine, self.prefix))
+
+    def test_indesign_incopy_keys_untouched(self):
+        # InDesign/InCopy keep their own win10 (Type > Font menu workaround): provision still writes them.
+        src = open(_CLI).read()
+        self.assertIn(r'HKCU\Software\Wine\AppDefaults\InDesign.exe', src)
+        self.assertIn(r'HKCU\Software\Wine\AppDefaults\InCopy.exe', src)
+        self.assertNotIn("ps_caption_win10", src)
+
+
+if __name__ == "__main__":
+    unittest.main()
