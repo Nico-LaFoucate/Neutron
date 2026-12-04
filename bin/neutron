@@ -8733,6 +8733,110 @@ def _launch_command(wine, prefix, exe, exe_args, cwd, env):
     return [wine, exe] + exe_args, False
 
 
+def apply_launch_dpi(wine, prefix, cli_scale=None):
+    """auto-DPI on Wayland: LogPixels = round(96 * scale) so System-DPI-aware apps render at device resolution; the
+    wp_fractional_scale patch maps it 1:1. Returns (scale, source, LogPixels).
+
+    cmd_launch runs it before every app, and _run_installer before an installer (2026-12-04, beta.45): a process reads
+    the dpi once when it starts, and a prefix no launch has run in yet is still at Wine's 96. Native Access 2's
+    installer started the program at its end in such a prefix, which drew its title bar at 96 dpi on a 175% screen
+    (lab p2fna, 12-03); on Windows an installer and what it starts run at the desktop's dpi like everything else."""
+    scale, source = resolve_launch_scale(cli_scale)
+    logpixels = round(96 * scale) if (scale and scale > 0) else None
+    warn = windows_step_warning(logpixels)
+    if warn:
+        log("WARNING: " + warn)
+    if logpixels:
+        reg_set(wine, prefix, r"HKCU\Control Panel\Desktop", "LogPixels", "REG_DWORD", str(logpixels))
+    return scale, source, logpixels
+
+
+def _apply_launch_process_env(env):
+    """The process settings every launch puts into `env` beside the app's own (_apply_app_env): Node's DNS order,
+    AMD's OpenCL build options and the GPU vendor's EGL/GLX. cmd_launch runs it, and _run_installer for a program's
+    installer, whose environment the program it starts at its end inherits. Returns drm_gpus()."""
+    # --- CEP plugin networking: make Node prefer IPv4 -------------------------------
+    # Adobe's CEP panels embed **Node 17.7.2**, and plugins do their HTTP through it
+    # (not through Chromium, which is why none of it shows up in DevTools' Network).
+    #
+    # Node 17 is the worst possible version here. v17.0 changed the DNS result order
+    # from `ipv4first` to `verbatim`, so it takes whatever the resolver returns first;
+    # and Happy Eyeballs (`autoSelectFamily`, which races v6 against v4 and falls back
+    # in ~250 ms) did not arrive until v18.13/v20. So Node 17 commits to the first
+    # address and, if that address is unreachable, simply fails. curl and every browser
+    # survive the same network because they all implement the fallback.
+    #
+    # That is fatal on a very common Linux setup: a VPN that blocks IPv6 without
+    # removing the ISP's IPv6 address and default route. The box still looks
+    # IPv6-capable to getaddrinfo, so AAAA records come back first, and every Node
+    # request dies with ECONNREFUSED.
+    #
+    # MEASURED 2026-08-17 inside the live Captioneer panel (VPN connected):
+    #   default            -> ERR ECONNREFUSED   (aescripts.com AAAA 2606:4700::6812:1123)
+    #   family:4 forced    -> HTTP 403           (a real TCP+TLS connection)
+    #   ipv4first          -> HTTP 403, lookup now 104.18.17.35 fam4
+    # The plugin read that unreachable-network failure as licence error 101,
+    # "please connect to the internet so the license can be activated" -- while
+    # `webreq.exe` succeeded throughout, because WinINet is a different stack.
+    # On Windows the same VPN disables IPv6 on the adapter outright, so no AAAA is
+    # ever returned and Node never sees the problem. Hence "it works on Windows".
+    #
+    # `ipv4first` is what Node did by default for its entire life before v17, so this
+    # restores long-standing behaviour rather than inventing one. Append rather than
+    # overwrite, so an explicit NODE_OPTIONS still wins and a v6-only host can override.
+    #
+    # ⚠️ **This does NOT fix the CEP panel itself — VERIFIED, do not re-propose it as one.**
+    # CEP embeds Node as a *library* inside CEF, which never runs Node's argument
+    # processing, so NODE_OPTIONS is ignored there. Measured in the live panel after a
+    # relaunch carrying this change:
+    #     NODE_OPTIONS = "--dns-result-order=ipv4first"   (delivered)
+    #     process.execArgv = []                           (embedded: no arg parsing)
+    #     dns.lookup -> 2606:4700::6812:1123 fam6         (STILL IPv6)
+    #     https.get  -> ERR ECONNREFUSED
+    # It is kept because it does apply to node CHILD PROCESSES a plugin spawns, which
+    # are ordinary Node startups. The panel's own requests can only be fixed by making
+    # the host stop handing out unreachable AAAA records.
+    #
+    # ⛔ Do NOT "fix" this in Wine. Windows' getaddrinfo prefers a global IPv6 address in
+    # exactly the same way (RFC 6724); Wine matches Windows here. It only LOOKS
+    # Windows-specific because some VPN clients remove the IPv6 address from the adapter
+    # on Windows, while on Linux they block IPv6 and leave the ISP address in place.
+    # Reordering DNS inside Wine would be Wine deviating from Windows for every app.
+    # The real fix is the network: enable IPv6 in the VPN, or drop IPv6 on the interface.
+    _node_opts = env.get("NODE_OPTIONS", "")
+    if "--dns-result-order" not in _node_opts:
+        env["NODE_OPTIONS"] = (_node_opts + " --dns-result-order=ipv4first").strip()
+
+    # --- AMD OpenCL: build Adobe's kernels the way AMD's Windows driver does ---------
+    # GitHub Neutron#44: Premiere 2026 on an AMD card (ROCm OpenCL) showed a black Program
+    # Monitor for every frame it had to render -- paused frames, and anything with more
+    # than one layer -- while exports came out right. Premiere compiles ~120 OpenCL
+    # programs from source at startup; on gfx1200 exactly one fails,
+    # GPUFoundation\Src\Transfer\Memory.cl, the one that moves finished frames off the GPU.
+    # It passes an `int*` where a `float*` is expected (4 places). Recent clang, which
+    # ROCm's compiler is, makes -Wincompatible-pointer-types an ERROR by default; the
+    # compiler Premiere is tested against on Windows lets it through. Without that program
+    # no rendered frame is ever read back for display.
+    # MEASURED 2026-11-02: clang for gfx1200 -> 2,824-byte error report; + ROCm's 68-byte
+    # "Failed to compile" line + NUL = 2,893 = the reporter's CL_PROGRAM_BUILD_LOG size.
+    # Lab (NVIDIA OpenCL presented as AMD): failing only that program -> black paused and
+    # playing, 2/2; compiling it -> picture.
+    #
+    # ROCm appends AMD_OCL_BUILD_OPTIONS_APPEND to every clBuildProgram/clCompileProgram
+    # (rocclr/platform/program.cpp) and hands `-Wf,<opt>` to clang (options.cpp,
+    # OID_WFComma), so this turns that one diagnostic back into a warning. Other drivers
+    # never read it. Append rather than overwrite, so a user's own options still apply.
+    _ocl_opts = env.get("AMD_OCL_BUILD_OPTIONS_APPEND", "")
+    if "incompatible-pointer-types" not in _ocl_opts:
+        env["AMD_OCL_BUILD_OPTIONS_APPEND"] = (
+            _ocl_opts + " -Wf,-Wno-error=incompatible-pointer-types").strip()
+
+    # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa).
+    gpus = drm_gpus()
+    _apply_gl_vendor_env(env, gpus)
+    return gpus
+
+
 def cmd_launch(args):
     """Launch an app through the Neutron stack. Returns the spawned PID.
     Profile-driven: the per-app exe/env/overrides come from APP_PROFILES so the
@@ -8889,85 +8993,9 @@ def cmd_launch(args):
     if "fixme" not in _wd:
         env["WINEDEBUG"] = ("fixme-all," + _wd).rstrip(",") if _wd else "fixme-all"
 
-    # --- CEP plugin networking: make Node prefer IPv4 -------------------------------
-    # Adobe's CEP panels embed **Node 17.7.2**, and plugins do their HTTP through it
-    # (not through Chromium, which is why none of it shows up in DevTools' Network).
-    #
-    # Node 17 is the worst possible version here. v17.0 changed the DNS result order
-    # from `ipv4first` to `verbatim`, so it takes whatever the resolver returns first;
-    # and Happy Eyeballs (`autoSelectFamily`, which races v6 against v4 and falls back
-    # in ~250 ms) did not arrive until v18.13/v20. So Node 17 commits to the first
-    # address and, if that address is unreachable, simply fails. curl and every browser
-    # survive the same network because they all implement the fallback.
-    #
-    # That is fatal on a very common Linux setup: a VPN that blocks IPv6 without
-    # removing the ISP's IPv6 address and default route. The box still looks
-    # IPv6-capable to getaddrinfo, so AAAA records come back first, and every Node
-    # request dies with ECONNREFUSED.
-    #
-    # MEASURED 2026-08-17 inside the live Captioneer panel (VPN connected):
-    #   default            -> ERR ECONNREFUSED   (aescripts.com AAAA 2606:4700::6812:1123)
-    #   family:4 forced    -> HTTP 403           (a real TCP+TLS connection)
-    #   ipv4first          -> HTTP 403, lookup now 104.18.17.35 fam4
-    # The plugin read that unreachable-network failure as licence error 101,
-    # "please connect to the internet so the license can be activated" -- while
-    # `webreq.exe` succeeded throughout, because WinINet is a different stack.
-    # On Windows the same VPN disables IPv6 on the adapter outright, so no AAAA is
-    # ever returned and Node never sees the problem. Hence "it works on Windows".
-    #
-    # `ipv4first` is what Node did by default for its entire life before v17, so this
-    # restores long-standing behaviour rather than inventing one. Append rather than
-    # overwrite, so an explicit NODE_OPTIONS still wins and a v6-only host can override.
-    #
-    # ⚠️ **This does NOT fix the CEP panel itself — VERIFIED, do not re-propose it as one.**
-    # CEP embeds Node as a *library* inside CEF, which never runs Node's argument
-    # processing, so NODE_OPTIONS is ignored there. Measured in the live panel after a
-    # relaunch carrying this change:
-    #     NODE_OPTIONS = "--dns-result-order=ipv4first"   (delivered)
-    #     process.execArgv = []                           (embedded: no arg parsing)
-    #     dns.lookup -> 2606:4700::6812:1123 fam6         (STILL IPv6)
-    #     https.get  -> ERR ECONNREFUSED
-    # It is kept because it does apply to node CHILD PROCESSES a plugin spawns, which
-    # are ordinary Node startups. The panel's own requests can only be fixed by making
-    # the host stop handing out unreachable AAAA records.
-    #
-    # ⛔ Do NOT "fix" this in Wine. Windows' getaddrinfo prefers a global IPv6 address in
-    # exactly the same way (RFC 6724); Wine matches Windows here. It only LOOKS
-    # Windows-specific because some VPN clients remove the IPv6 address from the adapter
-    # on Windows, while on Linux they block IPv6 and leave the ISP address in place.
-    # Reordering DNS inside Wine would be Wine deviating from Windows for every app.
-    # The real fix is the network: enable IPv6 in the VPN, or drop IPv6 on the interface.
-    _node_opts = env.get("NODE_OPTIONS", "")
-    if "--dns-result-order" not in _node_opts:
-        env["NODE_OPTIONS"] = (_node_opts + " --dns-result-order=ipv4first").strip()
-
-    # --- AMD OpenCL: build Adobe's kernels the way AMD's Windows driver does ---------
-    # GitHub Neutron#44: Premiere 2026 on an AMD card (ROCm OpenCL) showed a black Program
-    # Monitor for every frame it had to render -- paused frames, and anything with more
-    # than one layer -- while exports came out right. Premiere compiles ~120 OpenCL
-    # programs from source at startup; on gfx1200 exactly one fails,
-    # GPUFoundation\Src\Transfer\Memory.cl, the one that moves finished frames off the GPU.
-    # It passes an `int*` where a `float*` is expected (4 places). Recent clang, which
-    # ROCm's compiler is, makes -Wincompatible-pointer-types an ERROR by default; the
-    # compiler Premiere is tested against on Windows lets it through. Without that program
-    # no rendered frame is ever read back for display.
-    # MEASURED 2026-11-02: clang for gfx1200 -> 2,824-byte error report; + ROCm's 68-byte
-    # "Failed to compile" line + NUL = 2,893 = the reporter's CL_PROGRAM_BUILD_LOG size.
-    # Lab (NVIDIA OpenCL presented as AMD): failing only that program -> black paused and
-    # playing, 2/2; compiling it -> picture.
-    #
-    # ROCm appends AMD_OCL_BUILD_OPTIONS_APPEND to every clBuildProgram/clCompileProgram
-    # (rocclr/platform/program.cpp) and hands `-Wf,<opt>` to clang (options.cpp,
-    # OID_WFComma), so this turns that one diagnostic back into a warning. Other drivers
-    # never read it. Append rather than overwrite, so a user's own options still apply.
-    _ocl_opts = env.get("AMD_OCL_BUILD_OPTIONS_APPEND", "")
-    if "incompatible-pointer-types" not in _ocl_opts:
-        env["AMD_OCL_BUILD_OPTIONS_APPEND"] = (
-            _ocl_opts + " -Wf,-Wno-error=incompatible-pointer-types").strip()
-
-    # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa).
-    gpus = drm_gpus()
-    _apply_gl_vendor_env(env, gpus)
+    # The Node, AMD OpenCL and GPU-vendor EGL/GLX settings (_apply_launch_process_env): the same function runs for a
+    # program's installer (_run_installer), so a program the installer starts at its end gets them too.
+    gpus = _apply_launch_process_env(env)
 
     # --- Display path: Wayland-native (crisp UI + native-smooth playback) vs
     #     X11 (software frame pacer). Selected per session; merged here so there
@@ -8975,16 +9003,7 @@ def cmd_launch(args):
     display_mode = session_display()
     if display_mode == "wayland":
         apply_session_display(wine, prefix, "wayland", env)
-        # auto-DPI: LogPixels = round(96 * scale) so System-DPI-aware Adobe apps
-        # render at device resolution; the wp_fractional_scale patch maps it 1:1.
-        scale, _scale_src = resolve_launch_scale(getattr(args, "scale", None))
-        logpixels = round(96 * scale) if (scale and scale > 0) else None
-        _warn = windows_step_warning(logpixels)
-        if _warn:
-            log("WARNING: " + _warn)
-        if logpixels:
-            reg_set(wine, prefix, r"HKCU\Control Panel\Desktop", "LogPixels",
-                    "REG_DWORD", str(logpixels))
+        scale, _scale_src, logpixels = apply_launch_dpi(wine, prefix, getattr(args, "scale", None))
         # Pass the app's full config so a first launch never leaves a one-line stub behind.
         ensure_dxvk_gpl(dxvk_conf, PROGRAMS_DXVK_CONF_BODY if program else
                         PROVISION_DXVK_CONF_BODIES.get(profile.get("dxvk_conf")))
@@ -12036,6 +12055,11 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     env = dict(os.environ)
     env["WINEPREFIX"] = prefix
     apply_session_display(wine, prefix, mode, env)
+    # The dpi a launch sets (apply_launch_dpi), before the installer starts: it, and the program it starts at its end
+    # ("Launch now"), read it once at their start. Kill switch NEUTRON_INSTALLER_AS_LAUNCH=0.
+    if mode == "wayland" and env.get("NEUTRON_INSTALLER_AS_LAUNCH") != "0":
+        _scale, _src, dpi = apply_launch_dpi(wine, prefix, getattr(args, "scale", None))
+        log("installer display: scale=%s (%s) LogPixels=%s" % (_scale, _src or "not detected", dpi))
     # Wine's own menu entries call a bare `wine`, which can re-stamp this prefix; Neutron writes its own. A program's
     # installer often starts the program when it finishes, so that copy gets the program's overrides too.
     env["WINEDLLOVERRIDES"] = PROGRAMS_DLL_OVERRIDES if kind == "program" else "winemenubuilder.exe=d"
@@ -12056,6 +12080,10 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
                        protected=set(os.environ))
         if "NEUTRON_WAYLAND_APP_ID" not in os.environ:
             env.pop("NEUTRON_WAYLAND_APP_ID", None)
+        # And what every launch adds beside a program's own settings (Node's DNS order, AMD's OpenCL options, the GPU
+        # vendor's EGL/GLX): the program the installer starts at its end inherits this environment (2026-12-04).
+        if env.get("NEUTRON_INSTALLER_AS_LAUNCH") != "0":
+            _apply_launch_process_env(env)
     env.setdefault("WINEDEBUG", "-all")
     os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
@@ -15832,6 +15860,8 @@ def build_parser():
                                            "program it puts in the Start menu to your app menu")
     pgi.add_argument("file", metavar="INSTALLER")
     pgi.add_argument("--prefix", default=None)
+    pgi.add_argument("--scale", type=float, default=None, help="display scale for the installer and the program it "
+                                                                "starts, as `launch --scale`")
     pgi.set_defaults(func=cmd_programs_install)
     pgl = pgsub.add_parser("list", help="the programs `programs install` added to a prefix")
     pgl.add_argument("--prefix", default=None)

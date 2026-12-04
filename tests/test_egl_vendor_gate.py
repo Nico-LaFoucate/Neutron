@@ -137,12 +137,15 @@ class EglVendorGate(unittest.TestCase):
         self.assertEqual(got, {"__GLX_VENDOR_LIBRARY_NAME": "nvidia"})
 
     def test_launch_uses_the_gate(self):
-        src = inspect.getsource(N.cmd_launch)
-        self.assertIn("_apply_gl_vendor_env(env, gpus)", src)
-        for k in KEYS:                           # no second, ungated copy of the rule
-            self.assertNotIn('setdefault("%s"' % k, src, k)
-            self.assertNotIn('env["%s"] =' % k, src, k)
-        self.assertNotIn("NVIDIA_EGL_ICD", src)
+        # cmd_launch runs it through _apply_launch_process_env, which a program's installer runs too (beta.45).
+        self.assertIn("gpus = _apply_launch_process_env(env)", inspect.getsource(N.cmd_launch))
+        self.assertIn("_apply_gl_vendor_env(env, gpus)", inspect.getsource(N._apply_launch_process_env))
+        for fn in (N.cmd_launch, N._apply_launch_process_env, N._run_installer):
+            src = inspect.getsource(fn)
+            for k in KEYS:                       # no second, ungated copy of the rule
+                self.assertNotIn('setdefault("%s"' % k, src, k)
+                self.assertNotIn('env["%s"] =' % k, src, k)
+            self.assertNotIn("NVIDIA_EGL_ICD", src)
 
 
 if __name__ == "__main__":

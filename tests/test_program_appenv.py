@@ -129,6 +129,7 @@ class ProgramAppEnv(unittest.TestCase):
              mock.patch.object(self.cli, "_prefix_procs", return_value=[]), \
              mock.patch.object(self.cli, "_wait_installer_stages", return_value=True), \
              mock.patch.object(self.cli, "drm_gpus", return_value=[("0x10de", "nvidia")]), \
+             mock.patch.object(self.cli, "apply_launch_dpi", return_value=(1.75, "test", 168)), \
              mock.patch.object(self.cli.subprocess, "run", side_effect=run):
             self.cli._run_installer(mock.Mock(json=True), self.prefix, self.installer, "/rt/bin/wine", kind=kind)
         return seen["env"]
