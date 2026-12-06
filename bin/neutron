@@ -6389,6 +6389,35 @@ def ensure_photoshop_caption(wine, prefix, x11=False):
     return "removed"
 
 
+# InDesign's and InCopy's Type > Font menu need Windows 10 app-scoped (see provision step 2b'). Only for an installed
+# app, so a prefix for other programs carries no Adobe settings (C995).
+INDESIGN_MENU_APPS = (("indesign", "Adobe InDesign", "InDesign.exe"), ("incopy", "Adobe InCopy", "InCopy.exe"))
+
+
+def ensure_indesign_menu_win10(wine, prefix):
+    """AppDefaults\\<exe> "Version" = "win10" for each installed InDesign / InCopy. Yields (name, action): "added",
+    "kept" (a Version value exists, ours or not) or "unreadable" (user.reg unreadable). Apps not installed are skipped.
+    Reads user.reg on disk; writes through the runtime's reg.exe (reg_set), which only new processes see."""
+    adobe = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
+    try:
+        folders = os.listdir(adobe)
+    except OSError:
+        return
+    for name, folder_prefix, exe in INDESIGN_MENU_APPS:
+        if not any(f.startswith(folder_prefix) and os.path.isfile(os.path.join(adobe, f, exe)) for f in folders):
+            continue
+        key = "Software\\Wine\\AppDefaults\\" + exe
+        values = _reg_section_values(os.path.join(prefix, "user.reg"), key)
+        if values is None:
+            yield name, "unreadable"
+            continue
+        if any(n.lower() == "version" for n in values):
+            yield name, "kept"
+            continue
+        reg_set(wine, prefix, "HKCU\\" + key, "Version", "REG_SZ", "win10")
+        yield name, "added"
+
+
 def ensure_lightroom_system_dpi(wine, prefix):
     """Give Lightroom Classic in `prefix` Windows' "System" high-DPI override (see LRC_LAYERS_FLAGS).
 
@@ -7477,14 +7506,10 @@ def cmd_prefix_provision(args):
     # unscaled frame, and skips clearing its reused row bitmap. At any UI scale above 100% the bar
     # is the row divided by that scale and the previously drawn row shows through (unchanged since
     # InDesign 2025). The Windows 10 branch fills the whole row. App-scoped like Photoshop above.
-    reg_set(wine, prefix, r"HKCU\Software\Wine\AppDefaults\InDesign.exe",
-            "Version", "REG_SZ", "win10")
-    steps.append({"step": "indesign_menu_win10", "ok": True})
-    # InCopy shares InDesign's framework and its Type > Font menu has the same Windows 11 branch (at 168 dpi: a thin
-    # unscaled highlight bar with the previous row showing through; with this key the row fills, same row, same build).
-    reg_set(wine, prefix, r"HKCU\Software\Wine\AppDefaults\InCopy.exe",
-            "Version", "REG_SZ", "win10")
-    steps.append({"step": "incopy_menu_win10", "ok": True})
+    # Written only for an InDesign / InCopy that is installed: a prefix for other programs gets no Adobe settings (his
+    # call 12-06, C995). Launches repeat it (ensure_indesign_menu_win10), so an app installed after this gets it too.
+    for name, action in ensure_indesign_menu_win10(wine, prefix):
+        steps.append({"step": "%s_menu_win10" % name, "ok": True, "action": action})
 
     # 2b''. Photoshop pen pressure: WinTab instead of Windows Ink (see PS_WINTAB_LINE). Launches repeat it for a
     # Photoshop installed after this.
@@ -9351,6 +9376,15 @@ def cmd_launch(args):
                 log("%s: pen set to WinTab (%s)" % (name, PS_WINTAB_LINE))
     except OSError as e:
         log("Photoshop pen setting not written (%s)" % e)
+
+    # InDesign's / InCopy's Font menu setting for an app installed after provisioning (ensure_indesign_menu_win10).
+    # Best-effort; never blocks.
+    try:
+        for name, action in ensure_indesign_menu_win10(wine, prefix):
+            if action == "added":
+                log("%s: Type > Font menu set to Windows 10 (app-scoped)" % name)
+    except Exception as e:
+        log("InDesign/InCopy menu setting not written (%s)" % e)
 
     # Photoshop's title bar: Windows 11 where the runtime draws DWM's caption buttons, "win10" where it does not
     # (ensure_photoshop_caption). Best-effort; never blocks.

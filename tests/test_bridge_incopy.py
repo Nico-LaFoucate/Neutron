@@ -89,8 +89,45 @@ class Launch(unittest.TestCase):
         for app in ("bridge", "incopy"):
             self.assertIn(app, N.APP_PROFILES)
         src = open(_CLI, encoding="utf-8").read()
-        self.assertIn('"incopy_menu_win10"', src)
-        self.assertIn(r'HKCU\Software\Wine\AppDefaults\InCopy.exe', src)
+        self.assertIn('ensure_indesign_menu_win10', src)
+        self.assertIn(("incopy", "Adobe InCopy", "InCopy.exe"), N.INDESIGN_MENU_APPS)
+
+
+class IndesignMenuWin10(unittest.TestCase):
+    """C995: the InDesign / InCopy Font-menu setting is written only for an installed app."""
+
+    def _run(self, folders, user_reg=""):
+        import tempfile
+        calls = []
+        with tempfile.TemporaryDirectory() as prefix:
+            for folder, exe in folders:
+                d = os.path.join(prefix, "drive_c", "Program Files", "Adobe", folder)
+                os.makedirs(d)
+                open(os.path.join(d, exe), "w").close()
+            os.makedirs(os.path.join(prefix, "drive_c", "Program Files", "Adobe"), exist_ok=True)
+            with open(os.path.join(prefix, "user.reg"), "w") as f:
+                f.write("WINE REGISTRY Version 2\n" + user_reg)
+            orig = N.reg_set
+            N.reg_set = lambda wine, pfx, key, name, typ, value: calls.append((key, name, value))
+            try:
+                actions = list(N.ensure_indesign_menu_win10("wine", prefix))
+            finally:
+                N.reg_set = orig
+        return actions, calls
+
+    def test_programs_prefix_gets_nothing(self):
+        self.assertEqual(self._run([]), ([], []))
+
+    def test_installed_indesign_only(self):
+        actions, calls = self._run([("Adobe InDesign 2026", "InDesign.exe")])
+        self.assertEqual(actions, [("indesign", "added")])
+        self.assertEqual(calls, [(r"HKCU\Software\Wine\AppDefaults\InDesign.exe", "Version", "win10")])
+
+    def test_existing_value_kept(self):
+        reg = '\n[Software\\\\Wine\\\\AppDefaults\\\\InCopy.exe] 1\n"Version"="win10"\n'
+        actions, calls = self._run([("Adobe InCopy 2026", "InCopy.exe")], reg)
+        self.assertEqual(actions, [("incopy", "kept")])
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

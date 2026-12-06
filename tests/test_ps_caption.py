@@ -154,10 +154,11 @@ class PhotoshopCaption(unittest.TestCase):
         self.assertIsNone(N.ensure_photoshop_caption(self.wine, self.prefix))
 
     def test_indesign_incopy_keys_untouched(self):
-        # InDesign/InCopy keep their own win10 (Type > Font menu workaround): provision still writes them.
+        # InDesign/InCopy keep their own win10 (Type > Font menu workaround): provision and launch still write them,
+        # for an installed app only (C995, ensure_indesign_menu_win10).
         src = open(_CLI).read()
-        self.assertIn(r'HKCU\Software\Wine\AppDefaults\InDesign.exe', src)
-        self.assertIn(r'HKCU\Software\Wine\AppDefaults\InCopy.exe', src)
+        self.assertIn("ensure_indesign_menu_win10(wine, prefix)", src)
+        self.assertEqual([exe for _, _, exe in N.INDESIGN_MENU_APPS], ["InDesign.exe", "InCopy.exe"])
         self.assertNotIn("ps_caption_win10", src)
 
 
