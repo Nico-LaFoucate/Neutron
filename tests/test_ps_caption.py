@@ -109,6 +109,29 @@ class PhotoshopCaption(unittest.TestCase):
         self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix), "kept-win10")
         self.assertEqual((self.sets, self.runs), ([], []))
 
+    def test_x11_session_keeps_win10(self):
+        # #64 (2026-12-06): "Photoshop 2027's menu bar is missing on X11 with the Windows 11 DWM caption."
+        # An X11 launch/provision writes win10 even on a DWM runtime; the next Wayland launch removes it again.
+        self._dwmapi(True)
+        self._user_reg(USER_REG_NONE)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "set-win10")
+        self.assertEqual(self.sets, [(r"HKCU\Software\Wine\AppDefaults\Photoshop.exe", "Version", "win10")])
+        self._user_reg(USER_REG_WIN10)
+        self.sets.clear()
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "kept-win10")
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=False), "removed")
+        os.environ["NEUTRON_X11_DWM_CAPTION"] = "1"
+        try:
+            self.runs.clear()
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "removed")
+        finally:
+            os.environ.pop("NEUTRON_X11_DWM_CAPTION")
+
+    def test_launch_and_provision_pass_the_session(self):
+        src = open(N.__file__ if hasattr(N, "__file__") and N.__file__ else _CLI, encoding="utf-8").read()
+        self.assertIn('ensure_photoshop_caption(wine, prefix, x11=display_mode == "x11")', src)
+        self.assertIn('ensure_photoshop_caption(wine, prefix, x11=_gfx == "x11")', src)
+
     def test_kill_switch_keeps_win10(self):
         self._dwmapi(True)
         self._user_reg(USER_REG_NONE)

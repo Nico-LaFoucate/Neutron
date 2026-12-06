@@ -6323,6 +6323,12 @@ def runtime_version_of(wine):
 # first, else the prefix's neutron-env.conf: the runtime's kill switch), "win10" is kept or written back. Checked at
 # provision and before every launch (the runtime can change under a prefix: update, a pinned .desktop). Only our own
 # value "win10" is removed; any other Version value is left alone.
+# X11 sessions keep "win10" (2026-12-06, #64: "Photoshop 2027's menu bar is missing on X11 with the Windows 11 DWM
+# caption. NEUTRON_DWM_CAPTION=0 (win10 caption) brings it back."): the DWM caption needs two things winex11 does not do
+# yet -- no window-manager frame over Owl's client area (lab patch c15) and the caption buttons composed into a surface
+# the X server reads asynchronously (XShm, zero-copy: the composer's restore beats the server's read, the button box
+# shows black). The session decides at each launch, so a prefix used from both kinds of session follows the session.
+# NEUTRON_X11_DWM_CAPTION=1 allows the DWM caption on X11 (lab).
 PS_APPDEFAULTS_KEY = r"Software\Wine\AppDefaults\Photoshop.exe"
 DWM_CAPTION_DWMAPI_MARK = b"NEUTRON_DWM_CAPTION"
 
@@ -6343,7 +6349,7 @@ def dwm_caption_enabled(prefix=None):
     return v != "0"
 
 
-def ensure_photoshop_caption(wine, prefix):
+def ensure_photoshop_caption(wine, prefix, x11=False):
     """AppDefaults\\Photoshop.exe "Version" as the runtime needs it (see PS_APPDEFAULTS_KEY). Returns "removed" (our
     "win10" deleted), "windows11" (nothing to do), "set-win10" (old runtime or switched off: written), "kept-win10",
     "kept-other" (a Version value that is not ours) or None (user.reg unreadable). Reads user.reg on disk; writes through
@@ -6352,7 +6358,8 @@ def ensure_photoshop_caption(wine, prefix):
     if values is None:
         return None
     current = next((v for n, v in values.items() if n.lower() == "version"), None)
-    want_win10 = not (runtime_dwm_caption(wine) and dwm_caption_enabled(prefix))
+    want_win10 = not (runtime_dwm_caption(wine) and dwm_caption_enabled(prefix)) or \
+        (x11 and os.environ.get("NEUTRON_X11_DWM_CAPTION") != "1")
     if want_win10:
         if current is None:
             reg_set(wine, prefix, "HKCU\\" + PS_APPDEFAULTS_KEY, "Version", "REG_SZ", "win10")
@@ -7447,7 +7454,7 @@ def cmd_prefix_provision(args):
 
     # 2b. Photoshop's title bar: Windows 11 (no app-scoped Windows 10 any more) on a runtime that draws DWM's caption
     # buttons; see ensure_photoshop_caption. Removes the old "win10" value from a prefix provisioned before.
-    steps.append({"step": "ps_caption", "ok": True, "action": ensure_photoshop_caption(wine, prefix)})
+    steps.append({"step": "ps_caption", "ok": True, "action": ensure_photoshop_caption(wine, prefix, x11=_gfx == "x11")})
 
     # 2b'. InDesign's Type > Font menu: on build >= 22000 (Windows 11) its owner-drawn menu paints
     # the hovered row's rounded highlight BEFORE applying its own UI scale, from the row's
@@ -9073,9 +9080,11 @@ def cmd_launch(args):
     # Photoshop's title bar: Windows 11 where the runtime draws DWM's caption buttons, "win10" where it does not
     # (ensure_photoshop_caption). Best-effort; never blocks.
     try:
-        action = ensure_photoshop_caption(wine, prefix)
+        action = ensure_photoshop_caption(wine, prefix, x11=display_mode == "x11")
         if action in ("removed", "set-win10"):
             log("Photoshop title bar: %s" % ("Windows 11 (DWM caption buttons)" if action == "removed"
+                                              else "Windows 10 (X11 session: DWM caption buttons are Wayland-only)"
+                                              if display_mode == "x11"
                                               else "Windows 10 (this runtime has no DWM caption buttons)"))
     except Exception as e:
         log("Photoshop title bar setting not written (%s)" % e)
