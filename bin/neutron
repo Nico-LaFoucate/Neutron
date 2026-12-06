@@ -6323,14 +6323,18 @@ def runtime_version_of(wine):
 # first, else the prefix's neutron-env.conf: the runtime's kill switch), "win10" is kept or written back. Checked at
 # provision and before every launch (the runtime can change under a prefix: update, a pinned .desktop). Only our own
 # value "win10" is removed; any other Version value is left alone.
-# X11 sessions keep "win10" (2026-12-06, #64: "Photoshop 2027's menu bar is missing on X11 with the Windows 11 DWM
-# caption. NEUTRON_DWM_CAPTION=0 (win10 caption) brings it back."): the DWM caption needs two things winex11 does not do
-# yet -- no window-manager frame over Owl's client area (lab patch c15) and the caption buttons composed into a surface
-# the X server reads asynchronously (XShm, zero-copy: the composer's restore beats the server's read, the button box
-# shows black). The session decides at each launch, so a prefix used from both kinds of session follows the session.
-# NEUTRON_X11_DWM_CAPTION=1 allows the DWM caption on X11 (lab).
+# X11 sessions (2026-12-06, #64: "Photoshop 2027's menu bar is missing on X11 with the Windows 11 DWM caption.
+# NEUTRON_DWM_CAPTION=0 (win10 caption) brings it back."): the DWM caption needs two things on X11 -- no window-manager
+# frame over Owl's client area (patch decor-client-frame, marker NEUTRON_DECOR_CLIENT_FRAME in win32u.so) and winex11
+# waiting for the X server to read the composed caption buttons before win32u puts Owl's black back (XShm is zero-copy;
+# patch x11dwm, marker NEUTRON_X11_DWM_SYNC in winex11.so). A runtime with both markers gets the DWM caption on X11 too;
+# an older one, or either kill switch at 0 (NEUTRON_DECOR_CLIENT_FRAME / NEUTRON_X11_DWM_SYNC, environment first, else
+# the prefix's neutron-env.conf), keeps "win10" there. The session decides at each launch, so a prefix used from both
+# kinds of session follows the session. NEUTRON_X11_DWM_CAPTION=1 forces the DWM caption on X11 (lab), =0 keeps win10.
 PS_APPDEFAULTS_KEY = r"Software\Wine\AppDefaults\Photoshop.exe"
 DWM_CAPTION_DWMAPI_MARK = b"NEUTRON_DWM_CAPTION"
+X11_DWM_CAPTION_MARKS = (("x86_64-unix", "win32u.so", b"NEUTRON_DECOR_CLIENT_FRAME", "NEUTRON_DECOR_CLIENT_FRAME"),
+                         ("x86_64-unix", "winex11.so", b"NEUTRON_X11_DWM_SYNC", "NEUTRON_X11_DWM_SYNC"))
 
 
 def runtime_dwm_caption(wine):
@@ -6339,6 +6343,26 @@ def runtime_dwm_caption(wine):
         return False
     lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(wine))), "lib", "wine")
     return _has_marker(os.path.join(lib, "x86_64-windows", "dwmapi.dll"), DWM_CAPTION_DWMAPI_MARK)
+
+
+def x11_dwm_caption(wine, prefix=None):
+    """True when the DWM caption may be used in an X11 session: NEUTRON_X11_DWM_CAPTION=1 (lab override), else the
+    runtime of `wine` carries every X11_DWM_CAPTION_MARKS marker and none of their kill switches is 0 (environment
+    first, else the prefix's neutron-env.conf). NEUTRON_X11_DWM_CAPTION=0 keeps win10 on X11."""
+    force = os.environ.get("NEUTRON_X11_DWM_CAPTION", "").strip()
+    if force in ("0", "1"):
+        return force == "1"
+    if not wine:
+        return False
+    lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(wine))), "lib", "wine")
+    conf = _read_env_conf(prefix) if prefix else {}
+    for arch, name, mark, switch in X11_DWM_CAPTION_MARKS:
+        if not _has_marker(os.path.join(lib, arch, name), mark):
+            return False
+        v = os.environ.get(switch, "").strip() or conf.get(switch, "").strip()
+        if v == "0":
+            return False
+    return True
 
 
 def dwm_caption_enabled(prefix=None):
@@ -6359,7 +6383,7 @@ def ensure_photoshop_caption(wine, prefix, x11=False):
         return None
     current = next((v for n, v in values.items() if n.lower() == "version"), None)
     want_win10 = not (runtime_dwm_caption(wine) and dwm_caption_enabled(prefix)) or \
-        (x11 and os.environ.get("NEUTRON_X11_DWM_CAPTION") != "1")
+        (x11 and not x11_dwm_caption(wine, prefix))
     if want_win10:
         if current is None:
             reg_set(wine, prefix, "HKCU\\" + PS_APPDEFAULTS_KEY, "Version", "REG_SZ", "win10")

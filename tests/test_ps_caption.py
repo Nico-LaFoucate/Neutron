@@ -127,6 +127,67 @@ class PhotoshopCaption(unittest.TestCase):
         finally:
             os.environ.pop("NEUTRON_X11_DWM_CAPTION")
 
+    def _x11libs(self, decor, sync):
+        unix = os.path.join(self.runtime, "lib", "wine", "x86_64-unix")
+        os.makedirs(unix, exist_ok=True)
+        with open(os.path.join(unix, "win32u.so"), "wb") as f:
+            f.write(b"ELF...NEUTRON_DECOR_CLIENT_FRAME..." if decor else b"ELF...win32u...")
+        with open(os.path.join(unix, "winex11.so"), "wb") as f:
+            f.write(b"ELF...NEUTRON_X11_DWM_SYNC..." if sync else b"ELF...winex11...")
+
+    def test_x11_runtime_with_fix_gets_dwm_caption(self):
+        # x11dwm (2026-12-06): a runtime whose win32u.so has NEUTRON_DECOR_CLIENT_FRAME (menu bar) and whose winex11.so
+        # has NEUTRON_X11_DWM_SYNC (caption buttons drawn) gives Photoshop the Windows 11 title bar on X11 too.
+        for v in ("NEUTRON_X11_DWM_CAPTION", "NEUTRON_X11_DWM_SYNC", "NEUTRON_DECOR_CLIENT_FRAME"):
+            os.environ.pop(v, None)
+        self._dwmapi(True)
+        self._x11libs(True, True)
+        self.assertTrue(N.x11_dwm_caption(self.wine, self.prefix))
+        self._user_reg(USER_REG_WIN10)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "removed")
+        self._user_reg(USER_REG_NONE)
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "windows11")
+        self.assertEqual(self.sets, [])
+
+    def test_x11_runtime_missing_a_marker_keeps_win10(self):
+        for v in ("NEUTRON_X11_DWM_CAPTION", "NEUTRON_X11_DWM_SYNC", "NEUTRON_DECOR_CLIENT_FRAME"):
+            os.environ.pop(v, None)
+        self._dwmapi(True)
+        self._user_reg(USER_REG_NONE)
+        for decor, sync in ((True, False), (False, True), (False, False)):
+            self._x11libs(decor, sync)
+            self.assertFalse(N.x11_dwm_caption(self.wine, self.prefix), (decor, sync))
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "set-win10")
+            # a Wayland session on the same runtime still gets the DWM caption
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=False), "windows11")
+
+    def test_x11_kill_switches_keep_win10(self):
+        for v in ("NEUTRON_X11_DWM_CAPTION", "NEUTRON_X11_DWM_SYNC", "NEUTRON_DECOR_CLIENT_FRAME"):
+            os.environ.pop(v, None)
+        self._dwmapi(True)
+        self._x11libs(True, True)
+        self._user_reg(USER_REG_NONE)
+        for switch in ("NEUTRON_X11_DWM_SYNC", "NEUTRON_DECOR_CLIENT_FRAME"):
+            os.environ[switch] = "0"
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "set-win10", switch)
+            os.environ.pop(switch)
+            with open(os.path.join(self.prefix, "neutron-env.conf"), "w") as f:
+                f.write(switch + "=0\n")
+            self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "set-win10", switch)
+            os.remove(os.path.join(self.prefix, "neutron-env.conf"))
+        self.assertTrue(N.x11_dwm_caption(self.wine, self.prefix))
+
+    def test_x11_lab_override(self):
+        self._dwmapi(True)
+        self._user_reg(USER_REG_NONE)
+        self._x11libs(True, True)
+        os.environ["NEUTRON_X11_DWM_CAPTION"] = "0"
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "set-win10")
+        self._x11libs(False, False)
+        os.environ["NEUTRON_X11_DWM_CAPTION"] = "1"
+        self.assertEqual(N.ensure_photoshop_caption(self.wine, self.prefix, x11=True), "windows11")
+        os.environ.pop("NEUTRON_X11_DWM_CAPTION")
+
     def test_launch_and_provision_pass_the_session(self):
         src = open(N.__file__ if hasattr(N, "__file__") and N.__file__ else _CLI, encoding="utf-8").read()
         self.assertIn('ensure_photoshop_caption(wine, prefix, x11=display_mode == "x11")', src)
