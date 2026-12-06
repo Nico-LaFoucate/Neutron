@@ -2437,6 +2437,15 @@ def session_display():
     return None
 
 
+def provision_graphics_driver():
+    """The graphics driver `prefix provision` writes before its first windowed process: the session's own
+    (session_display) when that is X11, else Wayland -- an uncertain session (SSH, cron, a shell started before the
+    compositor) never writes x11. NEUTRON_PROVISION_X11=0: always wayland (the behavior before 2026-12-06)."""
+    if os.environ.get("NEUTRON_PROVISION_X11") == "0":
+        return "wayland"
+    return "x11" if session_display() == "x11" else "wayland"
+
+
 def prefix_graphics_driver(prefix):
     """The prefix's HKCU\\Software\\Wine\\Drivers "Graphics" value as written in user.reg, or None."""
     try:
@@ -7400,16 +7409,23 @@ def cmd_prefix_provision(args):
              "fix": "Run `WINEPREFIX=%s %s wineboot --init` to see Wine's full output." % (prefix, wine)},
             EX_FAIL, args.json)
 
-    # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Always the
-    # Wayland driver, session or not. This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
+    # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Never x11
+    # on a guess: Wayland unless the session itself is X11 (below). This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
     # cron, from a shell started before the compositor), and the prefix stayed that way until its next desktop launch
     # set it back. `launch` refuses X11 unless NEUTRON_ALLOW_X11=1 and sets the driver itself; provision has no reason
     # to choose one. It used to be written after Microsoft's components, so on a NEW prefix (no Graphics value yet)
     # their installers and reg.exe runs took Wine's default driver list, and with DISPLAY set that is winex11 -- so did
     # Mud Hut's `--microsoft-only` setup before Adobe's installer (TODO C449). A re-provisioned prefix already had it.
-    event(args, event="progress", stage="graphics", pct=38, msg="setting the Wayland graphics driver")
-    reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", "wayland")
-    steps.append({"step": "graphics", "ok": True})
+    # 2026-12-06 (#64, an X11 session on Linux Mint): writing `wayland` in a session that IS X11 left every Wine process
+    # of the provision without a driver: the VC++ 2015-2022 installers exited 130 ("Failed to create window",
+    # nodrv_CreateWindow) and the app later missed mfc140*.dll. The driver now follows session_display(), the same test
+    # `launch` uses: x11 only when the session says so itself and no Wayland compositor runs; anything else stays wayland.
+    # Kill switch NEUTRON_PROVISION_X11=0 (always wayland, as before).
+    _gfx = provision_graphics_driver()
+    event(args, event="progress", stage="graphics", pct=38,
+          msg="setting the %s graphics driver" % ("X11" if _gfx == "x11" else "Wayland"))
+    reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", _gfx)
+    steps.append({"step": "graphics", "ok": True, "driver": _gfx})
 
     # Microsoft's components BEFORE our DLLs: the ucrtbase shim forwards to ucrtbase_orig.dll.
     event(args, event="progress", stage="microsoft", pct=40,
