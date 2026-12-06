@@ -26,6 +26,9 @@ DaVinci Resolve · VEGAS Pro · Pro Tools · Media Composer · FL Studio · Able
 
 ---
 
+> [!CAUTION]
+> **Only download Neutron from here or from [neutronproject.org](https://neutronproject.org).** A fake copy of this repository on GitHub hands out malware ([report](https://github.com/Nico-LaFoucate/Neutron/discussions/65)). Copies anywhere else aren't ours: don't download Neutron from them.
+
 > [!WARNING]
 > **Neutron is in beta.** Things break, and you must bring your own legally licensed Adobe software.
 >
