@@ -138,6 +138,12 @@ class Prefix:
     def adobe_clean(self, register=True):
         self.font("AdobeClean-Regular.otf", "AdobeClean-Regular", register=register, family="Adobe Clean")
 
+    def photoshop(self):
+        """An installed Photoshop (its exe), so the prefix counts as an Adobe prefix."""
+        exe = N._resolve_app_exe(self.root, N.APP_PROFILES["photoshop"]["exe"])
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        open(exe, "w").close()
+
     def healthy(self):
         self.genuine_roman()
         self.core_six()
@@ -366,6 +372,7 @@ class FontsVerdict(unittest.TestCase):
 
     def test_replacement_target_absent_is_bad(self):
         """Entries intact, but Adobe Clean is not in the prefix: the same failure, one step later."""
+        self.p.photoshop()
         self.p.genuine_roman(); self.p.core_six()          # no Adobe Clean at all
         self.p.font("tahoma.ttf", "Tahoma", family="Tahoma")   # the runtime's Tahoma, registered in every prefix
         v = N.fonts_verdict(self.p.root)
@@ -510,8 +517,21 @@ class FontsVerdict(unittest.TestCase):
         self.p.replacements.update(N.CJK_FONT_REPLACEMENTS); self.p.write_reg()   # what repair puts on disk
         self.assertEqual(by_name(N.fonts_verdict(self.p.root))["cjk-fonts"]["status"], "good")
 
+    def test_adobe_clean_absent_without_an_adobe_app_is_pending(self):
+        """A prefix for other programs (`prefix create`, 2026-12-06): no Adobe app, so no Adobe Clean yet and nothing
+        that can deadlock on the map. Good (pending), as `doctor` reads it, not a red Fonts row that Repair cannot fix."""
+        self.p.genuine_roman(); self.p.core_six()
+        self.p.font("tahoma.ttf", "Tahoma", family="Tahoma")
+        v = N.fonts_verdict(self.p.root)
+        c = by_name(v)["replacements"]
+        self.assertEqual((c["status"], c.get("pending"), c["absent_targets"]), ("good", True, ["Adobe Clean"]))
+        self.assertNotIn("Photoshop", v["summary"])
+        self.p.photoshop()                                   # the first Adobe app arrives without Adobe Clean: bad again
+        self.assertEqual(by_name(N.fonts_verdict(self.p.root))["replacements"]["status"], "bad")
+
     def test_multi_entry_with_nothing_installed_names_its_fallback(self):
         """No family of the list registered (Adobe Clean absent too): bad, reported by the fallback family."""
+        self.p.photoshop()
         self.p.genuine_roman(); self.p.core_six()
         self.p.font("tahoma.ttf", "Tahoma", family="Tahoma")   # the runtime's Tahoma, registered in every prefix
         self.p.replacements["Segoe UI Symbol"] = self.SYMBOLS; self.p.write_reg()

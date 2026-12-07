@@ -4730,6 +4730,15 @@ def fonts_verdict(prefix):
                    % ", ".join(rep_absent)),
                 missing=rep_missing, absent_targets=rep_absent, differ=rep_differ)
             repair.append("restore %d font replacement entries" % len(rep_missing))
+        elif rep_absent == [ADOBE_CLEAN] and not any(
+                os.path.isfile(_resolve_app_exe(prefix, p["exe"])) for p in APP_PROFILES.values() if p.get("exe")):
+            # No Adobe app in the prefix (`prefix create` made it for other programs, or the apps were removed): nothing
+            # here can deadlock on the map, and only an Adobe app brings Adobe Clean, so Repair cannot help. Pending, as
+            # `doctor` reads it; a new programs prefix showed a red "Photoshop will deadlock" Fonts row in Collider.
+            add("replacements", "good",
+                "all %d font replacements are in place; Adobe Clean, which some of them point at, comes with the first "
+                "Adobe app installed in this prefix (programs get the other families each one lists)" % n_exp,
+                pending=True, missing=[], absent_targets=rep_absent, differ=rep_differ)
         elif rep_absent:
             clean_src = (sorted({os.path.relpath(os.path.dirname(p), os.path.join(prefix, "drive_c"))
                                  for p in _adobe_clean_sources(prefix)})
@@ -5982,6 +5991,8 @@ def cmd_prefix_info(args):
     elif not display_fix_needed:
         display_fix_applied = True   # no file = Adobe's default = what Premiere 2026 wants (apply-display-fix: "already")
 
+    adobe_apps = sorted(a for a, p in APP_PROFILES.items()
+                        if p.get("exe") and os.path.isfile(_resolve_app_exe(prefix, p["exe"])))
     out = {
         "valid": True,
         "wineprefix": prefix,
@@ -5992,6 +6003,11 @@ def cmd_prefix_info(args):
         "debug_database": dbg,
         "display_fix_applied": display_fix_applied,
         "display_fix_needed": display_fix_needed,   # False: Premiere 2026+, nothing to fix (Collider shows no pill)
+        # The Adobe apps installed here (APP_PROFILES ids), and "programs" for a prefix with none: one `prefix create`
+        # made, or one whose Adobe apps were all removed. Collider shows such a prefix's Programs without an empty
+        # Adobe app grid above them ("No apps detected" read as a broken prefix).
+        "adobe_apps": adobe_apps,
+        "kind": "adobe" if adobe_apps else "programs",
         "neutron_stack": _stack_versions(),  # best-effort, provisional
         "_schema": "provisional-v0",      # signal: not frozen yet
     }
@@ -6395,6 +6411,35 @@ def ensure_photoshop_caption(wine, prefix, x11=False):
         return "kept-other"
     _wine_run(wine, prefix, ["reg", "delete", "HKCU\\" + PS_APPDEFAULTS_KEY, "/v", "Version", "/f"], timeout=30)
     return "removed"
+
+
+# InDesign's and InCopy's Type > Font menu need Windows 10 app-scoped (see provision step 2b'). Only for an installed
+# app, so a prefix for other programs carries no Adobe settings (C995).
+INDESIGN_MENU_APPS = (("indesign", "Adobe InDesign", "InDesign.exe"), ("incopy", "Adobe InCopy", "InCopy.exe"))
+
+
+def ensure_indesign_menu_win10(wine, prefix):
+    """AppDefaults\\<exe> "Version" = "win10" for each installed InDesign / InCopy. Yields (name, action): "added",
+    "kept" (a Version value exists, ours or not) or "unreadable" (user.reg unreadable). Apps not installed are skipped.
+    Reads user.reg on disk; writes through the runtime's reg.exe (reg_set), which only new processes see."""
+    adobe = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
+    try:
+        folders = os.listdir(adobe)
+    except OSError:
+        return
+    for name, folder_prefix, exe in INDESIGN_MENU_APPS:
+        if not any(f.startswith(folder_prefix) and os.path.isfile(os.path.join(adobe, f, exe)) for f in folders):
+            continue
+        key = "Software\\Wine\\AppDefaults\\" + exe
+        values = _reg_section_values(os.path.join(prefix, "user.reg"), key)
+        if values is None:
+            yield name, "unreadable"
+            continue
+        if any(n.lower() == "version" for n in values):
+            yield name, "kept"
+            continue
+        reg_set(wine, prefix, "HKCU\\" + key, "Version", "REG_SZ", "win10")
+        yield name, "added"
 
 
 def ensure_lightroom_system_dpi(wine, prefix):
@@ -7485,14 +7530,10 @@ def cmd_prefix_provision(args):
     # unscaled frame, and skips clearing its reused row bitmap. At any UI scale above 100% the bar
     # is the row divided by that scale and the previously drawn row shows through (unchanged since
     # InDesign 2025). The Windows 10 branch fills the whole row. App-scoped like Photoshop above.
-    reg_set(wine, prefix, r"HKCU\Software\Wine\AppDefaults\InDesign.exe",
-            "Version", "REG_SZ", "win10")
-    steps.append({"step": "indesign_menu_win10", "ok": True})
-    # InCopy shares InDesign's framework and its Type > Font menu has the same Windows 11 branch (at 168 dpi: a thin
-    # unscaled highlight bar with the previous row showing through; with this key the row fills, same row, same build).
-    reg_set(wine, prefix, r"HKCU\Software\Wine\AppDefaults\InCopy.exe",
-            "Version", "REG_SZ", "win10")
-    steps.append({"step": "incopy_menu_win10", "ok": True})
+    # Written only for an InDesign / InCopy that is installed: a prefix for other programs gets no Adobe settings (his
+    # call 12-06, C995). Launches repeat it (ensure_indesign_menu_win10), so an app installed after this gets it too.
+    for name, action in ensure_indesign_menu_win10(wine, prefix):
+        steps.append({"step": "%s_menu_win10" % name, "ok": True, "action": action})
 
     # 2b''. Photoshop pen pressure: WinTab instead of Windows Ink (see PS_WINTAB_LINE). Launches repeat it for a
     # Photoshop installed after this.
@@ -7886,6 +7927,265 @@ def cmd_prefix_provision(args):
         "steps": steps,
         "deferred": deferred,
     }, args.json, streaming=getattr(args, "progress", False))
+    return EX_OK
+
+
+# ---------------------------------------------------------------------------------------------
+# A PREFIX FOR OTHER PROGRAMS (2026-12-06, a tester's request): `prefix create` makes an empty prefix, Neutron-ready
+# by the same `prefix provision` an Adobe prefix gets, with no Adobe app in it, so `programs install` has somewhere
+# to go on a machine with no Adobe prefix. Before this the only way to a prefix was Mud Hut (Adobe apps), and the
+# tester faked an Adobe install (an empty drive_c/Program Files/Adobe) to get one. `prefix winecfg` / `prefix
+# regedit` open Wine's settings and registry editor in a prefix the way `launch` starts a program, and `prefix remove`
+# moves a prefix to the desktop's trash.
+
+def _default_programs_prefix():
+    """Where `prefix create` puts a prefix when no path is given: ~/Neutron-Prefixes/Programs, beside Collider's
+    default for an Adobe prefix (~/Neutron-Prefixes/Adobe), or Programs-2, -3 ... when that name is taken. A name that
+    exists in any form (a file, a folder, a prefix) is never reused."""
+    base = os.path.join(HOME, "Neutron-Prefixes", "Programs")
+    p, n = base, 1
+    while os.path.lexists(p):
+        n += 1
+        p = "%s-%d" % (base, n)
+    return p
+
+
+def cmd_prefix_create(args):
+    """`neutron prefix create [PATH]`: a new, empty prefix for other Windows programs, made Neutron-ready by `prefix
+    provision` (Wine's setup, the graphics driver, Microsoft's components, Neutron's DLLs, fonts, the theme, WebView2,
+    Mono and Gecko) and recorded in `prefix list`, so `neutron update` keeps it current. Nothing of Adobe's is put in
+    it; provision's Adobe steps find no Adobe app and do nothing. PATH must not exist yet, or be an empty folder.
+    A folder holding a drive_c that Wine never finished setting up (a create that stopped) is set up again."""
+    given = args.path
+    path = os.path.abspath(os.path.expanduser(given)) if given else _default_programs_prefix()
+    if os.path.isfile(os.path.join(path, "system.reg")):
+        die({"ok": False, "prefix": path,
+             "reason": "%s is already a wine prefix. To make it Neutron-ready, run `neutron prefix provision %s`."
+                       % (path, _sh(path))}, EX_FAIL, args.json)
+    if os.path.lexists(path) and not os.path.isdir(path):
+        die({"ok": False, "prefix": path, "reason": "%s exists and is not a folder" % path}, EX_FAIL, args.json)
+    if os.path.isdir(path) and not os.path.isdir(os.path.join(path, "drive_c")) and os.listdir(path):
+        die({"ok": False, "prefix": path,
+             "reason": "%s is not empty. Choose a new or empty folder for the prefix." % path}, EX_FAIL, args.json)
+    if getattr(args, "dry_run", False):
+        emit({"ok": True, "prefix": path, "dry_run": True}, args.json)
+        return EX_OK
+    wine, _is_neutron = resolve_wine()
+    if not wine:
+        die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
+    event(args, event="progress", stage="create", pct=2, msg="making the prefix folder %s" % path)
+    try:
+        os.makedirs(os.path.join(path, "drive_c"), exist_ok=True)
+    except OSError as e:
+        die({"ok": False, "prefix": path, "reason": "could not make %s: %s" % (path, e)}, EX_FAIL, args.json)
+    log("new prefix for other programs: %s" % path)
+    args.path = path
+    args.microsoft_only = False
+    return cmd_prefix_provision(args)
+
+
+# The Wine tools `prefix winecfg` / `prefix regedit` open: (the exe inside the prefix, its name in messages). Wine puts
+# both in a new prefix (regedit in C:\windows, as Windows has it).
+PREFIX_TOOLS = {
+    "winecfg": (("windows", "system32", "winecfg.exe"), "Wine configuration"),
+    "regedit": (("windows", "regedit.exe"), "Registry Editor"),
+}
+
+
+def cmd_prefix_tool(args):
+    """`neutron prefix winecfg|regedit [PATH]`: open Wine's configuration or its registry editor in a prefix, started
+    by `launch` as a program is (the prefix's runtime, the same environment, display, dpi and session log), so what
+    it shows and writes is what the prefix's programs get. Returns at once, as `launch` does."""
+    tool = args.subcmd
+    rel, name = PREFIX_TOOLS[tool]
+    prefix = resolve_prefix(args.path)
+    if not prefix:
+        die({"launched": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
+    exe = os.path.join(prefix, "drive_c", *rel)
+    if not os.path.isfile(exe):
+        die({"launched": False, "reason": "%s is not in this prefix (no %s). Run `neutron prefix provision %s`."
+                                          % (name, exe, _sh(prefix))}, EX_FAIL, args.json)
+    args.prefix = prefix
+    args.app = "wine-" + tool
+    args.program_profile = {**_program_profile(prefix), "name": name, "exe": exe, "args": [], "cwd": None,
+                            "tool": True}
+    for k, v in (("project", None), ("project_file", None), ("software", False), ("gpu", False), ("with_", None),
+                 ("without", None)):
+        if not hasattr(args, k):
+            setattr(args, k, v)
+    return cmd_launch(args)
+
+
+def forget_prefix(prefix):
+    """Take a prefix out of the record `prefix provision` keeps (remember_prefix). True when it was there."""
+    p = os.path.realpath(prefix)
+    known = _recorded_prefixes()
+    keep = [k for k in known if os.path.realpath(k) != p]
+    if len(keep) == len(known):
+        return False
+    try:
+        tmp = NEUTRON_PREFIXES_JSON + ".part"
+        with open(tmp, "w") as f:
+            json.dump({"prefixes": keep}, f, indent=1)
+        os.replace(tmp, NEUTRON_PREFIXES_JSON)
+    except OSError as e:
+        log(f"could not update the prefix record for {p}: {e}")
+        return False
+    return True
+
+
+def _trash_dir_for(path):
+    """(trash folder, the Path= it records) for `path`, as the freedesktop.org Trash specification 1.0 places it: the
+    home trash ($XDG_DATA_HOME/Trash, Path absolute) for a file on the same file system, else the trash at the top of
+    the file system the file is on ($topdir/.Trash/$uid when an administrator made a sticky, non-link .Trash, else
+    $topdir/.Trash-$uid; Path relative to $topdir). A move into the trash is a rename, never a copy."""
+    dev = os.stat(path).st_dev
+    home_trash = os.path.join(DATA_HOME, "Trash")
+    probe = home_trash
+    while not os.path.exists(probe):
+        probe = os.path.dirname(probe)
+    if os.stat(probe).st_dev == dev:
+        return home_trash, path
+    top = path
+    while True:
+        parent = os.path.dirname(top)
+        if parent == top or os.stat(parent).st_dev != dev:
+            break
+        top = parent
+    rel = os.path.relpath(path, top)
+    shared = os.path.join(top, ".Trash")
+    try:
+        st = os.lstat(shared)
+        import stat as _stat
+        if _stat.S_ISDIR(st.st_mode) and st.st_mode & _stat.S_ISVTX:
+            return os.path.join(shared, str(os.getuid())), rel
+    except OSError:
+        pass
+    return os.path.join(top, ".Trash-%d" % os.getuid()), rel
+
+
+def trash_path(path):
+    """Move `path` to the desktop's trash (freedesktop.org Trash specification): it shows in the file manager's Trash,
+    which can restore it. The .trashinfo is written first (O_EXCL, so two moves never share a name), then the rename;
+    a failed rename takes its .trashinfo back out. Returns where it went. Raises OSError (nothing moved) when the trash
+    is on another file system or cannot be made."""
+    import urllib.parse
+    path = os.path.abspath(path)
+    tdir, recorded = _trash_dir_for(path)
+    files, info = os.path.join(tdir, "files"), os.path.join(tdir, "info")
+    for d in (files, info):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    base = os.path.basename(path.rstrip("/")) or "prefix"
+    name, n = base, 1
+    while True:
+        if not os.path.lexists(os.path.join(files, name)):
+            try:
+                fd = os.open(os.path.join(info, name + ".trashinfo"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                pass
+        n += 1
+        name = "%s.%d" % (base, n)
+    infofile = os.path.join(info, name + ".trashinfo")
+    with os.fdopen(fd, "w") as f:
+        f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n"
+                % (urllib.parse.quote(recorded, safe="/"), time.strftime("%Y-%m-%dT%H:%M:%S")))
+    try:
+        os.rename(path, os.path.join(files, name))
+    except OSError:
+        try:
+            os.remove(infofile)
+        except OSError:
+            pass
+        raise
+    return os.path.join(files, name)
+
+
+def _remove_prefix_menu_entries(prefix):
+    """Delete the Neutron menu entries that open `prefix` (their Exec names it with --prefix: the apps', the programs'
+    and the prefix's link entry), and the neutron-* icons only those entries used. Returns (entries, icons) removed."""
+    p = os.path.realpath(prefix)
+    gone, icons, kept_icons = [], set(), set()
+    for entry in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
+        icon = None
+        try:
+            with open(entry, encoding="utf-8", errors="replace") as f:
+                m = re.search(r"^Icon=(.*)$", f.read(), re.M)
+                icon = m.group(1).strip() if m else None
+        except OSError:
+            continue
+        if any(os.path.realpath(x) == p for x in _exec_prefixes(entry)):
+            try:
+                os.remove(entry)
+                gone.append(os.path.basename(entry))
+                if icon and icon.startswith("neutron-") and "/" not in icon:
+                    icons.add(icon)
+            except OSError as e:
+                log("could not remove %s: %s" % (entry, e))
+        elif icon:
+            kept_icons.add(icon)
+    removed_icons = []
+    for icon in sorted(icons - kept_icons):
+        for f in glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "apps", glob.escape(icon) + ".png")):
+            try:
+                os.remove(f)
+                removed_icons.append(f)
+            except OSError:
+                pass
+    return gone, removed_icons
+
+
+def cmd_prefix_remove(args):
+    """`neutron prefix remove PATH`: move one of Neutron's prefixes to the desktop's trash (never a delete: the file
+    manager's Trash can restore it until it is emptied), remove the menu entries that open it and take it out of
+    `prefix list`. Refuses while anything in it is open, or while Mud Hut is working in it."""
+    raw = os.path.abspath(os.path.expanduser(args.path))
+    prefix = os.path.realpath(raw)
+    if not os.path.isdir(os.path.join(prefix, "drive_c")):
+        die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
+    if prefix not in neutron_prefixes():
+        die({"ok": False, "prefix": prefix,
+             "reason": "%s is not one of Neutron's prefixes (`neutron prefix list` shows them). Neutron only removes "
+                       "its own." % prefix}, EX_FAIL, args.json)
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
+    if open_:
+        die({"ok": False, "prefix": prefix, "running": open_,
+             "reason": "close what is open in this prefix first: %s" % ", ".join(open_)}, EX_RUNNING, args.json)
+    if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
+        ans = input("[neutron] Move %s to the trash? You can restore it from the trash until you empty it. [y/N] "
+                    % prefix).strip().lower()
+        if ans not in ("y", "yes"):
+            print("[neutron] Nothing changed.")
+            return EX_OK
+    if _prefix_procs(prefix):
+        # Only Wine's own processes are left (the wineserver lingers a few seconds after the last program).
+        cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None), _emitted=True)
+        left = sorted({c for _p, c, _a in _prefix_procs(prefix)})
+        if left:
+            die({"ok": False, "prefix": prefix, "running": left,
+                 "reason": "Wine is still running in this prefix (%s); try again in a moment" % ", ".join(left)},
+                EX_RUNNING, args.json)
+    try:
+        where = trash_path(prefix)
+    except OSError as e:
+        die({"ok": False, "prefix": prefix,
+             "reason": "could not move %s to the trash (%s). Nothing was changed." % (prefix, e)}, EX_FAIL, args.json)
+    entries, icons = _remove_prefix_menu_entries(prefix)
+    recorded = forget_prefix(prefix)
+    if raw != prefix:
+        forget_prefix(raw)
+    caches = refresh_desktop_caches(APPS_DIR) if entries and os.path.isdir(APPS_DIR) else {}
+    out = {"ok": True, "prefix": prefix, "trash": where, "entries_removed": entries, "icons_removed": len(icons),
+           "record_removed": recorded, **({"caches": caches} if caches else {})}
+    if args.json:
+        emit(out, True)
+    else:
+        print("[neutron] Moved %s to the trash (%s)." % (prefix, where))
+        if entries:
+            print("[neutron] Removed its %d menu %s." % (len(entries), "entry" if len(entries) == 1 else "entries"))
     return EX_OK
 
 
@@ -9101,6 +9401,15 @@ def cmd_launch(args):
     except OSError as e:
         log("Photoshop pen setting not written (%s)" % e)
 
+    # InDesign's / InCopy's Font menu setting for an app installed after provisioning (ensure_indesign_menu_win10).
+    # Best-effort; never blocks.
+    try:
+        for name, action in ensure_indesign_menu_win10(wine, prefix):
+            if action == "added":
+                log("%s: Type > Font menu set to Windows 10 (app-scoped)" % name)
+    except Exception as e:
+        log("InDesign/InCopy menu setting not written (%s)" % e)
+
     # Photoshop's title bar: Windows 11 where the runtime draws DWM's caption buttons, "win10" where it does not
     # (ensure_photoshop_caption). Best-effort; never blocks.
     try:
@@ -9294,7 +9603,7 @@ def cmd_launch(args):
             emit({"ok": True, "launched": True, "app": args.app, "pid": proc.pid, "handed_over": True,
                   "log": log_path}, args.json)
             return EX_OK
-        if program and proc.returncode == 0:
+        if program and not program.get("tool") and proc.returncode == 0:
             for _ in range(20):
                 handed_off = _program_pids(prefix).get(args.app[len("program-"):])
                 if handed_off:
@@ -9312,7 +9621,9 @@ def cmd_launch(args):
           "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
           **({"notice": X11_NOTICE} if display_mode == "x11" else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
-    if program and not program.get("link") and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0":
+    # Not for Wine's own tools (`prefix winecfg` / `prefix regedit`), which are no recorded program.
+    if (program and not program.get("link") and not program.get("tool")
+            and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
         _start_program_scheme_watch(prefix, args.app[len("program-"):], pid)
     return EX_OK
 
@@ -15895,6 +16206,29 @@ def build_parser():
                          "d3dcompiler_47, GDI+, core fonts); Mud Hut runs this before Adobe's "
                          "installer")
     pv.set_defaults(func=cmd_prefix_provision)
+
+    pcr = psub.add_parser("create", help="make a new, empty prefix for other Windows programs (no Adobe apps), "
+                                         "Neutron-ready and kept current by `neutron update`")
+    pcr.add_argument("path", nargs="?", default=None,
+                     help="a new or empty folder (default: ~/Neutron-Prefixes/Programs, or Programs-2, -3 ...)")
+    pcr.add_argument("--dry-run", action="store_true", help="only say which folder it would use")
+    pcr.set_defaults(func=cmd_prefix_create)
+
+    for _tool, _help in (("winecfg", "open Wine's configuration (winecfg) in a prefix"),
+                         ("regedit", "open the registry editor (regedit) in a prefix")):
+        ptl = psub.add_parser(_tool, help=_help + ", started as `launch` starts a program")
+        ptl.add_argument("path", nargs="?", default=None)
+        ptl.add_argument("--log", action="store_true", help="always write a session log, as `launch --log`")
+        ptl.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
+        ptl.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
+        ptl.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
+        ptl.set_defaults(func=cmd_prefix_tool)
+
+    prm = psub.add_parser("remove", help="move one of Neutron's prefixes to the trash, with its menu entries and its "
+                                         "place in `prefix list` (refuses while anything in it is open)")
+    prm.add_argument("path")
+    prm.add_argument("--yes", action="store_true", help="do not ask for confirmation in a terminal")
+    prm.set_defaults(func=cmd_prefix_remove)
 
     # launch
     pl = sub.add_parser("launch", help="launch an app through the Neutron stack")
