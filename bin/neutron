@@ -6743,6 +6743,12 @@ MS_DOWNLOADS = {   # id -> where it comes from. "ranges": byte spans that hold e
                         "sha256": "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3", "size": 4346120},
     "d3dcompiler-x86": {"url": "https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e0e3eb455f4d00f3b5946/dll/d3dcompiler_47_32.dll",
                         "sha256": "2ad0d4987fc4624566b190e747c9d95038443956ed816abfd1e2d389b5ec0851", "size": 3657992},
+    # MFC 4.2 (mfc42.dll, mfc42u.dll; 32-bit only): every Windows ships it in SysWOW64, Wine has no build of it, and
+    # programs built with Visual C++ 6 load it (Construct Classic's ID3.csx plugin: "Error loading ... (126)", 12-07).
+    # Microsoft's Visual C++ 6.0 SP4 redistributable, the file winetricks' vcrun6/mfc42 verbs use (same sha256):
+    # an IExpress package around vcredist.exe, which is one around the DLLs (6.00.8665.0).
+    "vc6redist": {"url": "https://download.microsoft.com/download/vc60pro/Update/2/W9XNT4/EN-US/VC6RedistSetup_deu.exe",
+                  "sha256": "c2eb91d9c4448d50e46a32fecbcc3b418706d002beab9b5f4981de552098cee7", "size": 1837888},
     # GDI+ 6.1.7601.17514 exists only inside Windows 7 SP1 (947 MB). Both architectures are in the
     # x64 package, and the cabinet's header plus the two LZX folders up to the gdiplus entries are
     # ~107 MB, so fetch just those spans into a sparse file; the full download is the fallback.
@@ -6787,6 +6793,8 @@ MS_FILES = {
     "ucrt/x86/ucrtbase.dll": ("ucrt-x86", ["a10", "ucrtbase.dll"], "66a93e40dd6721ded8a32d407d2c5fc291edaf74485ccbc848b6804efebd6dba", "syswow64", "ucrtbase.dll"),
     "d3dcompiler/x64/d3dcompiler_47.dll": ("d3dcompiler-x64", [], MS_DOWNLOADS["d3dcompiler-x64"]["sha256"], "system32", "d3dcompiler_47.dll"),
     "d3dcompiler/x86/d3dcompiler_47.dll": ("d3dcompiler-x86", [], MS_DOWNLOADS["d3dcompiler-x86"]["sha256"], "syswow64", "d3dcompiler_47.dll"),
+    "mfc42/x86/mfc42.dll": ("vc6redist", ["vcredist.exe", "mfc42.dll"], "ec63a85030c60716acdcf060abfaa95a6a3528631622fa60e7d17fbea2f751f9", "syswow64", "mfc42.dll"),
+    "mfc42/x86/mfc42u.dll": ("vc6redist", ["vcredist.exe", "mfc42u.dll"], "5b3b68bb88be968a0c7c24887b437fac6d9081671b8d8376482168383ca30b8b", "syswow64", "mfc42u.dll"),
     "gdiplus/x64/gdiplus.dll": ("win7sp1-x64", ["amd64_" + _GDIPLUS + "2b24536c71ed437a/gdiplus.dll"], "980ea189929d95eb36e35980fff0c81f7b78de9422771fde8f4ac7a779f5bd89", "system32", "gdiplus.dll"),
     "gdiplus/x86/gdiplus.dll": ("win7sp1-x64", ["x86_" + _GDIPLUS + "72d18a4386696c80/gdiplus.dll"], "c07a936009fb275d56dc451c7d05b5f5a3f4dcd985c7f02dee57d674034c602b", "syswow64", "gdiplus.dll"),
     **{f"corefonts/{m.lower()}": (f"corefonts-{d}", [m], s, "Fonts", m.lower()) for d, m, s in (
@@ -6821,6 +6829,19 @@ MS_FILES = {
         ("verdan32", "Verdanaz.TTF", "698e220f48f4a40e77af7eb34958c8fd02f1e18c3ba3f365d93bfa2ed4474c80"),
         ("webdin32", "Webdings.TTF", "10d099c88521b1b9e380b7690cbe47b54bb19396ca515358cfdc15ac249e2f5d"))},
 }
+# Files a program's own installer often brings too, in its own build (VC6-era setups copy mfc42.dll into the system
+# folder): provision puts ours in place only where the file is missing (or is a Wine builtin), never over another
+# build, and doctor counts any build there. No DLL override: Wine has no mfc42 of its own.
+MS_IF_MISSING = frozenset(("mfc42/x86/mfc42.dll", "mfc42/x86/mfc42u.dll"))
+# NEUTRON_MFC42=0: no MFC 4.2 -- not downloaded, not put in a prefix, not checked by doctor.
+MFC42_KEYS = frozenset(k for k in MS_FILES if k.startswith("mfc42/"))
+
+
+def ms_skipped():
+    """The MS_FILES keys switched off in this environment."""
+    return MFC42_KEYS if os.environ.get("NEUTRON_MFC42") == "0" else frozenset()
+
+
 # DLL overrides for the Microsoft files (HKCU\Software\Wine\DllOverrides). msvcp140_2 and
 # vcruntime140_1 are deliberately absent: the validated prefixes run Wine's own builds of those two,
 # and the ucrtbase shim forwards __CxxFrameHandler4 to Wine's vcruntime140_1.
@@ -6891,7 +6912,8 @@ def ms_fetch(as_json=True, only=None):
     Returns {"ok", "fetched", "present", "failed": {download: reason}}."""
     import tempfile
     os.makedirs(os.path.join(MICROSOFT_DIR, "files"), exist_ok=True)
-    want = {k: v for k, v in MS_FILES.items() if only is None or k in only}
+    skip = ms_skipped()
+    want = {k: v for k, v in MS_FILES.items() if (only is None or k in only) and k not in skip}
     missing = {k: v for k, v in want.items() if not _ms_have(v[2])}
     res = {"ok": True, "fetched": [], "present": sorted(set(want) - set(missing)), "failed": {}}
     if missing and not have("cabextract"):
@@ -7109,13 +7131,17 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             done["installers"][k] = _run_ms_installer(wine, prefix, k)
     vc14_left = vc14_missing(prefix)
 
-    # 3. Every file with a prefix destination: copy when missing or different.
+    # 3. Every file with a prefix destination: copy when missing or different (MS_IF_MISSING: only when missing).
     fonts_copied = False
+    skip = ms_skipped()
     for k, (_dl, _m, sha, pdir, name) in MS_FILES.items():
-        if not pdir:
+        if not pdir or k in skip:
             continue
         dst = os.path.join(win, pdir, name)
         if _sha256_file(dst) == sha:
+            continue
+        if k in MS_IF_MISSING and os.path.isfile(dst) and not _is_wine_builtin(dst):
+            done.setdefault("kept_existing", []).append(f"{pdir}/{name}")
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(_ms_cached(sha), dst)
@@ -11761,8 +11787,10 @@ def doctor_checks(prefix_arg=None):
             # Microsoft's components, by checksum: a same-named Wine builtin or a different build
             # would pass a presence test. Without them Adobe's installers and apps fail to start.
             _win = os.path.join(prefix, "drive_c", "windows")
-            _bad = [f"{d}/{n}" for (_dl, _m, sha, d, n) in MS_FILES.values()
-                    if d and _sha256_file(os.path.join(_win, d, n)) != sha]
+            _skip = ms_skipped()
+            _bad = [f"{d}/{n}" for k, (_dl, _m, sha, d, n) in MS_FILES.items()
+                    if d and k not in _skip and (_sha256_file(os.path.join(_win, d, n)) is None if k in MS_IF_MISSING
+                                                 else _sha256_file(os.path.join(_win, d, n)) != sha)]
             # The pinned files alone pass when Microsoft's VC++ installer never finished (Mud-Hut#3): check what only it
             # leaves too, MFC and its registration.
             _vc14 = vc14_missing(prefix)
