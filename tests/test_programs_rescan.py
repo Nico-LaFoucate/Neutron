@@ -59,7 +59,8 @@ class ProgramsRescan(unittest.TestCase):
         args = SimpleNamespace(json=True, install_prereqs=False, yes=False, from_dir=None, no_ntsync=True,
                                no_mudhut=True, no_collider=True, runtime_version=None, progress=False)
         out = io.StringIO()
-        with mock.patch.dict(os.environ, env or {}), \
+        # NEUTRON_POST_UPDATE=0: these fake prefixes have none of Microsoft's files (tests/test_post_update.py).
+        with mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0", **(env or {})}), \
              mock.patch.object(self.cli, "_setup_checks", return_value=([], [])), \
              mock.patch.object(self.cli, "prereq_plan", return_value={}), \
              mock.patch.object(self.cli, "_plan_with_ntsync", return_value={}), \

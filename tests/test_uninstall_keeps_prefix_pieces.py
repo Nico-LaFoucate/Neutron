@@ -159,6 +159,7 @@ class Setup(Base):
                 mock.patch.object(self.cli, "_link_on_path", lambda *_a: "ok"), \
                 mock.patch.object(self.cli, "_install_runtime", install_runtime), \
                 mock.patch.object(self.cli, "ms_fetch", lambda *_a, **_k: {"ok": True, "fetched": [], "present": []}), \
+                mock.patch.object(self.cli, "post_update_work", lambda **_k: None), \
                 mock.patch.object(self.cli.subprocess, "run", run):
             rc, text = self.call("--json", command, "--no-mudhut", "--no-collider", "--no-ntsync", *extra)
         return rc, json.loads(text.strip().splitlines()[-1]), runs

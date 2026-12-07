@@ -6864,18 +6864,22 @@ def _ms_have(sha):
     return os.path.isfile(p) and _sha256_file(p) == sha
 
 
-def _http_get(url, dest, as_json=True, ranges=None, size=None):
+def _http_get(url, dest, as_json=True, ranges=None, size=None, quick=None):
     """Download `url` to `dest`. With `ranges`, fetch only those byte spans into a sparse file of
-    `size` bytes and return False (without raising) if the server ignores Range requests."""
+    `size` bytes and return False (without raising) if the server ignores Range requests.
+    `quick`: {"timeout", "deadline"} for a single short try (see QUICK_DOWNLOAD)."""
     import urllib.request
     if not ranges:
-        _download(url, dest, as_json)
+        if quick:
+            _download(url, dest, as_json, timeout=quick["timeout"], deadline=quick["deadline"], retry=False)
+        else:
+            _download(url, dest, as_json)
         return True
     with open(dest, "wb") as out:
         for start, end in ranges:
             req = urllib.request.Request(url, headers={"User-Agent": "neutron-cli",
                                                        "Range": f"bytes={start}-{end - 1}"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=quick["timeout"] if quick else 60) as r:
                 if r.status != 206:
                     return False
                 out.seek(start)
@@ -6907,10 +6911,13 @@ def _cab_extract(container, members, workdir):
     return src
 
 
-def ms_fetch(as_json=True, only=None):
+def ms_fetch(as_json=True, only=None, quick=False):
     """Make sure every pinned Microsoft file (or those in `only`) is in MICROSOFT_DIR, verified.
+    quick=True: one short try per download (QUICK_DOWNLOAD), no partial-then-whole fallback wait.
     Returns {"ok", "fetched", "present", "failed": {download: reason}}."""
     import tempfile
+    qk = ({"quick": {"timeout": QUICK_DOWNLOAD["timeout"], "deadline": time.monotonic() + QUICK_DOWNLOAD["seconds"]}}
+          if quick else {})
     os.makedirs(os.path.join(MICROSOFT_DIR, "files"), exist_ok=True)
     skip = ms_skipped()
     want = {k: v for k, v in MS_FILES.items() if (only is None or k in only) and k not in skip}
@@ -6934,7 +6941,7 @@ def ms_fetch(as_json=True, only=None):
                         f"(~{sum(b - a for a, b in dl['ranges']) / (1 << 20):.0f} MiB of "
                         f"{dl['size'] / (1 << 20):.0f} MiB)")
                 try:
-                    whole = not _http_get(dl["url"], container, ranges=dl["ranges"], size=dl["size"])
+                    whole = not _http_get(dl["url"], container, ranges=dl["ranges"], size=dl["size"], **qk)
                     if not whole:
                         for k in keys:
                             _ms_take(container, MS_FILES[k], tmp)
@@ -6944,7 +6951,7 @@ def ms_fetch(as_json=True, only=None):
             if whole:
                 if not as_json:
                     log(f"downloading {os.path.basename(dl['url'])} ({dl['size'] / (1 << 20):.1f} MiB)")
-                _http_get(dl["url"], container, as_json)
+                _http_get(dl["url"], container, as_json, **qk)
                 got = _sha256_file(container)
                 if got != dl["sha256"]:
                     raise RuntimeError(f"checksum mismatch (expected {dl['sha256'][:16]}…, got {(got or '')[:16]}…)")
@@ -6955,7 +6962,8 @@ def ms_fetch(as_json=True, only=None):
         except Exception as e:
             res["ok"] = False
             res["failed"][dl_id] = str(e)
-            log(f"{dl_id}: {e}")
+            if not quick:                            # a quick caller says it in its own one line
+                log(f"{dl_id}: {e}")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return res
@@ -7171,6 +7179,186 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
                 "downloaded": fetched["fetched"]}
     return {"step": "microsoft", "ok": True, "overrides": len(overrides), **done,
             "downloaded": fetched["fetched"]}
+
+
+# --- A new CLI finishes the setup it adds (post-update work) -----------------------------------------------------
+# `neutron update` is run by the CLI the user HAS: it downloads the new CLI ("this run finishes with the old version")
+# and moves every prefix to the new runtime with the OLD provision code. So what a new CLI adds to provision -- a
+# Microsoft component (beta.48: MFC 4.2) -- never reached the prefixes updated by the release that brings it, and
+# beta.48's doctor then reported "microsoft-components 2 missing (mfc42, mfc42u)" for every one of them (r243, 12-07).
+# The new CLI completes it itself: the first time it runs a command that may do setup, it adds to each Neutron prefix
+# what its Microsoft step puts there and the prefix lacks, and records its version in POST_UPDATE_MARKER once every
+# prefix has it all. `update` and `setup` do it for every prefix; `launch` (and `programs launch`) only for the prefix
+# it launches, with a quick download (QUICK_DOWNLOAD) and a size cap, never stopping the launch; `prefix provision`
+# installs its own prefix in full and only checks the others. Read-only commands (prefix list/info, runtime list,
+# doctor, the --json status queries Collider runs) never do it.
+# NEUTRON_POST_UPDATE=0 switches the whole step off (no check, no copy, no marker); NEUTRON_MFC42=0 still leaves MFC 4.2
+# out (ms_skipped).
+POST_UPDATE_MARKER = os.path.join(NEUTRON_DATA_DIR, "post-update.json")
+# Before a launch, at most this much may be downloaded (VC6RedistSetup_deu.exe for MFC 4.2 is 1.8 MiB); a prefix
+# that needs more (its Microsoft step never ran) waits for `neutron update` or `neutron prefix provision`.
+POST_UPDATE_LAUNCH_MAX_DOWNLOAD = 8 << 20
+MS_DLLOVERRIDES_KEY = r"Software\Wine\DllOverrides"
+
+
+def post_update_switched_off():
+    return os.environ.get("NEUTRON_POST_UPDATE") == "0"
+
+
+def post_update_pending():
+    """True while this CLI version has not yet completed its post-update work for every prefix: the marker names
+    another version (an older CLI installed this one) or there is none."""
+    if post_update_switched_off():
+        return False
+    try:
+        with open(POST_UPDATE_MARKER) as f:
+            return json.load(f).get("cli") != CLI_VERSION
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def _post_update_mark_done():
+    os.makedirs(NEUTRON_DATA_DIR, exist_ok=True)
+    tmp = POST_UPDATE_MARKER + ".part"
+    with open(tmp, "w") as f:
+        json.dump({"cli": CLI_VERSION, "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, POST_UPDATE_MARKER)
+
+
+def ms_prefix_missing(prefix):
+    """What the Microsoft step puts in `prefix` that is not there: {"files": [MS_FILES keys], "overrides": [names]}.
+    A file is missing when its destination does not exist or is a Wine builtin (never Microsoft's); a file of another
+    build stays (provision replaces it, doctor names it: not this check's business). An override is missing when the
+    prefix's user.reg has no value of that name under DllOverrides (a value set to something else stays). Reads only
+    file headers and user.reg; starts nothing."""
+    win = os.path.join(prefix, "drive_c", "windows")
+    skip = ms_skipped()
+    files = [k for k, (_dl, _m, _sha, d, n) in MS_FILES.items()
+             if d and k not in skip and (not os.path.isfile(os.path.join(win, d, n))
+                                         or _is_wine_builtin(os.path.join(win, d, n)))]
+    have = _reg_section_values(os.path.join(prefix, "user.reg"), MS_DLLOVERRIDES_KEY)
+    have = None if have is None else {n.lower() for n in have}
+    overrides = [] if have is None else sorted(n for n in MS_OVERRIDES if n.lower() not in have)
+    return {"files": files, "overrides": overrides}
+
+
+def _ms_download_size(keys):
+    """Bytes to download for the MS_FILES `keys` not yet in the cache (a ranged download counts its spans)."""
+    need = {MS_FILES[k][0] for k in keys if not _ms_have(MS_FILES[k][2])}
+    return sum(sum(b - a for a, b in MS_DOWNLOADS[d]["ranges"]) if MS_DOWNLOADS[d].get("ranges")
+               else MS_DOWNLOADS[d]["size"] for d in need)
+
+
+def ms_complete_prefix(prefix, missing, wine=None, as_json=True, max_download=None):
+    """Add `missing` (ms_prefix_missing) to `prefix`: cached files first, a quick download of the rest, then the copies
+    (each written beside its destination and renamed into place), the fonts registered when a font was added, and the
+    missing DLL overrides. `wine` runs the registry writes (None: wine_for_prefix). Returns {"ok", "added": [names],
+    "overrides": [names], "reason"?: one line}."""
+    files, ovr = missing["files"], missing["overrides"]
+    out = {"ok": True, "added": [], "overrides": []}
+    reasons = []
+    if files:
+        size = _ms_download_size(files)
+        if max_download is not None and size > max_download:
+            reasons.append(f"needs {size / (1 << 20):.0f} MiB of downloads; `neutron update` adds them")
+        else:
+            got = ms_fetch(as_json, only=set(files), quick=True)
+            if not got["ok"]:
+                reasons.append("could not download " + ", ".join(
+                    (os.path.basename(MS_DOWNLOADS[d]["url"]) if d in MS_DOWNLOADS else d) + f" ({str(e)[:120]})"
+                    for d, e in sorted(got["failed"].items())) + "; the next launch or `neutron update` tries again")
+    win = os.path.join(prefix, "drive_c", "windows")
+    fonts = False
+    for k in files:
+        _dl, _m, sha, d, n = MS_FILES[k]
+        dst = os.path.join(win, d, n)
+        if not _ms_have(sha) or (os.path.isfile(dst) and not _is_wine_builtin(dst)):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = f"{dst}.neutron-{os.getpid()}"
+        shutil.copyfile(_ms_cached(sha), tmp)
+        os.replace(tmp, dst)
+        out["added"].append(f"{d}/{n}")
+        fonts = fonts or d == "Fonts"
+    left = [k for k in files if not any(a == f"{MS_FILES[k][3]}/{MS_FILES[k][4]}" for a in out["added"])]
+    if left and not reasons:
+        names = sorted({MS_FILES[k][4] for k in left})
+        reasons.append(f"{len(left)} file(s) not in the download cache ({', '.join(names[:5])}"
+                       f"{f', +{len(names) - 5} more' if len(names) > 5 else ''})")
+    if fonts or ovr:
+        if wine is None:
+            wine, why = wine_for_prefix(prefix)
+            if not wine:
+                reasons.append((why or {}).get("reason") or "no runtime for this prefix")
+        if wine:
+            if fonts:
+                register_prefix_fonts(wine, prefix)
+            if ovr:
+                if reg_import(wine, prefix, {"HKEY_CURRENT_USER\\" + MS_DLLOVERRIDES_KEY:
+                                             {n: MS_OVERRIDES[n] for n in ovr}}, tag="neutron-microsoft"):
+                    out["overrides"] = list(ovr)
+                else:
+                    reasons.append("DLL overrides not written: " + ", ".join(ovr))
+    if left or reasons or (ovr and not out["overrides"]):
+        out["ok"] = False
+        out["reason"] = "; ".join(reasons) or "incomplete"
+    return out
+
+
+def post_update_work(fix=(), wine=None, as_json=True, max_download=None):
+    """This CLI's post-update work (POST_UPDATE_MARKER), when it is pending: for each Neutron prefix (neutron_prefixes)
+    find what the Microsoft step puts there and the prefix lacks (ms_prefix_missing); add it to the prefixes in `fix`
+    (ms_complete_prefix; `wine` is the launch's runtime when `fix` is the launched prefix); write the marker only when
+    no prefix lacks anything afterwards. A prefix Mud Hut is installing into is left for later.
+    Returns None when nothing is pending (or NEUTRON_POST_UPDATE=0), else {"step": "prefix_components", "ok",
+    "completed": bool, "added": {prefix: [names]}, "failed": {prefix: reason}, "waiting": [prefixes]}."""
+    if not post_update_pending():
+        return None
+    fix = {os.path.realpath(p) for p in fix}
+    res = {"step": "prefix_components", "ok": True, "completed": False, "added": {}, "failed": {}, "waiting": []}
+    for p in neutron_prefixes():
+        if mudhut_busy(p):
+            res["waiting"].append(p)
+            continue
+        missing = ms_prefix_missing(p)
+        if not missing["files"] and not missing["overrides"]:
+            continue
+        if p not in fix:
+            res["waiting"].append(p)
+            continue
+        try:
+            r = ms_complete_prefix(p, missing, wine, as_json, max_download)
+        except Exception as e:                       # one prefix never stops the others
+            r = {"ok": False, "added": [], "overrides": [], "reason": f"{type(e).__name__}: {e}"}
+        if r["added"] or r["overrides"]:
+            res["added"][p] = r["added"] + [f"override {n}" for n in r["overrides"]]
+        if not r["ok"]:
+            res["ok"] = False
+            res["failed"][p] = r["reason"]
+    if res["ok"] and not res["waiting"]:
+        _post_update_mark_done()
+        res["completed"] = True
+    return res
+
+
+def post_update_before_launch(wine, prefix, as_json=True):
+    """The post-update work for the prefix being launched only (post_update_work): quick, capped, and never stopping
+    the launch -- whatever fails is one log line, and the next launch or `neutron update` tries again."""
+    try:
+        res = post_update_work(fix=[prefix], wine=wine, as_json=as_json,
+                               max_download=POST_UPDATE_LAUNCH_MAX_DOWNLOAD)
+    except Exception as e:
+        log(f"Microsoft components not checked ({type(e).__name__}: {e}); the app starts anyway")
+        return None
+    if res:
+        p = os.path.realpath(prefix)
+        if res["added"].get(p):
+            log("Microsoft components added for this version of Neutron: "
+                + ", ".join(os.path.basename(a) for a in res["added"][p]))
+        if p in res["failed"]:
+            log(f"Microsoft components not added ({res['failed'][p]}); the app starts without them")
+    return res
 
 
 # --- What stage_natives put into a prefix -------------------------------------------------------
@@ -7944,6 +8132,13 @@ def cmd_prefix_provision(args):
         _mv, _gv = _mono_gecko_versions(wine)
         deferred.insert(0, f"mono/gecko install (this runtime has no wine-mono-{_mv} / "
                            f"wine-gecko-{_gv} tree; without them wineboot prompts for Mono at launch)")
+
+    # This prefix has everything this CLI's Microsoft step puts there (above); when no other prefix lacks anything
+    # either, this CLI's post-update work is done (post_update_work; the others wait for their launch or an update).
+    try:
+        post_update_work(as_json=args.json)
+    except Exception as e:
+        log(f"post-update check skipped ({type(e).__name__}: {e})")
 
     emit({
         "ok": True,
@@ -8816,6 +9011,9 @@ def cmd_runtime_which(args):
 # (2026-10-13) failed setup on one HTTP 500 from GitHub for a font file; the second run passed.
 DOWNLOAD_RETRY_DELAYS = (2, 5, 10)
 DOWNLOAD_TIMEOUT = 60                        # per connect / per read, not for the whole file
+# A download that must not hold anything up (the post-update step before a launch, post_update_work): one try,
+# 10 s per connect / read, 30 s for the whole download.
+QUICK_DOWNLOAD = {"timeout": 10, "seconds": 30}
 
 
 class ShortDownload(OSError):
@@ -8839,19 +9037,20 @@ def _download_retryable(e):
                           http.client.IncompleteRead, socket.gaierror))
 
 
-def _download(src, dest, as_json):
+def _download(src, dest, as_json, timeout=None, deadline=None, retry=True):
     """Stream `src` (http(s)/file URL or local path) to `dest`. Shows a simple
     stderr progress line in human mode. Returns bytes written. A transient failure
     (see _download_retryable) is retried after each of DOWNLOAD_RETRY_DELAYS; the
-    last failure is raised."""
+    last failure is raised. `timeout` replaces DOWNLOAD_TIMEOUT, `deadline` (time.monotonic())
+    ends a download still running then, retry=False tries once: a quick download (QUICK_DOWNLOAD)."""
     if "://" not in src:                     # plain local path
         shutil.copyfile(src, dest)
         return os.path.getsize(dest)
     for attempt in range(len(DOWNLOAD_RETRY_DELAYS) + 1):
         try:
-            return _download_once(src, dest, as_json)
+            return _download_once(src, dest, as_json, timeout, deadline)
         except Exception as e:
-            if attempt == len(DOWNLOAD_RETRY_DELAYS) or not _download_retryable(e):
+            if not retry or attempt == len(DOWNLOAD_RETRY_DELAYS) or not _download_retryable(e):
                 raise
             wait = DOWNLOAD_RETRY_DELAYS[attempt]
             log(f"download failed ({e}); trying again in {wait} s "
@@ -8859,16 +9058,18 @@ def _download(src, dest, as_json):
             time.sleep(wait)
 
 
-def _download_once(src, dest, as_json):
+def _download_once(src, dest, as_json, timeout=None, deadline=None):
     import http.client
     import urllib.request
     req = urllib.request.Request(src, headers={"User-Agent": "neutron-cli"})
     done = 0
     last = -1
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r, open(dest, "wb") as out:
+        with urllib.request.urlopen(req, timeout=timeout or DOWNLOAD_TIMEOUT) as r, open(dest, "wb") as out:
             total = int(r.headers.get("Content-Length") or 0)
             for chunk in iter(lambda: r.read(1 << 20), b""):
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError(f"download stopped after {done} bytes: it took too long")
                 out.write(chunk)
                 done += len(chunk)
                 if not as_json and total:
@@ -9417,6 +9618,10 @@ def cmd_launch(args):
     # Best-effort; never blocks.
     for name in uxp_migrate_to_user_folder(prefix):
         log("UXP plugin %s moved to the per-user plugins folder (Adobe's plugin registry does not list it)" % name)
+
+    # The Microsoft components this CLI adds and an older CLI's `neutron update` did not put in this prefix (beta.48:
+    # MFC 4.2), the first launch after the update (post_update_before_launch). This prefix only, quick; never blocks.
+    post_update_before_launch(wine, prefix, args.json)
 
     # Photoshop's pen through WinTab (PS_WINTAB_LINE), also for a Photoshop installed after provisioning or started
     # by another app (Edit in Photoshop). Best-effort; never blocks.
@@ -15757,6 +15962,19 @@ def cmd_setup(args, updating=False):
                                       done=moved)
         if kept:
             steps.append(kept)
+    # What this CLI adds to a prefix and an older CLI's update did not put there (post_update_work), for every prefix.
+    # The Microsoft step above has filled the download cache, so this copies; a failure is this step's, the others stand.
+    try:
+        pu = post_update_work(fix=neutron_prefixes(), as_json=args.json)
+    except Exception as e:
+        pu = {"step": "prefix_components", "ok": False, "detail": f"{type(e).__name__}: {e}"}
+    if pu and (pu.get("added") or not pu["ok"] or pu.get("waiting")):
+        if "detail" not in pu:
+            pu["detail"] = "; ".join(
+                [f"{p}: {r}" for p, r in pu["failed"].items()]
+                + [f"added to {p}: {', '.join(os.path.basename(a) for a in a_)}" for p, a_ in pu["added"].items()]
+                + [f"{p}: later (Mud Hut is installing into it)" for p in pu["waiting"]])
+        steps.append(pu)
     inst["updated_at" if updating else "installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _save_installed(inst)
 
@@ -16077,6 +16295,7 @@ def cmd_uninstall(args):
              ("runtimes", "microsoft", "bin", "collider", "accc", "mudhut-tools", "logs", "icon-stamps",
               "prefs-check", "superseded-desktop-entries")]
     owned.append(NEUTRON_INSTALLED_JSON)
+    owned.append(POST_UPDATE_MARKER)
     owned.append(NEUTRON_PREFIXES_JSON)
     owned.append(os.path.join(CACHE_HOME, "neutron"))
     # Mud Hut's downloads (one folder per app version, several GB each), feed and tested-list
