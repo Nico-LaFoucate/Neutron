@@ -7956,10 +7956,15 @@ def cmd_prefix_provision(args):
     # suite in the application menu. See register_app_desktop_entries().
     # Programs already in the Start menu without a record get one first (record_start_menu_programs), so this step
     # makes their entries too, pinned as the apps' are.
+    # Programs an Adobe app brought along lose their records first, so this step removes their entries (#68).
+    hidden = hide_adobe_bundled_programs(prefix)
     rescanned, missing = record_start_menu_programs(prefix)
     desktop_entries = register_app_desktop_entries(prefix)
     steps.append(_programs_added_step([(prefix, f, None) for f in rescanned] + [(prefix, None, m) for m in missing],
-                                      {(prefix, e["program"]): e["file"] for e in desktop_entries["programs"]}))
+                                      {(prefix, e["program"]): e["file"] for e in desktop_entries["programs"]},
+                                      [(prefix, h) for h in hidden]))
+    if hidden:
+        log("menu entries removed for programs an Adobe app installed with it: " + ", ".join(h["name"] for h in hidden))
     if rescanned:
         log("menu entries added for programs already in the Start menu: " + ", ".join(f["name"] for f in rescanned))
     steps.append({"step": "desktop_entries", "ok": True,
@@ -13253,10 +13258,12 @@ def _programs_from_shortcuts(prefix, paths, taken=(), skipped=None):
     return out
 
 
-def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None):
+def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None, origin=None):
     """Record the programs these shortcuts start (_programs_from_shortcuts) in neutron-programs.json and return them.
     A reinstall or an update keeps the program's id, so its menu entry and dock pin stay. adobe=False leaves out
-    shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program).
+    shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program) and to the
+    programs an Adobe app brought along (adobe_bundled_dirs). `origin` goes in each record found (`programs install`
+    marks its own: hide_adobe_bundled_programs leaves those).
     new_only=True records only programs that have no record yet and leaves every record as it is: a shortcut already
     recorded, an exe and arguments already recorded (as recorded, or as its shortcut says now), and a desktop shortcut
     to an exe a record starts are that program. `skipped`: as for _programs_from_shortcuts."""
@@ -13266,9 +13273,15 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
         shortcuts = [s for s in shortcuts if (_win_path(prefix, s) or "").lower() not in have_sc]
     found = _programs_from_shortcuts(prefix, shortcuts, taken={p["id"] for p in progs}, skipped=skipped)
     if not adobe:
-        found = [f for f in found if not _ADOBE_PROGRAM_DIR.match(f["exe"].replace("\\", "/").lower())]
+        bundled = adobe_bundled_dirs(prefix)
+        found = [f for f in found if not _ADOBE_PROGRAM_DIR.match(f["exe"].replace("\\", "/").lower())
+                 and not _in_dirs(f["exe"], bundled)]
         if skipped:
-            skipped[:] = [m for m in skipped if not _ADOBE_PROGRAM_DIR.match(m["target"].replace("\\", "/").lower())]
+            skipped[:] = [m for m in skipped if not _ADOBE_PROGRAM_DIR.match(m["target"].replace("\\", "/").lower())
+                          and not _in_dirs(m["target"], bundled)]
+    if origin:
+        for f in found:
+            f["origin"] = origin
     by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
     if new_only:
         keys = set(by_key)
@@ -13296,6 +13309,171 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
 _ADOBE_PROGRAM_DIR = re.compile(r"^c:/program files( \(x86\))?/(common files/)?adobe/")
 
 
+# Programs an Adobe app brings along (Discussion #68, 2026-12-09: "Why did a load of Maxon software install without me
+# asking?"). After Effects' installer installs Maxon Cinema 4D: one of its packages (hdpim.db: AEFT ...AllTrial_maxon,
+# TargetFolderList [AdobeCommon]\Keyfiles\AfterEffects\26\CustomHook\win) puts Maxon's own installer, "Cinema 4D
+# Installer.exe", in a CustomHook folder and runs it; Maxon's installer then writes its own Uninstall entry (Publisher
+# Maxon, DisplayName "Maxon Cinema 4D 2026") and four Start-menu shortcuts. Windows lists them as Maxon's; Adobe's
+# records name only the installer it ran. His call (12-09): in an Adobe prefix, list only the programs the user
+# installs; what an Adobe app brings along gets no record, no menu entry and no Collider card, and its files stay
+# (After Effects uses Cinema 4D). The link, from Adobe's records to the installed program, uses only what each vendor
+# wrote: the hook installer's version resource (CompanyName, ProductName) is the Uninstall entry's Publisher and the
+# start of its DisplayName; the program is under that entry's InstallLocation. A program `programs install` added is
+# the user's ("origin") whatever it is. Kill switch NEUTRON_HIDE_ADOBE_BUNDLED=0.
+_HDPIM_DB = ("Program Files (x86)", "Common Files", "Adobe", "caps", "hdpim.db")
+_HDPIM_FOLDERS = {"[adobecommon]": r"C:\Program Files\Common Files\Adobe",
+                  "[adobeprogramfiles]": r"C:\Program Files\Adobe", "[programfiles]": r"C:\Program Files"}
+PROGRAM_ORIGIN_INSTALL = "programs install"
+
+
+def _adobe_hook_installers(prefix):
+    """The installers Adobe's installer ran while installing an app (Linux paths): the .exe files in, or named by, a
+    CustomHook target of a package in Adobe's install database (caps\\hdpim.db). [] when there is none."""
+    import sqlite3
+    import urllib.parse
+    db = os.path.join(prefix, "drive_c", *_HDPIM_DB)
+    if not os.path.isfile(db):
+        return []
+    try:
+        con = sqlite3.connect("file:%s?mode=ro&immutable=1" % urllib.parse.quote(db), uri=True)
+        try:
+            rows = con.execute("SELECT Value FROM package_installation_meta_info WHERE Key = 'TargetFolderList'"
+                               ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    out = []
+    for (value,) in rows:
+        for target in (value or "").split(","):
+            target = target.strip()
+            if "customhook" not in re.split(r"[\\/]+", target.lower()):
+                continue
+            m = re.match(r"^(\[[^\]]+\])(.*)$", target)
+            if m:
+                base = _HDPIM_FOLDERS.get(m.group(1).lower())
+                if not base:
+                    continue
+                target = base + m.group(2)
+            path = _prefix_unix_path(prefix, target)
+            if not path:
+                continue
+            if os.path.isdir(path):
+                out += [os.path.join(path, n) for n in sorted(_listdir(path)) if n.lower().endswith(".exe")]
+            elif path.lower().endswith(".exe") and os.path.isfile(path):
+                out.append(path)
+    return sorted(set(out))
+
+
+def _pe_version_strings(exe):
+    """{CompanyName, ProductName, ...} from an exe's version resource (StringFileInfo), reading only its headers and
+    resource section; {} when there is none."""
+    def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+    def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+    try:
+        with open(exe, "rb") as f:
+            h = f.read(4096)
+            pe = u32(h, 0x3c)
+            if h[pe:pe + 4] != b"PE\0\0":
+                return {}
+            nsec, optsz, opt = u16(h, pe + 6), u16(h, pe + 20), pe + 24
+            res_rva = u32(h, opt + (112 if u16(h, opt) == 0x20b else 96) + 2 * 8)
+            for i in range(nsec):
+                sh = opt + optsz + i * 40
+                va, vs, rawsz, raw = u32(h, sh + 12), u32(h, sh + 8), u32(h, sh + 16), u32(h, sh + 20)
+                if res_rva and va <= res_rva < va + max(vs, rawsz):
+                    f.seek(raw)
+                    d = f.read(min(rawsz, 64 << 20))
+                    break
+            else:
+                return {}
+    except (OSError, struct.error):
+        return {}
+    start = d.find("VS_VERSION_INFO".encode("utf-16-le"))
+    if start < 0:
+        return {}
+    blk = d[start - 6:start - 6 + u16(d, start - 6)]
+    out = {}
+    # Each String is {wLength, wValueLength (in WCHARs), wType=1, szKey, padding to 32 bits, Value}.
+    for key in ("CompanyName", "ProductName", "ProductVersion", "FileDescription"):
+        k = (key + "\0").encode("utf-16-le")
+        i = blk.find(k)
+        while i >= 6 and (i % 2 or u16(blk, i - 2) != 1):
+            i = blk.find(k, i + 1)
+        if i < 6:
+            continue
+        n = u16(blk, i - 4)
+        v = (i + len(k) + 3) & ~3
+        out[key] = blk[v:v + 2 * n].decode("utf-16-le", "replace").split("\0")[0].strip()
+    return out
+
+
+def _uninstall_entries(prefix):
+    """Every Uninstall entry in the prefix (HKLM, its 32-bit view, HKCU) as {key, DisplayName, Publisher,
+    InstallLocation, UninstallString}, read from the registry files on disk."""
+    out = []
+    for reg in ("system.reg", "user.reg"):
+        try:
+            with open(os.path.join(prefix, reg), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in re.finditer(r"^\[Software\\\\(?:Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall"
+                             r"\\\\([^\]]+)\][^\n]*\n(.*?)(?=^\[|\Z)", text, re.S | re.M):
+            vals = {_reg_unescape(n): _reg_unescape(v)
+                    for n, v in re.findall(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"', m.group(2), re.M)}
+            out.append({"key": _reg_unescape(m.group(1)), **{k: vals.get(k, "") for k in (
+                "DisplayName", "Publisher", "InstallLocation", "UninstallString")}})
+    return out
+
+
+def adobe_bundled_dirs(prefix):
+    """The folders (C:\\ paths, lowercased, "/" separated, ending in "/") of the programs Adobe's installer installed
+    with its apps: the InstallLocation of each Uninstall entry whose Publisher is a hook installer's CompanyName and whose
+    DisplayName starts with its ProductName (_adobe_hook_installers). [] with NEUTRON_HIDE_ADOBE_BUNDLED=0."""
+    if os.environ.get("NEUTRON_HIDE_ADOBE_BUNDLED") == "0":
+        return []
+    makers = set()
+    for exe in _adobe_hook_installers(prefix):
+        vs = _pe_version_strings(exe)
+        company, product = vs.get("CompanyName", "").lower(), vs.get("ProductName", "").lower()
+        if company and product:
+            makers.add((company, product))
+    if not makers:
+        return []
+    out = set()
+    for e in _uninstall_entries(prefix):
+        name, publisher = e["DisplayName"].strip().lower(), e["Publisher"].strip().lower()
+        if not any(publisher == c and (name == p or name.startswith(p + " ")) for c, p in makers):
+            continue
+        loc = e["InstallLocation"].strip().strip('"')
+        if not loc:
+            un = _win_split_args(e["UninstallString"])
+            loc = re.sub(r"[\\/][^\\/]*$", "", un[0]) if un else ""
+        loc = loc.replace("\\", "/").rstrip("/").lower()
+        if re.match(r"^c:/[^/]", loc):
+            out.add(loc + "/")
+    return sorted(out)
+
+
+def _in_dirs(winpath, dirs):
+    return any((winpath or "").replace("\\", "/").lower().startswith(d) for d in dirs)
+
+
+def hide_adobe_bundled_programs(prefix):
+    """Forget the records of programs an Adobe app brought along (adobe_bundled_dirs) that `programs install` did not
+    add, and return them. Their menu entries go with the next register_program_desktop_entries; their files stay."""
+    dirs = adobe_bundled_dirs(prefix)
+    if not dirs:
+        return []
+    progs = _load_programs(prefix)
+    gone = [p for p in progs if p.get("origin") != PROGRAM_ORIGIN_INSTALL and _in_dirs(p["exe"], dirs)]
+    if gone:
+        _save_programs(prefix, [p for p in progs if p not in gone])
+        _write_appenv_conf_quietly(prefix)
+    return gone
+
+
 # A program already in a prefix's Start menu with no record has no menu entry: installed by another program before
 # 1.0.0-beta.44 watched launches for that (VEGAS Pro from Boris FX Hub), or while the watch was off. `prefix provision`
 # and `neutron update` record those (his call 2026-11-27), so nobody has to reinstall a program for its entry. Windows'
@@ -13304,7 +13482,8 @@ _ADOBE_PROGRAM_DIR = re.compile(r"^c:/program files( \(x86\))?/(common files/)?a
 # its own: the launch watch (NEUTRON_PROGRAM_SCHEME_WATCH) is a separate path, and each needs an arm without the other.
 def record_start_menu_programs(prefix):
     """Record every program the prefix's Start menus (all users, each user) and desktops start that has no record yet,
-    Adobe's folders left out, records already there left as they are. Returns (added, skipped): the new records, and
+    Adobe's folders and the programs an Adobe app brought along (adobe_bundled_dirs) left out, records already there
+    left as they are. Returns (added, skipped): the new records, and
     {shortcut, name, target} for shortcuts naming a program that is not there. ([], []) with NEUTRON_PROGRAMS_RESCAN=0."""
     if os.environ.get("NEUTRON_PROGRAMS_RESCAN") == "0":
         return [], []
@@ -13313,13 +13492,15 @@ def record_start_menu_programs(prefix):
     return added, skipped
 
 
-def _programs_added_step(added, entries):
+def _programs_added_step(added, entries, hidden=()):
     """The `programs_added` step of provision and update. `added`: [(prefix, record)], `entries`: {(prefix, id): entry
-    file}; skipped shortcuts ride along as added's (prefix, None, skipped) rows."""
+    file}; skipped shortcuts ride along as added's (prefix, None, skipped) rows. `hidden`: [(prefix, record)] of the
+    programs an Adobe app brought along whose records and entries went (hide_adobe_bundled_programs)."""
     progs = [{"prefix": pfx, "program": f["id"], "name": f["name"], "shortcut": f["shortcut"],
               "entry": entries.get((pfx, f["id"]))} for pfx, f, _m in added if f]
     missing = [{"prefix": pfx, **m} for pfx, f, m in added if not f]
-    step = {"step": "programs_added", "ok": True, "programs": progs, "skipped": missing}
+    step = {"step": "programs_added", "ok": True, "programs": progs, "skipped": missing,
+            "hidden": [{"prefix": pfx, "program": h["id"], "name": h["name"], "exe": h["exe"]} for pfx, h in hidden]}
     if os.environ.get("NEUTRON_PROGRAMS_RESCAN") == "0":
         step.update(off=True, detail="NEUTRON_PROGRAMS_RESCAN=0: Start menus not looked at")
         return step
@@ -13328,6 +13509,9 @@ def _programs_added_step(added, entries):
     if missing:
         detail += "; not added, the program a shortcut starts is not there: " + ", ".join(
             "%s (%s)" % (m["name"], m["target"]) for m in missing)
+    if hidden:
+        detail += "; menu entries removed for programs an Adobe app installed with it (their files stay): " + ", ".join(
+            h["name"] for _pfx, h in hidden)
     step["detail"] = detail
     return step
 
@@ -13343,18 +13527,20 @@ def _record_start_menu_programs_everywhere():
     """`neutron update`: record_start_menu_programs for every Neutron prefix, and their menu entries, pinned to the
     runtime each prefix is on (a prefix update then moves gets them re-pinned by its provision). A prefix with no
     installed runtime for its stamp is left for its next provision."""
-    added, entries, later = [], {}, []
+    added, entries, later, hidden = [], {}, [], []
     for pfx in neutron_prefixes():
         pin = _prefix_runtime_version(pfx)
         if not pin:
             later.append(pfx)
             continue
+        gone = hide_adobe_bundled_programs(pfx)
+        hidden += [(pfx, h) for h in gone]
         new, missing = record_start_menu_programs(pfx)
         added += [(pfx, f, None) for f in new] + [(pfx, None, m) for m in missing]
-        if new:
+        if new or gone:
             for e in register_program_desktop_entries(pfx, pin):
                 entries[(pfx, e["program"])] = e["file"]
-    step = _programs_added_step(added, entries)
+    step = _programs_added_step(added, entries, hidden)
     if later:
         step["not_looked_at"] = later
     return step
@@ -14058,7 +14244,8 @@ def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_e
     At the same moments it records the programs this program INSTALLED while it ran: a Start-menu shortcut written
     since the watch started is a program, as one `programs install` finds after an installer (VEGAS Pro installed from
     Boris FX Hub, lab 2026-11-17: no menu entry and no record, because only `programs install` looked). Shortcuts to
-    Adobe's folders are left out (Mud Hut installing an app meanwhile). Then the program entries are re-made."""
+    Adobe's folders, and to the programs an Adobe app brought along, are left out (Mud Hut installing an app meanwhile:
+    After Effects brings Maxon Cinema 4D). Then the program entries are re-made."""
     regs = [os.path.join(prefix, n) for n in ("user.reg", "system.reg")]
     shortcuts = _shortcut_state(prefix)
 
@@ -14585,7 +14772,7 @@ def cmd_programs_install(args):
     # started any other way does (write_appenv_conf). Best-effort, as at launch.
     _write_appenv_conf_quietly(prefix)
     r = _run_installer(args, prefix, path, wine, kind="program")
-    found = _record_programs(prefix, _changed_shortcuts(prefix, before))
+    found = _record_programs(prefix, _changed_shortcuts(prefix, before), origin=PROGRAM_ORIGIN_INSTALL)
     # The menu entries read the URL schemes and file types the installer registered from system.reg/user.reg, which
     # the wine session may not have written yet (it stays up while the program the installer started, or a helper it
     # set up, runs).
