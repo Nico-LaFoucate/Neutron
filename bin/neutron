@@ -7342,6 +7342,77 @@ def post_update_work(fix=(), wine=None, as_json=True, max_download=None):
     return res
 
 
+# --- GStreamer's plugin list, before an app starts (GitHub Neutron#67, 2026-12-09) ---------------------------------
+# Wine plays video and audio (Media Foundation, DirectShow) through the host's GStreamer, whose list of plugins is a
+# per-user cache: ~/.cache/gstreamer-1.0/registry.<arch>.bin. Whenever that list is missing or out of date (a plugin
+# was added, removed or updated by a system update, or another GStreamer build rewrote the shared file), the first
+# GStreamer use in a process rebuilds it. Inside a Wine process that rebuild loads EVERY host plugin into the app
+# itself (Lightroom.exe mapped ~300 plugins: the gst-plugin-scanner helper is not used there), and that session's
+# media never starts: Lightroom Classic's What's New cards showed a spinner forever and no video played. The next
+# launch found the list current and all videos played; that is why "provision, then launch again" looked like the fix
+# on the reporter's machine (lab i67b: list removed -> none play, n=3; list current -> all play, n=2; provision and
+# update do not touch the list at all).
+# On Windows there is no such step: the codecs are registered when they are installed, never discovered by the app
+# on first use. So the launch brings the list up to date in a short helper process of its own, with the app's
+# environment (same plugin paths, same cache file), before the app starts: a stat of each plugin when nothing changed,
+# a full rebuild (a few seconds, through GStreamer's own scanner) when something did. The app then finds the list
+# current and loads only the plugins it uses.
+# NOT covered: 32-bit Wine processes use registry.i686.bin, which a 64-bit helper cannot refresh; a list that goes
+# stale WHILE an app runs (the next launch fixes it). Kill switch: NEUTRON_GST_REGISTRY_REFRESH=0.
+GST_REGISTRY_REFRESH_TIMEOUT = 120
+_GST_REFRESH_CODE = (
+    "import ctypes, sys\n"
+    "try:\n"
+    "    g = ctypes.CDLL('libgstreamer-1.0.so.0')\n"
+    "except OSError:\n"
+    "    sys.exit(3)\n"
+    "g.gst_init_check.restype = ctypes.c_int\n"
+    "g.gst_init_check.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]\n"
+    "sys.exit(0 if g.gst_init_check(None, None, None) else 4)\n")
+
+
+def _gst_registry_file(env):
+    """The 64-bit registry file GStreamer reads with this environment (gst_registry: GST_REGISTRY_1_0, GST_REGISTRY,
+    else <XDG cache home>/gstreamer-1.0/registry.x86_64.bin)."""
+    for k in ("GST_REGISTRY_1_0", "GST_REGISTRY"):
+        if env.get(k):
+            return env[k]
+    cache = env.get("XDG_CACHE_HOME") or os.path.join(env.get("HOME") or HOME, ".cache")
+    return os.path.join(cache, "gstreamer-1.0", "registry.x86_64.bin")
+
+
+def gst_registry_refresh(env, timeout=GST_REGISTRY_REFRESH_TIMEOUT, python=None):
+    """Bring the host GStreamer registry up to date in a helper process with the app's environment `env` (see the
+    comment above). Returns {"status": "ok" | "off" | "no gstreamer" | "init failed" | "timeout" | "failed",
+    "rebuilt": bool (the registry file was written), "seconds": float}. Never raises."""
+    if env.get("NEUTRON_GST_REGISTRY_REFRESH") == "0":
+        return {"status": "off", "rebuilt": False, "seconds": 0.0}
+    reg = _gst_registry_file(env)
+
+    def stamp():
+        try:
+            st = os.stat(reg)
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+    before = stamp()
+    # LD_PRELOAD is the app's (a debugging shim must not land in the helper); everything GStreamer reads stays.
+    henv = {k: v for k, v in env.items() if k != "LD_PRELOAD"}
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run([python or sys.executable, "-I", "-c", _GST_REFRESH_CODE], env=henv,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout)
+        status = {0: "ok", 3: "no gstreamer", 4: "init failed"}.get(r.returncode, "failed")
+    except subprocess.TimeoutExpired:
+        status = "timeout"
+    except Exception:                       # never stops a launch, whatever the helper does
+        status = "failed"
+    after = stamp()
+    return {"status": status, "rebuilt": after is not None and after != before,
+            "seconds": round(time.monotonic() - t0, 1)}
+
+
 def post_update_before_launch(wine, prefix, as_json=True):
     """The post-update work for the prefix being launched only (post_update_work): quick, capped, and never stopping
     the launch -- whatever fails is one log line, and the next launch or `neutron update` tries again."""
@@ -9803,6 +9874,14 @@ def cmd_launch(args):
             # Never let logging break a launch. Fall back to the old behaviour.
             log(f"app log unavailable ({e}); output discarded")
             log_path, log_fh = None, None
+    # The GStreamer plugin list (registry) brought up to date OUTSIDE the app (gst_registry_refresh, Neutron#67).
+    # Best-effort and capped; never blocks the launch.
+    _gst = gst_registry_refresh(env)
+    if _gst.get("rebuilt"):
+        log("GStreamer's plugin list was out of date; updated it before %s starts (%.1f s)"
+            % (profile["name"], _gst["seconds"]))
+    elif _gst["status"] not in ("ok", "off"):
+        log("GStreamer's plugin list not checked (%s); the app starts anyway" % _gst["status"])
     try:
         # Detach so Collider supervises via PID, not via this process.
         proc = subprocess.Popen(
