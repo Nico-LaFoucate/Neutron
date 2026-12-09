@@ -7316,11 +7316,24 @@ def post_update_work(fix=(), wine=None, as_json=True, max_download=None):
     if not post_update_pending():
         return None
     fix = {os.path.realpath(p) for p in fix}
-    res = {"step": "prefix_components", "ok": True, "completed": False, "added": {}, "failed": {}, "waiting": []}
+    res = {"step": "prefix_components", "ok": True, "completed": False, "added": {}, "failed": {}, "waiting": [],
+           "hidden": {}}
     for p in neutron_prefixes():
         if mudhut_busy(p):
             res["waiting"].append(p)
             continue
+        # 1.0.0-beta.49 (Discussion #68): the programs an Adobe app brought along lose their records and menu
+        # entries. An update from an older CLI runs that CLI's code, which keeps them, so this CLI does it here, for
+        # every prefix: it reads files and starts nothing. Their files stay.
+        try:
+            gone = hide_adobe_bundled_programs(p)
+            if gone:
+                pin = _prefix_runtime_version(p)
+                if pin:
+                    register_program_desktop_entries(p, pin)
+                res["hidden"][p] = [h["name"] for h in gone]
+        except Exception as e:                       # never stops the rest of the post-update work
+            log(f"bundled programs not looked at in {p} ({type(e).__name__}: {e})")
         missing = ms_prefix_missing(p)
         if not missing["files"] and not missing["overrides"]:
             continue
@@ -7424,6 +7437,9 @@ def post_update_before_launch(wine, prefix, as_json=True):
         return None
     if res:
         p = os.path.realpath(prefix)
+        for q, names in (res.get("hidden") or {}).items():
+            log(f"menu entries removed for programs an Adobe app installed with it ({q}; their files stay): "
+                + ", ".join(names))
         if res["added"].get(p):
             log("Microsoft components added for this version of Neutron: "
                 + ", ".join(os.path.basename(a) for a in res["added"][p]))

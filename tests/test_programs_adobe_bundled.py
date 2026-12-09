@@ -199,6 +199,32 @@ class AdobeBundledPrograms(unittest.TestCase):
         self.assertEqual((step["programs"], step["hidden"]), ([], []))
         self.assertEqual(self.ids(), ["mister-horse-product-manager"])
 
+    def test_an_older_clis_update_leaves_them_and_the_first_launch_removes_them(self):
+        """b49 clean room, 12-09: beta.48 runs the whole update to beta.49, so its programs step keeps the entries;
+        beta.49's post-update work (the first launch, or its own update) removes them, files untouched."""
+        self.after_effects_with_cinema_4d()
+        self.mister_horse()
+        self.beta44_rescan_made_entries()
+        files = self.c4d_files()
+        os.makedirs(os.path.dirname(self.cli.POST_UPDATE_MARKER), exist_ok=True)
+        with open(self.cli.POST_UPDATE_MARKER, "w") as f:               # beta.48's update finished its own work
+            f.write('{"cli": "1.0.0-beta.48"}')
+        with mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": ""}), \
+             mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.prefix]), \
+             mock.patch.object(self.cli, "mudhut_busy", return_value=False), \
+             mock.patch.object(self.cli, "ms_prefix_missing", return_value={"files": [], "overrides": []}), \
+             mock.patch.object(self.cli, "_prefix_runtime_version", return_value="11.10-231"), \
+             mock.patch.object(self.cli, "resolve_wine", return_value=(tr.RT, True)), \
+             mock.patch.object(self.cli, "_prefix_procs", return_value=[]), \
+             mock.patch.object(self.cli, "refresh_desktop_caches", return_value={}):
+            res = self.cli.post_update_before_launch(tr.RT, self.prefix)
+            self.assertEqual(sorted(res["hidden"][self.prefix]), sorted(C4D))
+            self.assertTrue(res["completed"])
+            self.assertIsNone(self.cli.post_update_work())             # done: the next launch does nothing
+        self.assertEqual(self.ids(), ["mister-horse-product-manager"])
+        self.assertEqual(self.entries(), ["neutron-program-mister-horse-product-manager-adobe2026.desktop"])
+        self.assertEqual(self.c4d_files(), files)
+
     def test_provision_order(self):
         import inspect
         src = inspect.getsource(self.cli.cmd_prefix_provision)
