@@ -26,6 +26,28 @@ HOME = os.path.expanduser("~")
 USER = os.path.basename(HOME)
 
 
+def _xdg_dir(var, *default):
+    """$var when it holds an absolute path, else HOME/<default>. The XDG Base Directory rule the
+    CLI follows: unset, empty or relative means the default (bin/neutron's _xdg_dir)."""
+    value = os.environ.get(var, "")
+    return value if os.path.isabs(value) else os.path.join(HOME, *default)
+
+
+DATA_HOME = _xdg_dir("XDG_DATA_HOME", ".local", "share")
+CONFIG_HOME = _xdg_dir("XDG_CONFIG_HOME", ".config")
+
+
+def collider_config_dir():
+    """Collider's settings folder, as the CLI resolves it. The old hardcoded ~/.config/collider
+    stays in use while it exists and the XDG one does not, so a non-default XDG_CONFIG_HOME does
+    not hide settings made before it was supported (bin/neutron's collider_config_dir)."""
+    current = os.path.join(CONFIG_HOME, "collider")
+    legacy = os.path.join(HOME, ".config", "collider")
+    if legacy != current and not os.path.exists(current) and os.path.isdir(legacy):
+        return legacy
+    return current
+
+
 def norm(s):
     """Normalise machine-specific text so two machines diff cleanly."""
     if not isinstance(s, str):
@@ -94,7 +116,7 @@ def active_runtime():
 
 def runtime():
     section("RUNTIME")
-    base = os.path.join(HOME, ".local/share/neutron/runtimes")
+    base = os.path.join(DATA_HOME, "neutron", "runtimes")
     rts = sorted(os.listdir(base)) if os.path.isdir(base) else []
     # Only detail the ACTIVE runtime. A dev box accumulates dozens; a tester has one, so listing
     # them all would bury the real differences under 40 spurious diff lines.
@@ -281,7 +303,7 @@ def main():
     p = a.prefix
     if not p:
         try:
-            cfg = json.load(open(os.path.join(HOME, ".config/collider/config.json")))
+            cfg = json.load(open(os.path.join(collider_config_dir(), "config.json")))
             p = cfg.get("selected_prefix")
         except Exception:
             p = None
