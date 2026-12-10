@@ -16153,9 +16153,14 @@ def cmd_setup(args, updating=False):
             log(f"{name}: {e}")
 
     def do_cli():
+        kept = {}
         if updating and not src and not os.path.isdir(os.path.join(NEUTRON_REPO, ".git")):
             latest = _gh_latest("neutron")["version"]
-            if latest and latest != CLI_VERSION:
+            if latest and _release_version_key(latest) < _release_version_key(CLI_VERSION):
+                # A published pre-release (1.0.0-beta.49 while Latest is beta.48): update used to take it BACK
+                # to Latest (r246rel clean room N, 12-09). Never a downgrade: kept, and the step says so.
+                kept = {"note": f"kept: newer than the latest release ({latest})"}
+            elif latest and latest != CLI_VERSION:
                 dest = os.path.join(NEUTRON_BIN_DIR, "neutron")
                 _fetch_piece("cli", dest, args.json)
                 inst["cli"] = latest
@@ -16168,7 +16173,7 @@ def cmd_setup(args, updating=False):
         else:
             path, ver = _install_cli(args.json)
         inst["cli"] = CLI_VERSION
-        return {"version": ver, "path": path, "link": _link_on_path("neutron", path)}
+        return {"version": ver, "path": path, "link": _link_on_path("neutron", path), **kept}
 
     def do_runtime():
         ver, status = _install_runtime(args, src, getattr(args, "runtime_version", None))
@@ -16309,15 +16314,28 @@ def setup_rerun_hint(updating):
             "error.")
 
 
+def _release_version_key(version):
+    """Sort key for CLI / Mud Hut / Collider versions (semver): 1.0.0-beta.9 < 1.0.0-beta.48 < 1.0.0-rc.1 < 1.0.0;
+    a pre-release sorts before its release, numeric parts compare as numbers."""
+    main, _, pre = (version or "").strip().lstrip("v").partition("-")
+    nums = tuple(int(x) for x in re.findall(r"\d+", main))
+    ids = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in pre.split(".")) if pre else ()
+    return (nums, not pre, ids)
+
+
 def _runtime_version_key(version):
     """Sort key for runtime versions: 11.10-231 < 11.10-231.2 < 11.10-232 (233b counts as 233)."""
     return [int(x) for x in re.findall(r"\d+", version or "")]
 
 
+_GH_RELEASE_CHECK_FAILED = {}   # version -> why _gh_runtime_release_exists could not tell (for update's message)
+
+
 @functools.lru_cache(maxsize=None)
 def _gh_runtime_release_exists(version):
     """True when neutron-wine has a release (or pre-release) v<version> on GitHub, False when GitHub answers
-    404, None when it cannot tell (offline, rate limit). One request, no retries: a guess costs nothing here."""
+    404, None when it cannot tell (offline, rate limit; the reason goes in _GH_RELEASE_CHECK_FAILED). One
+    request, no retries: when GitHub cannot tell, update leaves the prefix and says so (_left_on_test_build)."""
     import urllib.error, urllib.request
     req = urllib.request.Request(f"https://api.github.com/repos/{NEUTRON_WINE_REPO}/releases/tags/v{version}",
                                  headers={"User-Agent": "neutron-cli", "Accept": "application/vnd.github+json"})
@@ -16325,9 +16343,14 @@ def _gh_runtime_release_exists(version):
         with urllib.request.urlopen(req, timeout=15):
             return True
     except urllib.error.HTTPError as e:
-        return False if e.code == 404 else None
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+        if e.code == 404:
+            return False
+        _GH_RELEASE_CHECK_FAILED[version] = (
+            "GitHub's limit on requests from this network is used up for now" if _gh_rate_limited(e)
+            else f"GitHub answered {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        _GH_RELEASE_CHECK_FAILED[version] = f"could not reach GitHub ({getattr(e, 'reason', None) or e})"
+    return None
 
 
 def _runtime_published(version, online=False):
@@ -16336,9 +16359,12 @@ def _runtime_published(version, online=False):
     download), or None (cannot tell).
       1. what `runtime install` recorded when it installed it (RUNTIME_ORIGIN_FILE);
       2. a folder name that is no release's (11.10-233b, 11.10-gpufix): never published;
-      3. online, whether GitHub has a release of that version."""
+      3. online, whether GitHub has a release of that version. A clear answer is recorded like 1. (the
+         folder came from somewhere other than `runtime install`, e.g. a lab build copied in by hand), so
+         later updates do not depend on GitHub answering again (12-09: GitHub did not answer for his 225)."""
+    origin_file = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", RUNTIME_ORIGIN_FILE)
     try:
-        with open(os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", RUNTIME_ORIGIN_FILE)) as f:
+        with open(origin_file) as f:
             origin = json.load(f).get("origin")
         if origin in ("published", "local"):
             return origin == "published"
@@ -16346,14 +16372,26 @@ def _runtime_published(version, online=False):
         pass
     if not _runtime_release_tuple(version):
         return False
-    return _gh_runtime_release_exists(version) if online else None
+    if not online:
+        return None
+    published = _gh_runtime_release_exists(version)
+    if published is not None and os.path.isdir(os.path.dirname(origin_file)):
+        try:
+            with open(origin_file, "w") as f:
+                json.dump({"version": version, "origin": "published" if published else "local",
+                           "checked": "github"}, f)
+        except OSError:
+            pass
+    return published
 
 
 def _left_on_test_build(prefix, latest, online=False):
     """None, or why plain `neutron update` leaves this prefix where it is instead of moving it to `latest`:
     {"runtime", "why"} when its stamp is that of an installed runtime that is NEWER than the release update
     installed (a pre-release like 11.10-231.2 or a lab build after Latest), or a test build that was never
-    published (a lab build such as 11.10-230 handed to a tester while Latest is 11.10-231).
+    published (a lab build such as 11.10-230 handed to a tester while Latest is 11.10-231), or one nothing can
+    tell about (no install record, and GitHub did not answer or was not asked): moving a test build cannot be
+    undone by update, leaving a release costs one command, which the message names.
 
     Update used to move every prefix whose stamp differed, which silently undid a tester's test build
     (DECISIONS C704). A published pre-release OLDER than Latest is still moved: Latest supersedes it, and the
@@ -16371,8 +16409,15 @@ def _left_on_test_build(prefix, latest, online=False):
     on = pins[0] if pins else max(cands, key=_runtime_version_key)
     if _runtime_version_key(on) > _runtime_version_key(latest):
         return {"runtime": on, "why": f"a test build newer than {latest}"}
-    if _runtime_published(on, online) is False:
+    published = _runtime_published(on, online)
+    if published is False:
         return {"runtime": on, "why": "a test build (not a published release)"}
+    if published is None:
+        # 🚨 12-09 (DECISIONS C1112): "cannot tell" used to MOVE the prefix. His ~/.premiere2025, kept on the lab build
+        # 225 on purpose (C706), went to 246 the one time GitHub did not answer the release check. Left and said why.
+        reason = (_GH_RELEASE_CHECK_FAILED.get(on, "GitHub did not answer") if online
+                  else "`neutron update --from` does not ask GitHub")
+        return {"runtime": on, "why": f"maybe a test build (whether it is a published release is unknown: {reason})"}
     return None
 
 

@@ -205,7 +205,9 @@ class UpdateLeavesTestBuilds(RuntimesOnDisk):
               "11.10-230": "local", "11.10-227.1": "published"}     # 233b, 231.2, 232.2, 229: no record
 
     def test_the_normal_path_moves_prefixes_on_an_older_release(self):
-        step, calls, _ = self._update("11.10-231")
+        # 231 shares its stamp with 231.2 (no record): GitHub says 231.2 is a release, so either way it moves.
+        # Offline (`update --from`) nothing could tell which, and the prefix is left (GitHubCannotTell).
+        step, calls, _ = self._update("11.10-231", online=True, published={"11.10-231.2": True})
         self.assertEqual(step["moved"], [self.prefixes["11.10-231"]])
         self.assertEqual(calls, [(self.prefixes["11.10-231"], "11.10-232")])
         self.assertEqual(step["left"], [])
@@ -216,7 +218,8 @@ class UpdateLeavesTestBuilds(RuntimesOnDisk):
         self.assertEqual(step["moved"], [self.prefixes["11.10-227.1"]])
 
     def test_a_test_build_newer_than_latest_is_left_alone_and_named(self):
-        step, calls, behind = self._update("11.10-231", "11.10-233", "11.10-233b")
+        step, calls, behind = self._update("11.10-231", "11.10-233", "11.10-233b", online=True,
+                                           published={"11.10-231.2": True})
         self.assertEqual(calls, [(self.prefixes["11.10-231"], "11.10-232")])
         left = {x["runtime"]: x for x in step["left"]}
         self.assertEqual(set(left), {"11.10-233", "11.10-233b"})
@@ -239,18 +242,31 @@ class UpdateLeavesTestBuilds(RuntimesOnDisk):
         step, calls, _ = self._update("11.10-232.2")
         self.assertEqual((calls, step["moved"], step["left"]), ([], [], []))
 
-    def test_an_unrecorded_release_moves_offline_and_github_decides_online(self):
-        step, _, _ = self._update("11.10-229")                       # installed before the record existed
-        self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
+    def _forget_origin(self, v):
+        """The record GitHub's clear answer leaves (_runtime_published), so the next case asks again."""
+        try:
+            os.remove(os.path.join(self.rt, f"neutron-wine-{v}", N.RUNTIME_ORIGIN_FILE))
+        except FileNotFoundError:
+            pass
         self.prefixes.clear()
+
+    def test_an_unrecorded_release_github_decides_and_cannot_tell_leaves_it(self):
+        # installed before the record existed (or copied in by hand, like his 225)
         step, _, _ = self._update("11.10-229", online=True, published={"11.10-229": False})
         self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-229"])
-        self.prefixes.clear()
+        self._forget_origin("11.10-229")
         step, _, _ = self._update("11.10-229", online=True, published={"11.10-229": True})
         self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
-        self.prefixes.clear()
-        step, _, _ = self._update("11.10-229", online=True, published={})   # GitHub could not tell
-        self.assertEqual(step["moved"], [self.prefixes["11.10-229"]])
+        self._forget_origin("11.10-229")
+        # 12-09 (C1112): GitHub could not tell, or `update --from` (offline) did not ask: left, never moved
+        for online in (True, False):
+            step, calls, behind = self._update("11.10-229", online=online, published={})
+            self.assertEqual((calls, step["moved"], behind), ([], [], []))
+            self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-229"])
+            self.assertIn("maybe a test build", step["left"][0]["why"])
+            self.assertEqual(step["left"][0]["command"],       # 233 is installed and newer: Latest is pinned
+                             "NEUTRON_WINE_VERSION=11.10-232 neutron prefix provision " + self.prefixes["11.10-229"])
+            self._forget_origin("11.10-229")
 
     def test_runtime_version_moves_every_prefix(self):
         step, calls, _ = self._update("11.10-233", "11.10-230", keep_test_builds=False)
@@ -330,6 +346,187 @@ class PointReleases(RuntimesOnDisk):
                     mock.patch("sys.stdout", new_callable=io.StringIO):
                 ver, status = N._install_runtime(types.SimpleNamespace(json=True), dist)
             self.assertEqual((ver, status), ("11.10-238.1", "installed"))
+
+
+class GitHubCannotTell(RuntimesOnDisk):
+    """12-09 (DECISIONS C1112): plain `neutron update` moved his ~/.premiere2025 from the lab build 225 (no install
+    record, no GitHub release) to 246, although every earlier update had left it (C706, C1010, C1038, C1072). The
+    release check is one GitHub request; anything but a 404 (a rate limit, a 5xx, no network) read "cannot tell",
+    and "cannot tell" moved the prefix as before. Now it is left, the line says why and names the command that moves
+    it. A clear answer is recorded in the runtime folder, so later updates do not ask again.
+    Here the REAL _gh_runtime_release_exists runs against a fake urlopen."""
+
+    STAMPS = {"11.10-225": 3001, "11.10-246": 3002}
+    ORIGIN = {"11.10-246": "published"}             # 225: copied in by hand, no record (as on his machine)
+
+    def setUp(self):
+        super().setUp()
+        N._gh_runtime_release_exists.cache_clear()
+        getattr(N, "_GH_RELEASE_CHECK_FAILED", {}).clear()     # (getattr: the same test runs on older CLIs)
+        self.asked = []
+
+    def _github(self, answer):
+        """A fake urlopen: `answer` is an HTTP code (200 = the release exists) or an exception to raise."""
+        import urllib.error
+
+        def urlopen(req, timeout=None):
+            self.asked.append(req.full_url)
+            if isinstance(answer, Exception):
+                raise answer
+            if answer != 200:
+                hdrs = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0"} if answer in (403, 429) else {}
+                raise urllib.error.HTTPError(req.full_url, answer, "x", hdrs, None)
+            return mock.MagicMock()
+        return mock.patch("urllib.request.urlopen", urlopen)
+
+    def _update_real(self, answer, online=True):
+        """_update with the REAL release check answering through a fake GitHub (_update otherwise replaces the
+        check with a lookup in `published`)."""
+        real = N._gh_runtime_release_exists
+
+        class GitHub(dict):                         # `published or {}` in _update: never empty
+            def __bool__(self_):
+                return True
+
+            def get(self_, v, default=None):
+                return real(v)
+        with self._github(answer):
+            return self._update("11.10-225", online=online, latest="11.10-246", published=GitHub())
+
+    def _origin(self):
+        try:
+            with open(os.path.join(self.rt, "neutron-wine-11.10-225", N.RUNTIME_ORIGIN_FILE)) as f:
+                return json.load(f)["origin"]
+        except FileNotFoundError:
+            return None
+
+    def test_rate_limit_leaves_the_prefix_and_says_why(self):
+        step, calls, behind = self._update_real(403)
+        self.assertEqual(len(self.asked), 1)
+        self.assertTrue(self.asked[0].endswith("/releases/tags/v11.10-225"))
+        self.assertEqual((calls, step["moved"], behind), ([], [], []), "C1112: the prefix must not move")
+        left = step["left"][0]
+        self.assertEqual((left["prefix"], left["runtime"], left["latest"]),
+                         (self.prefixes["11.10-225"], "11.10-225", "11.10-246"))
+        self.assertIn("maybe a test build", left["why"])
+        self.assertIn("limit on requests", left["why"])
+        self.assertEqual(left["command"], "neutron prefix provision " + self.prefixes["11.10-225"])
+        self.assertIsNone(self._origin(), "no answer, nothing recorded")
+
+    def test_server_error_and_no_network_leave_it_too(self):
+        import urllib.error
+        for answer, words in ((502, "GitHub answered 502"),
+                              (urllib.error.URLError("timed out"), "could not reach GitHub (timed out)")):
+            N._gh_runtime_release_exists.cache_clear()
+            self.prefixes.clear()
+            step, calls, _ = self._update_real(answer)
+            self.assertEqual((calls, step["moved"]), ([], []), words)
+            self.assertIn(words, step["left"][0]["why"])
+
+    def test_update_from_a_folder_does_not_ask_and_leaves_it(self):
+        step, calls, _ = self._update_real(200, online=False)
+        self.assertEqual((self.asked, calls), ([], []))
+        self.assertIn("--from", step["left"][0]["why"])
+
+    def test_404_leaves_it_and_records_a_test_build(self):
+        step, calls, _ = self._update_real(404)
+        self.assertEqual(calls, [])
+        self.assertIn("not a published release", step["left"][0]["why"])
+        self.assertEqual(self._origin(), "local")
+        # the next update does not depend on GitHub: it cannot answer at all now, and the prefix is still left
+        N._gh_runtime_release_exists.cache_clear()
+        self.prefixes.clear()
+        self.asked.clear()
+        step, calls, _ = self._update_real(403)
+        self.assertEqual((self.asked, calls), ([], []))
+        self.assertIn("not a published release", step["left"][0]["why"])
+
+    def test_a_published_release_moves_and_is_recorded(self):
+        step, calls, _ = self._update_real(200)
+        self.assertEqual(calls, [(self.prefixes["11.10-225"], "11.10-246")])
+        self.assertEqual((step["moved"], step["left"]), ([self.prefixes["11.10-225"]], []))
+        self.assertEqual(self._origin(), "published")
+
+    def test_the_summary_line_names_the_command(self):
+        step, _, _ = self._update_real(403)
+        args = types.SimpleNamespace(json=False, install_prereqs=False, yes=False, from_dir=None, no_ntsync=True,
+                                     no_mudhut=True, no_collider=True, runtime_version=None, progress=False)
+        out = _run_update(args, cli_latest=N.CLI_VERSION, prefixes_step=step)
+        p = self.prefixes["11.10-225"]
+        self.assertIn(f"{p} left on 11.10-225, maybe a test build (whether it is a published release is unknown: "
+                      "GitHub's limit on requests from this network is used up for now): run "
+                      f"neutron prefix provision {p} to move it to 11.10-246", out)
+
+
+def _run_update(args, cli_latest, prefixes_step=None, fetched=None, repo=None):
+    """cmd_setup(updating=True) with every piece that downloads or boots wine replaced. Returns stdout."""
+    from contextlib import redirect_stdout
+    out = io.StringIO()
+    fetched = [] if fetched is None else fetched
+    step = prefixes_step or {"step": "prefixes", "ok": True, "moved": [], "left": []}
+    with tempfile.TemporaryDirectory() as t, \
+            mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0"}), \
+            mock.patch.object(N, "NEUTRON_REPO", repo or t), \
+            mock.patch.object(N, "_setup_checks", return_value=([], [])), \
+            mock.patch.object(N, "prereq_plan", return_value={}), \
+            mock.patch.object(N, "_plan_with_ntsync", return_value={}), \
+            mock.patch.object(N, "_installed", return_value={"neutron_wine": "11.10-246", "cli": N.CLI_VERSION}), \
+            mock.patch.object(N, "_save_installed"), \
+            mock.patch.object(N, "_gh_latest", return_value={"version": cli_latest, "assets": {}}), \
+            mock.patch.object(N, "_fetch_piece", side_effect=lambda piece, dest, *a, **k: fetched.append(piece)), \
+            mock.patch.object(N, "_install_cli", return_value=("/x/bin/neutron", N.CLI_VERSION)), \
+            mock.patch.object(N, "_link_on_path", return_value="linked"), \
+            mock.patch.object(N, "_install_runtime", return_value=("11.10-246", "already-installed")), \
+            mock.patch.object(N, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
+            mock.patch.object(N, "_kwin_home_rule_remove", return_value=False), \
+            mock.patch.object(N, "_record_start_menu_programs_everywhere", return_value={}), \
+            mock.patch.object(N, "_reprovision_prefixes", return_value=step), \
+            mock.patch.object(N, "_restore_kept_prefixes", return_value=None), \
+            mock.patch.object(N, "neutron_prefixes", return_value=[]), \
+            mock.patch.object(N, "event"), \
+            redirect_stdout(out):
+        rc = N.cmd_setup(args, updating=True)
+    assert rc == N.EX_OK, out.getvalue()
+    return out.getvalue()
+
+
+class CliNeverDowngrades(unittest.TestCase):
+    """12-09 (r246rel clean room N): a tester on the published PRE-release 1.0.0-beta.49 ran `neutron update` and was
+    taken BACK to beta.48, the release GitHub marks Latest (pre-releases never are): update installed Latest
+    whenever it differed from the running version. A newer running CLI is kept now, and the step says so."""
+
+    ARGS = types.SimpleNamespace(json=True, install_prereqs=False, yes=False, from_dir=None, no_ntsync=True,
+                                 no_mudhut=True, no_collider=True, runtime_version=None, progress=False)
+
+    def _cli_step(self, running, latest):
+        fetched = []
+        with mock.patch.object(N, "CLI_VERSION", running):
+            out = _run_update(self.ARGS, cli_latest=latest, fetched=fetched)
+        return next(s for s in json.loads(out)["steps"] if s["step"] == "cli"), fetched
+
+    def test_a_pre_release_newer_than_latest_is_kept(self):
+        step, fetched = self._cli_step("1.0.0-beta.49", "1.0.0-beta.48")
+        self.assertEqual(fetched, [], "beta.49 must not be replaced by beta.48")
+        self.assertEqual(step["version"], "1.0.0-beta.49")
+        self.assertIn("kept: newer than the latest release (1.0.0-beta.48)", step["note"])
+
+    def test_an_older_cli_is_updated(self):
+        step, fetched = self._cli_step("1.0.0-beta.48", "1.0.0-beta.49")
+        self.assertEqual(fetched, ["cli"])
+        self.assertEqual(step["version"], "1.0.0-beta.49")
+        self.assertIn("updated", step["note"])
+
+    def test_the_same_version_is_left_as_is(self):
+        step, fetched = self._cli_step("1.0.0-beta.48", "1.0.0-beta.48")
+        self.assertEqual(fetched, [])
+        self.assertNotIn("note", step)
+
+    def test_version_order(self):
+        k = N._release_version_key
+        order = ["0.9.9", "1.0.0-beta.2", "1.0.0-beta.9", "1.0.0-beta.10", "1.0.0-beta.48", "1.0.0-beta.49",
+                 "1.0.0-rc.1", "1.0.0", "v1.0.1", "1.1.0", "10.0.0"]
+        self.assertEqual(sorted(order, key=k), order)
+        self.assertEqual(k("v1.0.0-beta.49"), k("1.0.0-beta.49"))
 
 
 if __name__ == "__main__":
