@@ -10918,15 +10918,49 @@ def register_app_desktop_entries(prefix):
         except OSError as e:
             log("desktop entry: %s failed: %s" % (app_id, e))
 
+    removed = _remove_gone_app_entries(prefix, apps_dir, icon_dir, written)
+    if removed:
+        changed = True
     superseded = retire_superseded_entries(apps_dir, [w["app"] for w in written], prefix)
     claimed = repair_mime_defaults(apps_dir, written)
     file_icons = install_file_type_icons(prefix, written) if written else []
     # The programs' entries pin the runtime too: rewrite them with the apps', or a menu launch of a program would
     # refuse (or re-stamp the prefix) after this provision moved it to a new runtime.
     programs = register_program_desktop_entries(prefix, pinned_version, refresh=False) if prefix else []
-    caches = refresh_desktop_caches(apps_dir) if written or programs else {}
-    return {"entries": written, "superseded": superseded, "claimed_types": claimed,
+    caches = refresh_desktop_caches(apps_dir) if written or programs or removed else {}
+    return {"entries": written, "removed": removed, "superseded": superseded, "claimed_types": claimed,
             "file_icons": file_icons, "rewrote": changed, "caches": caches, "programs": programs}
+
+
+# An Adobe app removed from a prefix (Discussion #70, 2026-12-10: `mudhut remove`, which then provisions; or removed by
+# hand) kept its menu entry: the loop above writes the entries of the apps it finds and passed over the rest, so the
+# entry of an app no longer there stayed in the menu and launched nothing. Windows' Start menu loses an app's shortcut
+# with its uninstall. Only this prefix's own entries (`neutron-<app>-<slug>.desktop` whose Exec names this prefix) go;
+# the app's other prefixes keep theirs. Kill switch NEUTRON_APP_ENTRY_CLEANUP=0.
+def _remove_gone_app_entries(prefix, apps_dir, icon_dir, written):
+    """Remove this prefix's menu entries (with their icons and stamps) of the apps not installed in it any more, and the
+    file-type defaults naming them. Returns [{app, file}]."""
+    if not prefix or os.environ.get("NEUTRON_APP_ENTRY_CLEANUP") == "0":
+        return []
+    slug, want, live = _prefix_slug(prefix), os.path.realpath(prefix), {w["file"] for w in written}
+    stamp_dir = os.path.join(NEUTRON_DATA_DIR, "icon-stamps")
+    out = []
+    for app_id in APP_PROFILES:
+        name = "neutron-%s-%s.desktop" % (app_id, slug)
+        entry = os.path.join(apps_dir, name)
+        if name in live or not os.path.isfile(entry):
+            continue
+        if want not in (os.path.realpath(p) for p in _exec_prefixes(entry)):
+            continue
+        try:
+            _remove_menu_entry_files(entry, icon_dir, stamp_dir)
+            out.append({"app": app_id, "file": name})
+        except OSError as e:
+            log("desktop entry: removing %s failed: %s" % (entry, e))
+    if out:
+        _drop_mime_defaults([o["file"] for o in out])
+        log("menu entries removed for apps no longer installed in %s: %s" % (prefix, ", ".join(o["app"] for o in out)))
+    return out
 
 
 def _app_running_pid(exe, prefix=None):
@@ -12739,8 +12773,10 @@ def _wait_installer_stages(prefix, before, path, timeout=3600):
     return False
 
 
-def _run_installer(args, prefix, path, wine, kind="plugin"):
-    """Run a vendor installer in the prefix and wait until it and every later stage of it has finished."""
+def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="install"):
+    """Run a vendor installer in the prefix and wait until it and every later stage of it has finished. `command`: the
+    Windows command to run instead of `path` ([exe, args...] or ["msiexec", ...]); `path` is then the uninstaller's
+    Linux path (`programs remove`): its folder is where its stages run from and where it starts. `verb` names the log."""
     mode = session_display()
     if not mode:
         return {"ok": False, "reason": "no desktop session: the installer needs one to show its "
@@ -12780,18 +12816,21 @@ def _run_installer(args, prefix, path, wine, kind="plugin"):
     env.setdefault("WINEDEBUG", "-all")
     os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
-    log_path = os.path.join(NEUTRON_LOGS_DIR, "%s-install-%s-%s.log" % (kind, stem, time.strftime("%Y%m%d-%H%M%S")))
-    cmd = [wine, "msiexec", "/i", path] if path.lower().endswith(".msi") else [wine, path]
+    log_path = os.path.join(NEUTRON_LOGS_DIR, "%s-%s-%s-%s.log" % (kind, verb, stem, time.strftime("%Y%m%d-%H%M%S")))
+    if command:
+        cmd = [wine] + list(command)
+    else:
+        cmd = [wine, "msiexec", "/i", path] if path.lower().endswith(".msi") else [wine, path]
     msi_log = None
-    if path.lower().endswith(".msi"):
+    if path.lower().endswith(".msi") or (command and command[0].lower() == "msiexec"):
         # Windows Installer's own verbose log: which action failed and what its custom actions reported. Without it a
         # failed MSI leaves only an exit code (Topaz Photo, 2026-11-05: 1603, seen as 67, and the log named the failing
         # custom action). Wine does not write the log a package asks for with its MsiLogging property.
         msi_log = log_path[:-len(".log")] + "-msi.log"
         cmd += ["/l*v", "Z:" + msi_log.replace("/", "\\")]
     if not args.json:
-        print("[neutron] Running %s. Follow the installer's window; this waits until it finishes."
-              % os.path.basename(path), file=sys.stderr)
+        print("[neutron] Running %s. Follow the %s's window; this waits until it finishes."
+              % (os.path.basename(path), "uninstaller" if verb == "uninstall" else "installer"), file=sys.stderr)
     before = {pid for pid, _comm, _is_app in _prefix_procs(prefix)}
     with open(log_path, "wb") as logf:
         rc = subprocess.run(cmd, env=env, cwd=_program_dir(path), stdout=logf, stderr=subprocess.STDOUT,
@@ -13377,6 +13416,18 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
     if origin:
         for f in found:
             f["origin"] = origin
+    # A program the user removed with `programs remove --forget` (its files stayed): only its own installer, run again
+    # with `programs install`, brings it back.
+    forgotten = _forgotten_programs(prefix)
+    forget_left = None
+    if forgotten:
+        if origin == PROGRAM_ORIGIN_INSTALL:
+            forget_left = [x for x in forgotten if not any(_is_forgotten([x], f) for f in found)]
+        else:
+            found = [f for f in found if not _is_forgotten(forgotten, f)]
+            if skipped:
+                skipped[:] = [m for m in skipped if not any((m.get("shortcut") or "").lower()
+                                                            == (x.get("shortcut") or "").lower() for x in forgotten)]
     by_key = {(p["exe"].lower(), p.get("args", "")): i for i, p in enumerate(progs)}
     if new_only:
         keys = set(by_key)
@@ -13393,8 +13444,8 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
         else:
             f["id"] = progs[i]["id"]
             progs[i] = f
-    if found:
-        _save_programs(prefix, progs)
+    if found or (forget_left is not None and len(forget_left) != len(forgotten)):
+        _save_programs(prefix, progs, forget_left)
         # From now on, however it starts (the Start menu, another program, a plugin), before any `neutron launch`.
         _write_appenv_conf_quietly(prefix)
     return found
@@ -13651,13 +13702,47 @@ def _load_programs(prefix):
     return [p for p in progs if isinstance(p, dict) and p.get("id") and p.get("exe")]
 
 
-def _save_programs(prefix, progs):
-    """Write <prefix>/neutron-programs.json, atomically."""
+def _programs_file(prefix):
+    """<prefix>/neutron-programs.json as a dict ({} when there is none or it is unreadable)."""
+    try:
+        with open(os.path.join(prefix, PROGRAMS_JSON)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _save_programs(prefix, progs, forgotten=None):
+    """Write <prefix>/neutron-programs.json, atomically. Its other keys stay (`forgotten`: _forgotten_programs), or
+    `forgotten` replaces that list."""
+    d = _programs_file(prefix)
+    d["programs"] = progs
+    if forgotten is not None:
+        d["forgotten"] = forgotten
+    if not d.get("forgotten"):
+        d.pop("forgotten", None)
     dst = os.path.join(prefix, PROGRAMS_JSON)
     tmp = dst + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"programs": progs}, f, indent=1)
+        json.dump(d, f, indent=1)
     os.replace(tmp, dst)
+
+
+def _forgotten_programs(prefix):
+    """The programs `programs remove --forget` dropped while their files stayed: [{name, exe, args, shortcut}]. The
+    Start-menu rescan (prefix provision, update) and the launch watch leave their shortcuts alone; `programs install`
+    of them clears them."""
+    f = _programs_file(prefix).get("forgotten") or []
+    return [x for x in f if isinstance(x, dict) and x.get("exe")]
+
+
+def _is_forgotten(forgotten, found):
+    """True when a program _programs_from_shortcuts found is one the user forgot: its shortcut, or its exe and
+    arguments."""
+    sc = (found.get("shortcut") or "").lower()
+    key = ((found.get("exe") or "").lower(), found.get("args") or "")
+    return any((sc and sc == (x.get("shortcut") or "").lower()) or key == ((x.get("exe") or "").lower(),
+                                                                          x.get("args") or "") for x in forgotten)
 
 
 def _program_now(prefix, prog):
@@ -14230,17 +14315,18 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     # Entries for this prefix's programs that are no longer recorded (uninstalled) are ours to remove.
     want = os.path.realpath(prefix)
     live = {w["file"] for w in written}
+    gone_entries = []
     for entry in glob.glob(os.path.join(APPS_DIR, "neutron-program-*.desktop")):
         if os.path.basename(entry) in live or want not in (os.path.realpath(p) for p in _exec_prefixes(entry)):
             continue
         try:
-            os.remove(entry)
-            icon = os.path.join(icon_dir, os.path.basename(entry)[:-len(".desktop")] + ".png")
-            if os.path.isfile(icon):
-                os.remove(icon)
+            _remove_menu_entry_files(entry, icon_dir, stamp_dir)
+            gone_entries.append(os.path.basename(entry))
             changed = True
         except OSError as e:
             log("desktop entry: removing %s failed: %s" % (entry, e))
+    if gone_entries:
+        _drop_mime_defaults(gone_entries)
     if len(keep) != len(recorded):
         _save_programs(prefix, keep)
     # Every other scheme registered in the prefix: its link entry (_LINK_ENTRY).
@@ -14263,6 +14349,54 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
 # Kill switch NEUTRON_PROGRAM_SCHEME_WATCH=0.
 _SCHEME_WATCH_POLL = 2.0
 _SCHEME_WATCH_AFTER_EXIT = 45      # one wineserver save period and some: the session may outlive the program
+
+
+def _remove_menu_entry_files(entry, icon_dir, stamp_dir):
+    """Remove a menu entry of ours, its icon (named as the entry) and the icon's extractor stamp."""
+    os.remove(entry)
+    ident = os.path.basename(entry)[:-len(".desktop")]
+    for f in (os.path.join(icon_dir, ident + ".png"), os.path.join(stamp_dir, ident + ".v")):
+        if os.path.isfile(f):
+            os.remove(f)
+
+
+def _drop_mime_defaults(entry_names):
+    """Take removed menu entries (file names) out of the handler lists in $XDG_CONFIG_HOME/mimeapps.list, where
+    repair_mime_defaults made them the default for their file types and URL schemes; a type left with no handler loses
+    its line. A user's own handlers in the same lists stay. Returns the types changed."""
+    path = os.path.join(CONFIG_HOME, "mimeapps.list")
+    if not entry_names or not os.path.isfile(path):
+        return []
+    import configparser
+    cp = configparser.RawConfigParser()
+    cp.optionxform = str
+    try:
+        cp.read(path)
+    except Exception as e:
+        log("mimeapps read: %s -- leaving associations alone" % e)
+        return []
+    gone, changed = set(entry_names), []
+    for section in ("Default Applications", "Added Associations"):
+        if not cp.has_section(section):
+            continue
+        for mime, cur in list(cp.items(section)):
+            handlers = [h.strip() for h in cur.split(";") if h.strip()]
+            keep = [h for h in handlers if h not in gone]
+            if len(keep) == len(handlers):
+                continue
+            if keep:
+                cp.set(section, mime, ";".join(keep) + (";" if cur.rstrip().endswith(";") else ""))
+            else:
+                cp.remove_option(section, mime)
+            changed.append(mime)
+    if changed:
+        try:
+            with open(path, "w") as f:
+                cp.write(f, space_around_delimiters=False)
+        except OSError as e:
+            log("mimeapps write: %s" % e)
+            return []
+    return sorted(set(changed))
 
 
 def _prefix_program_schemes(prefix, classes=None):
@@ -14928,6 +15062,333 @@ def cmd_programs_list(args):
         print("%-28s %s%s%s" % (p["id"], p["name"], "  (open)" if p["running"] else "",
                                 "" if p["installed"] else "  (not installed any more)"))
     return EX_OK
+
+
+# --- programs remove (Discussion #70, 2026-12-10: "Seems neither Neutron CLI nor Collider offer a way to uninstall
+# installed programs, whether Creative Apps or extra Apps.") -------------------------------------------------------------
+# As Windows' Settings > Apps does it: the program's own uninstaller, from the Uninstall entry its installer wrote
+# (UninstallString; a Windows Installer product: `msiexec /x {ProductCode}`). The uninstaller decides which files go;
+# Neutron deletes none. Then Neutron's own part goes: the records of the programs that are gone, their menu entries,
+# icons and URL-scheme defaults (register_program_desktop_entries). Shared components (Visual C++ runtimes, Wine Mono,
+# .NET, WebView2) have Uninstall entries of their own and are never chosen. An Adobe app is Mud Hut's to remove
+# (`mudhut remove`, Adobe's own uninstaller, as Creative Cloud), as it is Mud Hut's to install.
+_UNINSTALL_SECTION = re.compile(r"^\[Software\\\\(Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall"
+                                r"\\\\([^\]]+)\][^\n]*\n(.*?)(?=^\[|\Z)", re.S | re.M)
+_MSI_COMPONENT_SECTION = re.compile(r"^\[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Installer\\\\UserData"
+                                    r"\\\\[^\\\]]+\\\\Components\\\\[0-9A-Fa-f]{32}\][^\n]*\n(.*?)(?=^\[|\Z)",
+                                    re.S | re.M)
+_MSI_PRODUCT_CODE = re.compile(r"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$")
+
+
+def _reg_body_values(body):
+    """A .reg section's values: strings (REG_SZ, and REG_EXPAND_SZ as Wine writes it, str(2):"...") and dwords (int)."""
+    vals = {}
+    for n, v in re.findall(r'^"((?:[^"\\]|\\.)*)"=(?:str\(2\):)?"((?:[^"\\]|\\.)*)"', body, re.M):
+        vals[_reg_unescape(n)] = _reg_unescape(v)
+    for n, v in re.findall(r'^"((?:[^"\\]|\\.)*)"=dword:([0-9a-fA-F]{8})', body, re.M):
+        vals[_reg_unescape(n)] = int(v, 16)
+    return vals
+
+
+def _uninstall_registry(prefix):
+    """Every Uninstall entry in the prefix's registry files (HKLM, its 32-bit view, HKCU): [{key, hive, values}]."""
+    out = []
+    for reg, hive in (("system.reg", "HKLM"), ("user.reg", "HKCU")):
+        try:
+            with open(os.path.join(prefix, reg), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in _UNINSTALL_SECTION.finditer(text):
+            out.append({"key": _reg_unescape(m.group(2)), "hive": hive + ("\\Wow6432Node" if m.group(1) else ""),
+                        "values": _reg_body_values(m.group(3))})
+    return out
+
+
+def _msi_unpack_guid(packed):
+    """A GUID as Windows Installer packs it in the registry (C5EC91D1770285B46B264E028C1F596F) in its usual form
+    ({1D19CE5C-2077-4B58-B662-E420C8F195F6})."""
+    p = packed.upper()
+    swap = lambda s: "".join(s[i + 1] + s[i] for i in range(0, len(s), 2))  # noqa: E731
+    return "{%s-%s-%s-%s-%s}" % (p[0:8][::-1], p[8:12][::-1], p[12:16][::-1], swap(p[16:20]), swap(p[20:32]))
+
+
+def _msi_products_of_file(prefix, win_path):
+    """The ProductCodes of the Windows Installer products that installed this file as a component's key path
+    (Installer\\UserData\\<sid>\\Components: value name = packed ProductCode, value = the file), as Windows Installer
+    maps a file to its product."""
+    try:
+        with open(os.path.join(prefix, "system.reg"), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return set()
+    want, out = win_path.replace("/", "\\").lower(), set()
+    for m in _MSI_COMPONENT_SECTION.finditer(text):
+        for name, val in _reg_body_values(m.group(1)).items():
+            if isinstance(val, str) and val.lower() == want and re.fullmatch(r"[0-9A-Fa-f]{32}", name):
+                out.add(_msi_unpack_guid(name))
+    return out
+
+
+def _uninstall_folder(win_path):
+    """A folder an Uninstall entry names (InstallLocation, or its uninstaller's folder), lowercased with "/" and a
+    trailing "/", or None for a drive's top, a top-level folder (C:\\Program Files, C:\\ProgramData) or Windows' own
+    folder, which would claim every program in them."""
+    p = (win_path or "").strip().strip('"').replace("\\", "/").rstrip("/").lower()
+    if not re.match(r"^[a-z]:/[^/]+/[^/]", p) or p.startswith("c:/windows/"):
+        return None
+    return p + "/"
+
+
+def _uninstall_exe(cmdline):
+    """The Windows path of the program an Uninstall entry's command runs (its first token, as CreateProcess reads an
+    unquoted one: up to the first ".exe"), or ""."""
+    s = (cmdline or "").strip()
+    if s.startswith('"'):
+        return s[1:].partition('"')[0]
+    m = re.match(r"(?i)^(.*?\.exe)(?=\s|$)", s)
+    return m.group(1) if m else s.split(" ")[0]
+
+
+def _program_uninstall_entry(prefix, prog):
+    """The Uninstall entry of the product a recorded program (as _program_now gives it) belongs to, by what its
+    installer recorded, strongest link first: the exe is a Windows Installer component of the product; the entry's
+    InstallLocation holds the exe (deepest wins); its DisplayIcon is the exe; its uninstaller's folder holds the exe.
+    Returns (entry, how) or (None, None); (None, [names]) when two entries tie (ambiguous: nothing is run).
+    Never an entry Windows hides (SystemComponent=1) or one without an uninstall command."""
+    exe = prog["exe"].replace("/", "\\")
+    exe_l = exe.replace("\\", "/").lower()
+    entries = [e for e in _uninstall_registry(prefix)
+               if e["values"].get("SystemComponent") != 1
+               and (e["values"].get("UninstallString") or (e["values"].get("WindowsInstaller") == 1
+                                                           and _MSI_PRODUCT_CODE.match(e["key"])))]
+
+    def one(hits, how):
+        keys = {}
+        for e in hits:
+            keys.setdefault(e["key"].lower(), e)
+        if len(keys) == 1:
+            return next(iter(keys.values())), how
+        return None, sorted(e["values"].get("DisplayName") or e["key"] for e in keys.values())
+
+    codes = {c.upper() for c in _msi_products_of_file(prefix, exe)}
+    hits = [e for e in entries if e["key"].upper() in codes]
+    if hits:
+        return one(hits, "windows-installer")
+    best, hits = 0, []
+    for e in entries:
+        loc = _uninstall_folder(e["values"].get("InstallLocation"))
+        if loc and exe_l.startswith(loc):
+            if len(loc) > best:
+                best, hits = len(loc), [e]
+            elif len(loc) == best:
+                hits.append(e)
+    if hits:
+        return one(hits, "install-location")
+    hits = [e for e in entries if re.sub(r",\s*-?\d+\s*$", "", (e["values"].get("DisplayIcon") or "")).strip()
+            .strip('"').replace("\\", "/").lower() == exe_l]
+    if hits:
+        return one(hits, "display-icon")
+    best, hits = 0, []
+    for e in entries:
+        un = _uninstall_exe(e["values"].get("UninstallString"))
+        loc = _uninstall_folder(un.rsplit("\\", 1)[0] if "\\" in un else "")
+        if loc and exe_l.startswith(loc):
+            if len(loc) > best:
+                best, hits = len(loc), [e]
+            elif len(loc) == best:
+                hits.append(e)
+    if hits:
+        return one(hits, "uninstaller-folder")
+    return None, None
+
+
+def _uninstall_command(prefix, entry, quiet=False):
+    """(command, Linux path of the uninstaller or None, why-not) to run an Uninstall entry the way Windows' Apps
+    settings does: a Windows Installer product (WindowsInstaller=1, or an `MsiExec /I|/X{code}` command) through
+    `msiexec /x {ProductCode}`; any other its UninstallString, as CreateProcess reads it. quiet: the vendor's
+    QuietUninstallString (msiexec: /qn), never a guessed switch."""
+    v = entry["values"]
+    s = (v.get("QuietUninstallString") if quiet else v.get("UninstallString")) or ""
+    m = re.match(r'(?i)^\s*"?msiexec(?:\.exe)?"?\s+/[ix]\s*(\{[0-9a-f-]{36}\})', v.get("UninstallString") or "")
+    code = entry["key"] if v.get("WindowsInstaller") == 1 and _MSI_PRODUCT_CODE.match(entry["key"]) else (
+        m.group(1) if m else None)
+    if code:
+        return ["msiexec", "/x", code] + (["/qn"] if quiet else []), None, None
+    if not s:
+        return None, None, ("its installer wrote no quiet uninstall command (QuietUninstallString); run it without "
+                            "--quiet and follow the uninstaller's window") if quiet else "its Uninstall entry has no command"
+    win_exe = _uninstall_exe(s)
+    path = _shortcut_target_path(prefix, win_exe)
+    if not path or not os.path.isfile(path):
+        return None, None, "its uninstaller is not there any more (%s)" % win_exe
+    rest = s.strip()
+    rest = rest[len(win_exe) + 2:] if rest.startswith('"') else rest[len(win_exe):]
+    return [path] + _win_split_args(rest.strip()), path, None
+
+
+def _program_group(prefix, entry, progs):
+    """The recorded programs (as _program_now gives them) an Uninstall entry's product holds: those under its
+    InstallLocation or its uninstaller's folder, else those whose exe a Windows Installer component of it is."""
+    v = entry["values"]
+    un = _uninstall_exe(v.get("UninstallString"))
+    folders = [f for f in (_uninstall_folder(v.get("InstallLocation")),
+                           _uninstall_folder(un.rsplit("\\", 1)[0] if "\\" in un else "")) if f]
+    out = []
+    for p in progs:
+        e = p["exe"].replace("\\", "/").lower()
+        if any(e.startswith(f) for f in folders) or entry["key"].upper() in {
+                c.upper() for c in _msi_products_of_file(prefix, p["exe"])}:
+            out.append(p)
+    return out
+
+
+def _forget_programs(prefix, ids, remember=True):
+    """Drop these records; remember=True keeps their shortcuts out of the Start-menu rescan (_forgotten_programs).
+    Returns the records dropped."""
+    progs = _load_programs(prefix)
+    gone = [p for p in progs if p["id"] in ids]
+    if not gone:
+        return []
+    forgotten = _forgotten_programs(prefix)
+    if remember:
+        forgotten += [{"name": p["name"], "exe": p["exe"], "args": p.get("args", ""),
+                       "shortcut": p.get("shortcut", "")} for p in gone]
+    _save_programs(prefix, [p for p in progs if p["id"] not in ids], forgotten)
+    _write_appenv_conf_quietly(prefix)
+    return gone
+
+
+def _resolve_program_for_removal(prefix, name, as_json):
+    """The recorded program `programs remove` names: its id, `program-<id>`, or a name `programs list` shows. A name
+    several records carry is refused with their ids; an Adobe app's name points at `mudhut remove`."""
+    want = name.lower()
+    want_id = want[len("program-"):] if want.startswith("program-") else want
+    progs = _load_programs(prefix)
+    hit = [p for p in progs if p["id"] == want_id] or [p for p in progs if p["name"].lower() == want]
+    if len(hit) > 1:
+        die({"ok": False, "prefix": prefix, "matches": [{"id": p["id"], "name": p["name"]} for p in hit],
+             "reason": "%d programs here are called %r: %s. Say which one by its id." % (
+                 len(hit), name, ", ".join(p["id"] for p in hit))}, EX_FAIL, as_json)
+    if hit:
+        return _program_now(prefix, hit[0])
+    app = next((a for a, p in APP_PROFILES.items() if want in (a, p["name"].lower())), None)
+    if app:
+        die({"ok": False, "prefix": prefix, "app": app,
+             "reason": "%s is an Adobe app, not one of the programs `programs install` added. Adobe's own uninstaller "
+                       "removes it, as Creative Cloud does (your settings stay): mudhut remove %s --prefix %s"
+                       % (APP_PROFILES[app]["name"], app, _sh(prefix))}, EX_FAIL, as_json)
+    die({"ok": False, "prefix": prefix,
+         "reason": "no program %r in this prefix (`neutron programs list` shows them)" % name}, EX_FAIL, as_json)
+
+
+def cmd_programs_remove(args):
+    """`neutron programs remove PROGRAM`: run the program's own uninstaller, as Windows' Apps settings does, then
+    remove Neutron's record, menu entry and icon of every program it uninstalled. --forget: only Neutron's part, for a
+    program whose uninstaller is missing or fails; its files stay. See the section comment."""
+    prefix = _program_prefix(args)
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    now = _resolve_program_for_removal(prefix, args.name, args.json)
+    pin = _program_entry_pin(prefix, now["id"])
+    out = {"ok": False, "prefix": prefix, "program": now["id"], "name": now["name"]}
+
+    def finish(gone, left=(), how="uninstalled"):
+        before = {os.path.basename(e) for e in glob.glob(os.path.join(APPS_DIR, "neutron-program-*.desktop"))}
+        register_program_desktop_entries(prefix, pin)
+        after = {os.path.basename(e) for e in glob.glob(os.path.join(APPS_DIR, "neutron-program-*.desktop"))}
+        out.update(ok=True, result=how, removed=[p["id"] for p in gone], entries_removed=sorted(before - after),
+                   left_in_place=[{"program": p["id"], "name": p["name"], "exe": p["exe"]} for p in left])
+        if args.json:
+            emit(out, True)
+            return EX_OK
+        names = " and ".join(sorted({p["name"] for p in gone})) or now["name"]
+        if how == "forgot":
+            print("[neutron] Removed %s from Neutron: its menu entry is gone. Its files were not touched." % names)
+        elif how == "already-uninstalled":
+            print("[neutron] %s was already uninstalled; its menu entry is gone." % names)
+        else:
+            print("[neutron] Uninstalled %s; %s menu %s gone." % (
+                names, "its" if len(gone) == 1 else "their", "entry is" if len(gone) == 1 else "entries are"))
+        for p in left:
+            print("[neutron] The uninstaller left %s's files in place (%s); Neutron does not delete them."
+                  % (p["name"], p["exe"]))
+        return EX_OK
+
+    if getattr(args, "forget", False):
+        return finish(_forget_programs(prefix, {now["id"]}), how="forgot")
+    if not now["path"]:
+        # Uninstalled already (with Wine's own uninstaller, or by its own): only Neutron's part is left.
+        return finish(_forget_programs(prefix, {now["id"]}, remember=False), how="already-uninstalled")
+
+    entry, how = _program_uninstall_entry(prefix, now)
+    forget_hint = (" To remove only Neutron's menu entry (its files stay): neutron programs remove %s --forget --prefix %s"
+                   % (_sh(now["id"]), _sh(prefix)))
+    if isinstance(how, list):
+        die(dict(out, candidates=how, reason="%s's uninstaller is ambiguous: %s each claim it. Nothing was run.%s"
+                 % (now["name"], " and ".join(how), forget_hint)), EX_FAIL, args.json)
+    if not entry:
+        die(dict(out, reason="%s has no uninstaller Neutron can find (no Uninstall entry in the prefix names it). "
+                 "Nothing was changed.%s" % (now["name"], forget_hint)), EX_FAIL, args.json)
+    command, unpath, why = _uninstall_command(prefix, entry, getattr(args, "quiet", False))
+    disp = entry["values"].get("DisplayName") or entry["key"]
+    out["uninstaller"] = {"key": entry["key"], "hive": entry["hive"], "display_name": disp, "found_by": how,
+                          "command": command and [_win_path(prefix, c) or c if os.path.isabs(c) else c
+                                                  for c in command]}
+    if not command:
+        die(dict(out, reason="%s cannot be uninstalled: %s. Nothing was changed.%s" % (now["name"], why, forget_hint)),
+            EX_FAIL, args.json)
+    progs = [_program_now(prefix, p) for p in _load_programs(prefix)]
+    group = _program_group(prefix, entry, progs) or [now]
+    if now["id"] not in {p["id"] for p in group}:
+        group.append(now)
+    pids = _program_pids(prefix)
+    # The programs by name; else what runs from their folders (a helper, an updater) by its exe.
+    open_ = (sorted({p["name"] for p in group if p["id"] in pids})
+             or sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for p in group for pid, c in _program_procs(prefix, p)}))
+    if open_:
+        die(dict(out, running=open_, reason="close %s first: it is open in this prefix" % ", ".join(open_)),
+            EX_RUNNING, args.json)
+    wine, _is_neutron = resolve_wine()
+    if not wine:
+        die(dict(out, reason=NO_RUNTIME_MSG), EX_DEP, args.json)
+    if stamp_mismatch(prefix, wine):
+        die(dict(out, reason="this runtime would re-stamp the prefix; run `neutron prefix provision %s` first"
+                 % _sh(prefix)), EX_FAIL, args.json)
+    if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
+        others = sorted({p["name"] for p in group} - {now["name"]})
+        ans = input("[neutron] Uninstall %s (%s)%s with its own uninstaller? [y/N] " % (
+            now["name"], disp, (", with " + ", ".join(others)) if others else "")).strip().lower()
+        if ans not in ("y", "yes"):
+            print("[neutron] Nothing changed.")
+            return EX_OK
+    # The stages' folder: the uninstaller's own (an NSIS uninstaller copies itself to %TEMP%, which the wait follows
+    # too); msiexec is followed by name, so a folder nothing runs from.
+    stage_path = unpath or os.path.join(NEUTRON_LOGS_DIR, "msiexec-" + re.sub(r"[^A-Za-z0-9]+", "", entry["key"]))
+    os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
+    since = time.time()
+    r = _run_installer(args, prefix, stage_path, wine, kind="program",
+                       command=[_win_path(prefix, c) if c == unpath else c for c in command], verb="uninstall")
+    out["uninstaller"].update(exit_code=r.get("exit_code"), log=r.get("log"),
+                              **({"msi_log": r["msi_log"]} if r.get("msi_log") else {}))
+    if r.get("exit_code") is None:
+        die(dict(out, reason=r.get("reason") or "the uninstaller did not run"), EX_FAIL, args.json)
+    # What changed decides, as Windows' list does: the entry gone, or the program's files.
+    registry_to_disk(wine, prefix, since=time.time())
+    still_listed = any(e["key"].lower() == entry["key"].lower() for e in _uninstall_registry(prefix))
+    after = {p["id"]: _program_now(prefix, p) for p in _load_programs(prefix)}
+    gone = [p for p in group if p["id"] in after and not after[p["id"]]["path"]]
+    if not gone and still_listed:
+        die(dict(out, reason="the uninstaller exited with code %s and %s is still installed (was it cancelled?). "
+                 "Nothing of Neutron's was changed. Log: %s.%s" % (r.get("exit_code"), now["name"],
+                                                                  r.get("msi_log") or r.get("log"), forget_hint)),
+            EX_FAIL, args.json)
+    left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
+    dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
+    dropped += _forget_programs(prefix, {p["id"] for p in left})
+    out["uninstall_entry_removed"] = not still_listed
+    return finish(dropped, left, how="uninstalled")
 
 
 def _program_launch_profile(args, prefix, name):
@@ -16961,6 +17422,18 @@ def build_parser():
     pgo.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
     pgo.set_defaults(func=cmd_programs_open_link, project=None, project_file=None, software=False, gpu=False,
                      with_=None, without=None, allow_restamp=False, scale=None)
+    pgx = pgsub.add_parser("remove", help="uninstall a program with its own uninstaller, as Windows' Apps settings "
+                                          "does, and remove its menu entry (an Adobe app: `mudhut remove`)")
+    pgx.add_argument("name", metavar="PROGRAM", help="its id or its name, as `programs list` shows them")
+    pgx.add_argument("--prefix", default=None)
+    pgx.add_argument("--forget", action="store_true",
+                     help="run no uninstaller: only remove Neutron's record and menu entry (for a program whose "
+                          "uninstaller is missing or fails); its files stay")
+    pgx.add_argument("--quiet", action="store_true",
+                     help="run the uninstaller without its window, where its installer recorded a quiet command")
+    pgx.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    pgx.add_argument("--scale", type=float, default=None, help="display scale for the uninstaller, as `launch --scale`")
+    pgx.set_defaults(func=cmd_programs_remove)
     pgd = pgsub.add_parser("dotnet", help="add Microsoft .NET Framework 4.8 to the prefix, for programs that need it "
                                           "(about 120 MB from Microsoft, a few minutes)")
     pgd.add_argument("--prefix", default=None)
