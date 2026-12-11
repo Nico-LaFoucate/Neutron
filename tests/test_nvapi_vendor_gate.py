@@ -38,6 +38,9 @@ def _load_cli():
 N = _load_cli()
 # This machine's own NVIDIA driver must not answer for the fake GPU lists below.
 N.NVIDIA_PROC_GPUS = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "gpus")
+# ... nor its /dev/nvidiaN nodes or its PCI bus (cuda_gpu_expected, Discussion #73).
+N.NVIDIA_DEV_NODES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "nvidia[0-9]*")
+N.PCI_DEVICES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "pci")
 
 NVIDIA = [("0x10de", "nvidia")]
 WITH_NVIDIA = {
@@ -149,6 +152,8 @@ class ProfileEnv(unittest.TestCase):
                 if not N.cuda_gpu_expected(gpus):       # nouveau: no CUDA (test_cuda_only_env.py)
                     for key in N.CUDA_ONLY_ENV:
                         w.pop(key, None)
+                    # ... and no nvcuda.dll, as on Windows without NVIDIA's driver (test_nvcuda_parity.py)
+                    w["WINEDLLOVERRIDES"] = ";".join(filter(None, (w.get("WINEDLLOVERRIDES"), "nvcuda=d")))
                 if N.nvidia_hybrid_on_nvidia_driver(gpus):   # Adobe apps see only NVIDIA (test_hybrid_adobe_gpu_filter.py)
                     for key in N.HYBRID_ADOBE_GPU_FILTER_VARS:
                         w[key] = N.HYBRID_ADOBE_GPU_FILTER
@@ -166,18 +171,17 @@ class ProfileEnv(unittest.TestCase):
                 for key in N.CUDA_ONLY_ENV:              # no CUDA either (test_cuda_only_env.py)
                     want.pop(key, None)
                 ovr = N._drop_dll_overrides(profile["overrides"], N.NVIDIA_ONLY_DLL_OVERRIDES)
-                if ovr:
-                    want["WINEDLLOVERRIDES"] = ovr
-                else:
-                    want.pop("WINEDLLOVERRIDES", None)
+                # No CUDA either, so no nvcuda.dll (test_nvcuda_parity.py).
+                want["WINEDLLOVERRIDES"] = ";".join(filter(None, (ovr, "nvcuda=d")))
                 self.assertEqual(got, want, "%s on %s" % (app, name))
 
     def test_issue_18_apps_by_name_on_amd(self):
         amd = WITHOUT_NVIDIA["amd"]
-        self.assertEqual(self.env("photoshop", amd)["WINEDLLOVERRIDES"], "dwrite=b")
-        self.assertEqual(self.env("lightroom", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b")
-        self.assertEqual(self.env("lightroomcc", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b")
-        self.assertEqual(self.env("aftereffects", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b")
+        # nvcuda=d: no CUDA on AMD (Discussion #73, test_nvcuda_parity.py).
+        self.assertEqual(self.env("photoshop", amd)["WINEDLLOVERRIDES"], "dwrite=b;nvcuda=d")
+        self.assertEqual(self.env("lightroom", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;nvcuda=d")
+        self.assertEqual(self.env("lightroomcc", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;nvcuda=d")
+        self.assertEqual(self.env("aftereffects", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;nvcuda=d")
         for app in NVAPI_APPS:
             self.assertNotIn("DXVK_ENABLE_NVAPI", self.env(app, amd), app)
             self.assertEqual(self.env(app, NVIDIA)["DXVK_ENABLE_NVAPI"], "1", app)
@@ -186,7 +190,7 @@ class ProfileEnv(unittest.TestCase):
         with open(os.path.join(self.prefix, "neutron-env.conf"), "w") as f:
             f.write("WINEDLLOVERRIDES=foo=d\n")
         got = self.env("aftereffects", WITHOUT_NVIDIA["amd"])
-        self.assertEqual(got["WINEDLLOVERRIDES"], "foo=d;ucrtbase=n,b;dwrite=b")
+        self.assertEqual(got["WINEDLLOVERRIDES"], "foo=d;ucrtbase=n,b;dwrite=b;nvcuda=d")
 
     def test_a_value_the_caller_set_is_left_alone(self):
         # The gate stops ADDING the variable; it never removes one the user chose to set.

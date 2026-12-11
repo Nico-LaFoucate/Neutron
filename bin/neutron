@@ -383,17 +383,89 @@ def nvidia_gpu_expected(gpus):
         return False
 
 
+# More places an NVIDIA GPU that CUDA could use shows up, for cuda_gpu_expected (2026-12-11, Discussion #73). Each is
+# read without touching the GPU itself: /dev nodes are only looked up (never opened), and the PCI vendor, class and
+# driver link are values the kernel keeps in memory, so a laptop's runtime-suspended dGPU stays asleep. (lspci reads
+# each device's config space, which wakes it -- and lspci may not exist at all, e.g. in a NixOS FHS environment.)
+NVIDIA_DEV_NODES = "/dev/nvidia[0-9]*"               # one per GPU NVIDIA's driver has (made by nvidia-modprobe/udev)
+PCI_DEVICES = "/sys/bus/pci/devices"
+# Drivers that hold an NVIDIA GPU away from NVIDIA's own one: no CUDA on that GPU while they have it.
+NVIDIA_NON_CUDA_DRIVERS = ("nouveau", "vfio-pci", "pci-stub")
+
+
+def _pci_nvidia_cuda_candidate(pci=None):
+    """True when the PCI bus has an NVIDIA display controller (class 0x03xxxx: VGA or 3D) that nouveau or a VM
+    passthrough driver does not hold: on NVIDIA's driver, or on none yet (libcuda's nvidia-modprobe can still load
+    NVIDIA's module). NVIDIA's audio and USB-C functions on the same card are not display class and do not count."""
+    for dev in glob.glob(os.path.join(pci or PCI_DEVICES, "*")):
+        try:
+            with open(os.path.join(dev, "vendor")) as f:
+                if f.read().strip().lower() != NVIDIA_PCI_VENDOR:
+                    continue
+            with open(os.path.join(dev, "class")) as f:
+                if not f.read().strip().lower().startswith("0x03"):
+                    continue
+        except OSError:
+            continue
+        driver = os.path.join(dev, "driver")
+        if not os.path.lexists(driver) or \
+                os.path.basename(os.path.realpath(driver)) not in NVIDIA_NON_CUDA_DRIVERS:
+            return True
+    return False
+
+
 def cuda_gpu_expected(gpus):
-    """False only when the kernel lists GPUs, none runs NVIDIA's own driver, and NVIDIA's driver reports no GPU
-    either. CUDA exists only on NVIDIA's own driver (not on nouveau, AMD or Intel), so this gates the profile
-    variables that exist only for our nvcuda (CUDA_ONLY_ENV). As in nvidia_gpu_expected, an empty list means the
-    GPUs could not be read, so it keeps the settings CUDA was tested with."""
+    """False only when the kernel lists GPUs, none runs NVIDIA's own driver, and nothing else says an NVIDIA GPU
+    CUDA could use is there: NVIDIA's driver reports no GPU (/proc/driver/nvidia/gpus), there is no /dev/nvidiaN
+    node, and the PCI bus has no NVIDIA display controller outside nouveau/VM passthrough. CUDA exists only on
+    NVIDIA's own driver (not on nouveau, AMD or Intel). Gates the profile variables that exist only for our nvcuda
+    (CUDA_ONLY_ENV) and, where it is False, nvcuda itself (_apply_nvcuda_parity). Every doubt keeps CUDA: as in
+    nvidia_gpu_expected, an empty list means the GPUs could not be read (a container without /sys/class/drm), so it
+    keeps the settings CUDA was tested with."""
     if not gpus or any(v == NVIDIA_PCI_VENDOR and drv == "nvidia" for v, drv in gpus):
         return True
     try:
-        return bool(os.listdir(NVIDIA_PROC_GPUS))
+        if os.listdir(NVIDIA_PROC_GPUS):
+            return True
     except OSError:
+        pass
+    if glob.glob(NVIDIA_DEV_NODES):
+        return True
+    return _pci_nvidia_cuda_candidate()
+
+
+# nvcuda.dll only where Windows would have it (GitHub Neutron Discussion #73, 2026-12-11). Reporter's words:
+# "FilmImpact GPU effects (Impact-Glitch.prm) fail with 'Error setting up GPU device 90021/100' and render magenta"
+# (AMD Strix Halo APU, NVIDIA's libcuda.so.1 installed, no NVIDIA GPU). Impact-Glitch.prm (bundled with Premiere
+# 2026) takes its CUDA path whenever nvcuda.dll LOADS (LoadLibrary + GetProcAddress cuInit, rva 0x15e5a0); 90021
+# is its CUDA-setup error and 100 is CUDA's own "no CUDA device". Windows has nvcuda.dll only where NVIDIA's driver
+# is installed, so on an AMD- or Intel-only PC the plugin never tries CUDA. Every Neutron prefix has our nvcuda.dll
+# (natives.json), and it loads wherever libcuda.so.1 exists -- here NVIDIA's library without an NVIDIA GPU. So where
+# cuda_gpu_expected() is False a launch gets nvcuda=d: the prefix behaves as that Windows PC does. A WINEDLLOVERRIDES
+# entry naming nvcuda (the caller's or neutron-env.conf's) wins; NEUTRON_NVCUDA_AUTO_OFF=0 (gate "nvcuda-auto-off")
+# turns this off.
+_NVCUDA_OVERRIDE_RE = re.compile(r"(^|[;,])\s*nvcuda(\.dll)?\s*([,=;]|$)", re.I)
+
+
+def nvcuda_auto_off_state(env, gpus):
+    """("off", why) when a launch with `env` on this machine gets nvcuda=d, else ("on", why). For the launch log."""
+    if env.get("NEUTRON_NVCUDA_AUTO_OFF") == "0":
+        return "on", "NEUTRON_NVCUDA_AUTO_OFF=0"
+    if cuda_gpu_expected(gpus):
+        return "on", "NVIDIA GPU found" if gpus else "GPUs not readable, CUDA kept"
+    if _NVCUDA_OVERRIDE_RE.search(env.get("WINEDLLOVERRIDES", "")):
+        return "on", "WINEDLLOVERRIDES names nvcuda"
+    return "off", "no NVIDIA GPU found"
+
+
+def _apply_nvcuda_parity(env, gpus):
+    """Add nvcuda=d to env's WINEDLLOVERRIDES where Windows would have no nvcuda.dll (see _NVCUDA_OVERRIDE_RE).
+    Returns True when it was added. Call AFTER the caller's, neutron-env.conf's and the profile's overrides are in."""
+    if nvcuda_auto_off_state(env, gpus)[0] != "off":
         return False
+    pre = env.get("WINEDLLOVERRIDES", "").strip(";")
+    env["WINEDLLOVERRIDES"] = (pre + ";nvcuda=d") if pre else "nvcuda=d"
+    return True
 
 
 # Adobe apps on a machine with an NVIDIA GPU on NVIDIA's own driver next to another vendor's GPU (a laptop's
@@ -1194,6 +1266,8 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         # LAST so they still win a same-DLL conflict; anything naming a different DLL survives.
         _pre = env.get("WINEDLLOVERRIDES", "").strip(";")
         env["WINEDLLOVERRIDES"] = (_pre + ";" + overrides) if _pre else overrides
+    # No nvcuda.dll where Windows would have none: no GPU CUDA could use (Discussion #73, _NVCUDA_OVERRIDE_RE).
+    _apply_nvcuda_parity(env, gpus)
     if profile.get("nvapi") and nvidia:
         env["DXVK_ENABLE_NVAPI"] = "1"
     # Adobe apps on an NVIDIA + other-vendor machine see only the NVIDIA GPU (HYBRID_ADOBE_GPU_FILTER, Neutron#49).
@@ -8644,6 +8718,13 @@ def cmd_prefix_remove(args):
 # ⛔ Only list a gate here once its fix has SHIPPED. This is the bisect surface for released
 # behaviour, not a dumping ground for every getenv in the tree.
 NEUTRON_GATES = {
+    "nvcuda-auto-off": {
+        "env": "NEUTRON_NVCUDA_AUTO_OFF", "default": True,
+        "what": "no nvcuda.dll (CUDA) on a machine without an NVIDIA GPU, as on a Windows PC without NVIDIA's driver",
+        "why": "with NVIDIA's CUDA library installed but no NVIDIA GPU, plugins took a CUDA path that cannot work "
+               "(FilmImpact \"Error setting up GPU device 90021/100\", magenta frames; Discussion #73). Turn it off "
+               "if an app on a machine with an NVIDIA GPU says it found no CUDA device.",
+    },
     "cef-composition": {
         "env": "NEUTRON_CEF_COMPOSITION", "default": True,
         "what": "CEF/CEP panels (CEPHtmlEngine) get DirectComposition swap chains, as on Windows",
@@ -9730,6 +9811,10 @@ def cmd_launch(args):
     # The profile itself: ONE function computes it for this launch and for neutron-appenv.conf below.
     _applied = _apply_app_env(env, args.app, profile, prefix, dxvk_conf,
                               protected=set(os.environ) | _from_flag, exe=exe)
+    # For the launch log: whether nvcuda was turned off, judged on the overrides as they were BEFORE that step.
+    _nvcuda = nvcuda_auto_off_state(
+        dict(env, WINEDLLOVERRIDES=os.environ.get("WINEDLLOVERRIDES", _applied.get("WINEDLLOVERRIDES", ""))),
+        drm_gpus())
     if program:
         # The name this exe's neutron-appenv.conf section carries, so Wine leaves this direct launch alone.
         env["NEUTRON_APP"] = _program_appenv_app(prefix, exe) or args.app
@@ -9996,6 +10081,7 @@ def cmd_launch(args):
                           "    wine    : %s\n"
                           "    display : %s\n"
                           "    gpus    : %s\n"
+                          "    nvcuda  : %s (%s)\n"
                           "    nofile  : %s\n"
                           "    nvapi   : DXVK_ENABLE_NVAPI=%s  WINEDLLOVERRIDES=%s\n"
                           "    egl     : __EGL_VENDOR_LIBRARY_FILENAMES=%s\n"
@@ -10004,7 +10090,7 @@ def cmd_launch(args):
                           % (_rtname, time.strftime("%Y-%m-%d %H:%M:%S"),
                              args.app, profile["name"], exe, prefix,
                              _prefix_stamp(prefix), wine, display_mode, _gpus,
-                             nofile_summary(),
+                             _nvcuda[0], _nvcuda[1], nofile_summary(),
                              env.get("DXVK_ENABLE_NVAPI", "(unset)"),
                              env.get("WINEDLLOVERRIDES", "(unset)"),
                              env.get("__EGL_VENDOR_LIBRARY_FILENAMES", "(unset: system default)"),

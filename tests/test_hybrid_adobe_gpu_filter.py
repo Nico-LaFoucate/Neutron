@@ -32,6 +32,9 @@ def _load_cli():
 
 N = _load_cli()
 N.NVIDIA_PROC_GPUS = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "gpus")
+# ... nor its /dev/nvidiaN nodes or its PCI bus (cuda_gpu_expected, Discussion #73).
+N.NVIDIA_DEV_NODES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "nvidia[0-9]*")
+N.PCI_DEVICES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "pci")
 
 VARS = N.HYBRID_ADOBE_GPU_FILTER_VARS
 HYBRID = {

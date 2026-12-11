@@ -41,6 +41,9 @@ def _load_cli():
 N = _load_cli()
 # This machine's own NVIDIA driver must not answer for the fake GPU lists below.
 N.NVIDIA_PROC_GPUS = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "gpus")
+# ... nor its /dev/nvidiaN nodes or its PCI bus (cuda_gpu_expected, Discussion #73).
+N.NVIDIA_DEV_NODES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "nvidia[0-9]*")
+N.PCI_DEVICES = os.path.join(tempfile.gettempdir(), "neutron-test-no-such-dir", "pci")
 
 KEY = "NEUTRON_DXVK_EXPORT_TEXTURES"
 NVIDIA = [("0x10de", "nvidia")]
