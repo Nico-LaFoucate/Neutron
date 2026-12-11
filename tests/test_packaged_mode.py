@@ -211,12 +211,59 @@ class VersionAndDoctor(unittest.TestCase):
             lay = Layout(tmp)
             home = PerUser(tmp)
             with home.patched(), mock.patch.object(N, "PACKAGED", lay.packaged()), \
-                    mock.patch.object(N.shutil, "which", side_effect=lambda n: os.path.join(home.local_bin, n)):
+                    mock.patch.object(N.shutil, "which", side_effect=lambda n, path=None: os.path.join(home.local_bin, n)):
                 c = N._packaged_doctor_check()
         self.assertTrue(c["ok"])
         self.assertTrue(c["warning"])
         self.assertIn("is %s, not the package's" % os.path.join(home.local_bin, "neutron"), c["detail"])
         self.assertIn("moves it aside", c["detail"])
+
+
+class NixFhs(unittest.TestCase):
+    """The Nix package runs the CLI inside its FHS environment as /usr/bin/neutron, a folder users never see (NixOS:
+    /usr/bin holds only `env`), with PATH = <its /usr/bin> + the user's PATH. Found in the NixOS 26.11 VM (pkgnix,
+    12-11): the adopt hint said `/usr/bin/neutron setup --yes`, a command that does not exist there."""
+    def _nix(self, tmp):
+        lay = Layout(tmp)
+        profile = os.path.join(tmp, "run", "current-system", "sw", "bin")
+        for n in ("neutron", "mudhut"):
+            _exe(os.path.join(profile, n))
+        m = dict(lay.packaged(), menu_path=[profile, "~/.nix-profile/bin"])
+        return lay, profile, m
+
+    def test_hints_name_the_command_users_have(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lay, profile, m = self._nix(tmp)
+            u = PerUser(tmp)
+            with u.patched(), mock.patch.object(N, "PACKAGED", m):
+                self.assertEqual(N.packaged_command_path(), os.path.join(profile, "neutron"))
+                step = N._adopt_per_user_install(SimpleNamespace(json=True, yes=False))
+                c = N._packaged_doctor_check()
+        want = "`%s setup" % os.path.join(profile, "neutron")
+        self.assertIn(want, step["detail"])
+        self.assertIn(want, c["detail"])
+        self.assertNotIn(lay.cli, step["detail"] + c["detail"])
+
+    def test_without_menu_path_the_hint_is_the_packages_own_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lay = Layout(tmp)
+            with mock.patch.object(N, "PACKAGED", lay.packaged()):
+                self.assertEqual(N.packaged_command_path(), lay.cli)
+                self.assertIsNone(N._packaged_private_dir())
+
+    def test_shadow_check_looks_past_the_private_usr_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lay, profile, m = self._nix(tmp)
+            u = PerUser(tmp)
+            usr_bin = os.path.dirname(lay.cli)
+            with u.patched(), mock.patch.object(N, "PACKAGED", m):
+                self.assertEqual(N._packaged_private_dir(), usr_bin)
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([usr_bin, u.local_bin, profile])}):
+                    shadow = N._shadowing_commands()
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([usr_bin, profile, u.local_bin])}):
+                    clean = N._shadowing_commands()
+        self.assertEqual(shadow, [("neutron", os.path.join(u.local_bin, "neutron"))])
+        self.assertEqual(clean, [])
 
 
 class PerUser:

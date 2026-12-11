@@ -176,13 +176,37 @@ def menu_path(local_bin):
     base = [local_bin, "/usr/local/bin", "/usr/bin", "/bin"]
     if not PACKAGED:
         return ":".join(base)
-    extra = PACKAGED.get("menu_path")
+    dirs = _packaged_menu_dirs() or [os.path.dirname(PACKAGED["cli"])]
+    return ":".join(dict.fromkeys(dirs + base))
+
+
+def _packaged_menu_dirs():
+    """The marker's menu_path folders, `~` and $VARS expanded, absolute ones only; [] when it names none."""
+    extra = (PACKAGED or {}).get("menu_path")
     if isinstance(extra, str):
         extra = [extra]
     dirs = [os.path.expanduser(os.path.expandvars(d)) for d in extra if isinstance(d, str) and d] \
         if isinstance(extra, list) else []
-    dirs = [d for d in dirs if os.path.isabs(d)] or [os.path.dirname(PACKAGED["cli"])]
-    return ":".join(dict.fromkeys(dirs + base))
+    return [d for d in dirs if os.path.isabs(d)]
+
+
+def _packaged_private_dir():
+    """The folder this CLI was started from when users never see it, else None. The Nix package runs the CLI inside
+    its FHS environment, where it is /usr/bin/neutron; outside it, on NixOS, /usr/bin holds only `env`. The marker's
+    menu_path then names the folders users find `neutron` in, and this folder is not one of them."""
+    dirs = _packaged_menu_dirs()
+    own = os.path.dirname((PACKAGED or {}).get("cli") or "")
+    return own if PACKAGED and dirs and own not in dirs else None
+
+
+def packaged_command_path(name="neutron"):
+    """The package's `neutron` (or `mudhut`) as a user can type it in a terminal: the first menu_path folder that has
+    it (NixOS: /run/current-system/sw/bin/neutron), else the package's own path (/usr/bin/neutron)."""
+    for d in _packaged_menu_dirs():
+        c = os.path.join(d, name)
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return (PACKAGED or {}).get("cli") if name == "neutron" else packaged_tool(name)
 
 # The proven launcher env (from ~/.local/bin/premiere). Single source of truth.
 PREMIERE_SUBPATH = os.path.join(
@@ -16434,9 +16458,15 @@ def _shadowing_commands():
     """[(command, path)] for `neutron`/`mudhut` on PATH that are not the package's (a link or wrapper of the user's
     own, or a per-user copy adopt has not moved yet): they run instead of the package's."""
     out = []
+    # Inside the Nix package's FHS environment PATH starts with its private /usr/bin, where `neutron` is always the
+    # package's: look past it, at the PATH the user's own shell has (the rest of it), and compare with the command
+    # the user would type (packaged_command_path).
+    private = _packaged_private_dir()
+    path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                           if d and os.path.normpath(d) != private) if private else None
     for name in ("neutron", "mudhut"):
-        found = shutil.which(name)
-        mine = PACKAGED.get("cli") if name == "neutron" else packaged_tool("mudhut")
+        found = shutil.which(name, path=path)
+        mine = packaged_command_path(name)
         if found and mine and os.path.realpath(found) != os.path.realpath(mine):
             out.append((name, found))
     return out
@@ -16452,7 +16482,7 @@ def _packaged_doctor_check():
     bits = ["`%s` on your PATH is %s, not the package's: it runs instead" % (n, p) for n, p in shadow]
     if left:
         bits.append("an earlier per-user install is still there (%s): `%s setup` moves it aside"
-                    % (", ".join(left), PACKAGED["cli"]))
+                    % (", ".join(left), packaged_command_path()))
     return {"name": "package", "ok": True, "warning": True, "detail": "; ".join(bits)}
 
 
@@ -16472,7 +16502,7 @@ def _adopt_per_user_install(args):
         if args.json or not sys.stdin.isatty():
             return dict(step, status="waiting",
                         detail="an earlier per-user install of Neutron is here; run `%s setup --yes` to move it "
-                               "aside so the package's copy is used" % PACKAGED["cli"])
+                               "aside so the package's copy is used" % packaged_command_path())
         print("[neutron] Neutron is now installed by %s. An earlier per-user install is still here and would run "
               "instead of it:" % packaged_label(), file=sys.stderr)
         for p in move:
