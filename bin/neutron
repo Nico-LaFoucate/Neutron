@@ -90,6 +90,100 @@ NEUTRON_DATA_DIR = os.path.join(
 # What `neutron setup` installed (component -> version); read by --version.
 NEUTRON_INSTALLED_JSON = os.path.join(NEUTRON_DATA_DIR, "installed.json")
 
+# --- packaged mode (packaging plan, phase 0; his "Yes" 2026-12-11) --------------------------------------------------
+# A distro package (AUR, Nix flake, later COPR/apt) installs this CLI, Mud Hut and Collider system-wide, plus a marker
+# file next to the CLI: <folder of the CLI>/../share/neutron/packaged.json (/usr/bin/neutron ->
+# /usr/share/neutron/packaged.json; inside a Nix store folder the same rule finds the store's copy, so no path is
+# hardcoded). With the marker, the package manager owns the CLI, Mud Hut and Collider: setup/update never copy them
+# into the home folder, never link ~/.local/bin, never write Collider's menu entry, and never ask for a password (the
+# package declares the system packages and loads ntsync). They still install and update the neutron-wine runtimes
+# (never part of a package: prefixes pin runtimes, several live side by side), Microsoft's files and Adobe's ACCCx,
+# and move prefixes. Without the marker nothing changes. NEUTRON_PACKAGED=0 turns the mode off (our own testing).
+# Marker fields (drafts/cli/packaged.json): channel, package, update_command, remove_command, provides {cli, mudhut,
+# collider, ntsync_autoload, system_dependencies}; optional: versions {mudhut, collider} (the package knows them),
+# menu_path [folders put first on PATH in the menu entries the CLI writes; `~` and $VARS expanded; default: the CLI's
+# own folder. NixOS needs it: the folder a menu launch finds `neutron` in, never a /nix/store path].
+PACKAGE_NAME = "neutron-collider"        # his pick 12-11 (AUR: neutron-collider-bin); a marker's "package" wins
+PACKAGED_MARKER = os.path.join("share", "neutron", "packaged.json")
+PACKAGED_ASIDE_DIR = os.path.join(NEUTRON_DATA_DIR, "replaced-by-package")   # adopt moves per-user copies here
+
+
+def _find_packaged_marker():
+    """The marker's fields plus "marker" (its path) and "cli" (this CLI's path as started), or None when this CLI was
+    not installed by a package. Looked up beside the CLI as started and as resolved (a /usr/bin link into /opt or a
+    store folder). Never inside the CLI's own data folder: ~/.local/bin/../share/neutron/ IS that folder, and no
+    package installs there."""
+    if os.environ.get("NEUTRON_PACKAGED") == "0":
+        return None
+    own = tuple({NEUTRON_DATA_DIR.rstrip(os.sep) + os.sep, os.path.realpath(NEUTRON_DATA_DIR) + os.sep})
+    for cli in dict.fromkeys((os.path.abspath(__file__), os.path.realpath(__file__))):
+        path = os.path.normpath(os.path.join(os.path.dirname(cli), "..", PACKAGED_MARKER))
+        if path.startswith(own) or os.path.realpath(path).startswith(own):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return dict(data, marker=path, cli=cli)
+    return None
+
+
+PACKAGED = _find_packaged_marker()
+
+
+def packaged_label():
+    """"the aur package (neutron-collider-bin)": how the user's install is named in messages."""
+    p = PACKAGED or {}
+    return "the %s package (%s)" % (p.get("channel") or "distribution", p.get("package") or PACKAGE_NAME)
+
+
+def packaged_command(kind="update"):
+    """The marker's update_command / remove_command, else a generic phrase."""
+    cmd = (PACKAGED or {}).get(kind + "_command")
+    return cmd.strip() if isinstance(cmd, str) and cmd.strip() else "your package manager"
+
+
+def packaged_info():
+    """What --version, doctor, setup and uninstall report about the package (JSON)."""
+    p = PACKAGED or {}
+    return {"channel": p.get("channel"), "package": p.get("package") or PACKAGE_NAME,
+            "update_command": packaged_command("update"), "remove_command": packaged_command("remove"),
+            "marker": p.get("marker")}
+
+
+def packaged_tool(name):
+    """The package's `mudhut` or `neutron-collider`: the marker's absolute path, else the one beside the CLI, else the
+    marker's name (or `name`) on PATH. None when the package does not provide it or it is missing."""
+    key = {"mudhut": "mudhut", "neutron-collider": "collider"}[name]
+    given = ((PACKAGED or {}).get("provides") or {}).get(key, True)
+    if given is False:
+        return None
+    cands = ([given] if isinstance(given, str) and os.path.isabs(given) else []) \
+        + [os.path.join(os.path.dirname((PACKAGED or {}).get("cli") or os.path.abspath(__file__)), name)]
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return shutil.which(given if isinstance(given, str) and given and not os.path.isabs(given) else name)
+
+
+def menu_path(local_bin):
+    """The PATH every menu entry the CLI writes spells out (a menu launch may not have ~/.local/bin). Not packaged:
+    exactly `<local_bin>:/usr/local/bin:/usr/bin:/bin`, as always. Packaged: the folder(s) the packaged `neutron` is
+    found in come first (the marker's menu_path, else the CLI's folder as started), so an older per-user copy in
+    ~/.local/bin never runs instead of the package's, and NixOS (nothing in /usr/bin) finds it at all."""
+    base = [local_bin, "/usr/local/bin", "/usr/bin", "/bin"]
+    if not PACKAGED:
+        return ":".join(base)
+    extra = PACKAGED.get("menu_path")
+    if isinstance(extra, str):
+        extra = [extra]
+    dirs = [os.path.expanduser(os.path.expandvars(d)) for d in extra if isinstance(d, str) and d] \
+        if isinstance(extra, list) else []
+    dirs = [d for d in dirs if os.path.isabs(d)] or [os.path.dirname(PACKAGED["cli"])]
+    return ":".join(dict.fromkeys(dirs + base))
+
 # The proven launcher env (from ~/.local/bin/premiere). Single source of truth.
 PREMIERE_SUBPATH = os.path.join(
     "drive_c", "Program Files", "Adobe",
@@ -9298,6 +9392,11 @@ def cmd_runtime_install(args):
                      "hint": f"is release v{version} published on {repo}?"},
                     EX_FAIL, args.json)
 
+        # min_cli (packaging plan 4.3): a runtime that needs a newer CLI is not installed by this one.
+        too_old = _min_cli_problem(manifest)
+        if too_old:
+            die(dict(too_old, version=version), EX_FAIL, args.json)
+
         sha_want = manifest.get("sha256")
         artifact = manifest.get("artifact") or f"{name}.tar.xz"
         art_url = manifest.get("url") or (
@@ -10895,7 +10994,7 @@ def register_app_desktop_entries(prefix):
             "StartupWMClass=%s\n"
             "StartupNotify=false\n"
             % (disp_name, p["name"],
-               desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
+               desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)),
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % wm_class), app_id,
                desktop_exec_arg(prefix), exec_arg,
@@ -12300,6 +12399,7 @@ def doctor_text(checks):
         verdict += " (%d warning%s)" % (warnings, "" if warnings == 1 else "s")
     w = max([len(n) for _, n, _ in rows] or [0])
     return "\n".join(["Neutron doctor: " + verdict]
+                     + (["  installed by %s (CLI %s)" % (packaged_label(), CLI_VERSION)] if PACKAGED else [])
                      + [("  %-8s %-*s  %s" % (st, w, n, d)).rstrip() for st, n, d in rows])
 
 
@@ -12309,10 +12409,12 @@ def cmd_doctor(args):
     NOTE: schema PROVISIONAL (v0-unstable), same ordering caveat as prefix info.
     """
     checks = doctor_checks(args.prefix)
+    if PACKAGED:
+        checks.append(_packaged_doctor_check())
     healthy = doctor_healthy(checks)
     if args.json:
         emit({"ok": True, "healthy": healthy, "checks": checks,
-              "_schema": "provisional-v0"}, True)
+              "_schema": "provisional-v0", **({"installed_by": packaged_info()} if PACKAGED else {})}, True)
     else:
         print(doctor_text(checks))
     return EX_OK if healthy else EX_FAIL
@@ -12388,17 +12490,22 @@ def version_info():
     except (OSError, ValueError):
         pass
     mudhut = None
-    if shutil.which("mudhut"):
+    # Packaged: the package's own mudhut and the versions the package names (installed.json is a per-user setup's).
+    mh_exe = packaged_tool("mudhut") if PACKAGED else shutil.which("mudhut") and "mudhut"
+    if mh_exe:
         try:
-            mudhut = subprocess.run(["mudhut", "--version"], capture_output=True, text=True,
+            mudhut = subprocess.run([mh_exe, "--version"], capture_output=True, text=True,
                                     timeout=5).stdout.strip().removeprefix("mudhut ") or None
         except Exception:
             mudhut = None
+    pkg_versions = ((PACKAGED or {}).get("versions") or {}) if PACKAGED else None
     out = {"ok": True, "cli": cli,
            "neutron_wine": _runtime_version_of(wine),
            "neutron_wine_installed": _installed_runtime_versions(),
-           "mudhut": mudhut or installed.get("mudhut"),
-           "collider": installed.get("collider")}
+           "mudhut": mudhut or (pkg_versions.get("mudhut") if PACKAGED else installed.get("mudhut")),
+           "collider": pkg_versions.get("collider") if PACKAGED else installed.get("collider")}
+    if PACKAGED:
+        out["installed_by"] = packaged_info()
     return out
 
 
@@ -12409,7 +12516,9 @@ def version_text(out):
         + ("   (%d versions installed)" % len(out["neutron_wine_installed"])
            if len(out["neutron_wine_installed"]) > 1 else ""),
         "Mud Hut        " + (out["mudhut"] or "not installed"),
-        "Collider       " + (out["collider"] or "unknown")])
+        "Collider       " + (out["collider"] or "unknown")]
+        + (["Installed by   %s; update it with: %s" % (packaged_label(), out["installed_by"]["update_command"])]
+           if out.get("installed_by") else []))
 
 
 def cmd_version(args):
@@ -14202,7 +14311,7 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
             "MimeType=%s\n"
             "StartupNotify=false\n"
             % (os.path.basename(os.path.normpath(prefix)),
-               desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
+               desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)),
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % (pinned_version or _menu_runtime_version())),
                desktop_exec_arg(prefix), COLLIDER_ICON, "".join(m + ";" for m in mimes)))
     changed = False
@@ -14286,7 +14395,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                 "StartupWMClass=%s\n"
                 "StartupNotify=false\n"
                 % (disp_name, prog["name"],
-                   desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME),
+                   desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)),
                    desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % pinned_version),
                    desktop_exec_arg("NEUTRON_WAYLAND_APP_ID=%s" % ident), desktop_exec_arg(prog["id"]),
                    desktop_exec_arg(prefix), " %u" if mimes else "", ident if have_icon else COLLIDER_ICON,
@@ -16230,6 +16339,8 @@ def _install_runtime(args, src_dir=None, version=None):
     except (ValueError, IndexError):
         raise RuntimeError("runtime install produced no result")
     if not res.get("ok"):
+        if res.get("min_cli"):
+            raise RuntimeNeedsNewerCli(res)
         raise RuntimeError(res.get("reason", "runtime install failed"))
     return res["version"], res["status"]
 
@@ -16259,7 +16370,7 @@ def _collider_desktop_entry(appimage):
     if os.path.exists(os.path.join(APPS_DIR, "collider.desktop")):
         refresh_desktop_caches(APPS_DIR)
         return "kept the existing collider.desktop"
-    path = ":".join([LOCAL_BIN, "/usr/local/bin", "/usr/bin", "/bin"])
+    path = menu_path(LOCAL_BIN)
     os.makedirs(APPS_DIR, exist_ok=True)
     with open(os.path.join(APPS_DIR, "neutron-collider.desktop"), "w") as f:
         f.write("[Desktop Entry]\nType=Application\nName=Neutron Collider\n"
@@ -16270,6 +16381,188 @@ def _collider_desktop_entry(appimage):
                 "Categories=Graphics;Photography;AudioVideo;\n")
     refresh_desktop_caches(APPS_DIR)
     return "menu entry added"
+
+
+# --- packaged mode: setup's pieces (PACKAGED, near the top) -------------------------------------------------------
+def _ours_collider_entry(path):
+    """True when `path` is the Collider menu entry a per-user setup wrote (_collider_desktop_entry: it runs the
+    per-user AppImage). A user's own entry, or the package's, is never ours."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return "Name=Neutron Collider" in text and any(
+        l.startswith("Exec=") and "Collider.AppImage" in l for l in text.splitlines())
+
+
+def _per_user_copies():
+    """The pieces of an earlier per-user install (`neutron setup` without a package) that a package supersedes, in
+    the order adopt moves them: the ~/.local/bin links setup made (only links into Neutron's data folder: the
+    _link_on_path rule; a file or a link of the user's own is never ours), the copied CLI and Mud Hut, the Collider
+    AppImage and the menu entry that runs it. Runtimes, prefixes, Microsoft's and Adobe's files are not in it."""
+    data = os.path.realpath(NEUTRON_DATA_DIR) + os.sep
+    out = [os.path.join(LOCAL_BIN, n) for n in ("neutron", "mudhut")
+           if os.path.islink(os.path.join(LOCAL_BIN, n))
+           and os.path.realpath(os.path.join(LOCAL_BIN, n)).startswith(data)]
+    out += [p for p in (os.path.join(NEUTRON_BIN_DIR, "neutron"), os.path.join(NEUTRON_BIN_DIR, "mudhut"),
+                        os.path.join(NEUTRON_COLLIDER_DIR, "Collider.AppImage")) if os.path.lexists(p)]
+    entry = os.path.join(APPS_DIR, "neutron-collider.desktop")
+    if _ours_collider_entry(entry):
+        out.append(entry)
+    return out
+
+
+def _menu_entries_with_old_path():
+    """Neutron's menu entries whose Exec spells the per-user PATH (~/.local/bin first) instead of menu_path's."""
+    old = desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME)
+    new = desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME))
+    if old == new:
+        return []
+    out = []
+    for p in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                if any(l.startswith("Exec=env " + old + " ") for l in f.read().splitlines()):
+                    out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def _shadowing_commands():
+    """[(command, path)] for `neutron`/`mudhut` on PATH that are not the package's (a link or wrapper of the user's
+    own, or a per-user copy adopt has not moved yet): they run instead of the package's."""
+    out = []
+    for name in ("neutron", "mudhut"):
+        found = shutil.which(name)
+        mine = PACKAGED.get("cli") if name == "neutron" else packaged_tool("mudhut")
+        if found and mine and os.path.realpath(found) != os.path.realpath(mine):
+            out.append((name, found))
+    return out
+
+
+def _packaged_doctor_check():
+    """doctor's "package" check (packaged mode only): a warning when an older per-user copy or a command of the
+    user's own comes before the package's on PATH, or a per-user copy is still there (PLAN.md 8.3)."""
+    left = _per_user_copies()
+    shadow = _shadowing_commands()
+    if not left and not shadow:
+        return {"name": "package", "ok": True, "detail": "installed by %s" % packaged_label()}
+    bits = ["`%s` on your PATH is %s, not the package's: it runs instead" % (n, p) for n, p in shadow]
+    if left:
+        bits.append("an earlier per-user install is still there (%s): `%s setup` moves it aside"
+                    % (", ".join(left), PACKAGED["cli"]))
+    return {"name": "package", "ok": True, "warning": True, "detail": "; ".join(bits)}
+
+
+def _adopt_per_user_install(args):
+    """Packaged setup/update: move an earlier per-user install aside so the package's CLI, Mud Hut and Collider are
+    the ones that run (PLAN.md 8.3), and point Neutron's menu entries at the packaged CLI. Moved, never deleted, into
+    PACKAGED_ASIDE_DIR/<time>/ with moved.json (where each came from); runtimes, prefixes, Microsoft's and Adobe's
+    files stay. A menu entry's Exec only gets its PATH rewritten (menu_path); nothing else in it changes. Asks in a
+    terminal; with --json or no terminal it needs --yes and otherwise only says what it would do. Returns a step,
+    or None when there is nothing to adopt."""
+    move = _per_user_copies()
+    entries = _menu_entries_with_old_path()
+    if not move and not entries:
+        return None
+    step = {"step": "adopt", "ok": True, "found": move, "menu_entries": entries}
+    if not getattr(args, "yes", False):
+        if args.json or not sys.stdin.isatty():
+            return dict(step, status="waiting",
+                        detail="an earlier per-user install of Neutron is here; run `%s setup --yes` to move it "
+                               "aside so the package's copy is used" % PACKAGED["cli"])
+        print("[neutron] Neutron is now installed by %s. An earlier per-user install is still here and would run "
+              "instead of it:" % packaged_label(), file=sys.stderr)
+        for p in move:
+            print("[neutron]     " + p, file=sys.stderr)
+        if entries:
+            print("[neutron] and %d menu entr%s still start the per-user `neutron` first."
+                  % (len(entries), "y" if len(entries) == 1 else "ies"), file=sys.stderr)
+        print("[neutron] Move the per-user copies aside (kept in %s) and point the menu entries at the package? "
+              "Your runtimes, prefixes and apps stay." % PACKAGED_ASIDE_DIR, file=sys.stderr)
+        try:
+            if input("[neutron] Move them aside? [y/N] ").strip().lower() not in ("y", "yes"):
+                return dict(step, status="kept", detail="kept the per-user install; it runs instead of the package's")
+        except EOFError:
+            return dict(step, status="kept", detail="kept the per-user install; it runs instead of the package's")
+    aside = os.path.join(PACKAGED_ASIDE_DIR, time.strftime("%Y%m%d-%H%M%S"))
+    moved, failed = {}, []
+    for p in move:
+        dest = os.path.join(aside, p.replace(os.sep, "_").lstrip("_"))
+        try:
+            os.makedirs(aside, exist_ok=True)
+            shutil.move(p, dest)
+            moved[p] = dest
+        except OSError as e:
+            failed.append(f"{p}: {e}")
+    if moved:
+        with open(os.path.join(aside, "moved.json"), "w") as f:
+            json.dump({"moved": moved, "why": "replaced by " + packaged_label()}, f, indent=2)
+            f.write("\n")
+    old = "Exec=env " + desktop_exec_arg("PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % HOME) + " "
+    new = "Exec=env " + desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)) + " "
+    rewritten = []
+    for p in entries:
+        try:
+            with open(p, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            lines = [new + l[len(old):] if l.startswith(old) else l for l in lines]
+            with open(p + ".part", "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            os.replace(p + ".part", p)
+            rewritten.append(p)
+        except OSError as e:
+            failed.append(f"{p}: {e}")
+    if moved or rewritten:
+        refresh_desktop_caches(APPS_DIR)
+    return dict(step, ok=not failed, status="adopted", moved=moved, rewritten=rewritten, failed=failed,
+                detail="moved %d per-user cop%s aside to %s; %d menu entr%s now start the package's `neutron`"
+                       % (len(moved), "y" if len(moved) == 1 else "ies", aside, len(rewritten),
+                          "y" if len(rewritten) == 1 else "ies") + (f"; failed: {failed}" if failed else ""))
+
+
+def _packaged_prereq_plan(plan):
+    """prereq_plan when packaged: never a command to run as root (no sudo, no pkexec; Collider runs a plan's command
+    through pkexec). The package declares these system packages, so a missing one is the package's problem."""
+    if not plan.get("missing"):
+        return plan
+    return dict(plan, command=None, can_install=False,
+                how="they come with %s: reinstall or update it (%s); if they are still missing, please report it"
+                    % (packaged_label(), packaged_command("update")))
+
+
+def _packaged_ntsync_detail(status):
+    """ntsync's line when packaged: reported, never turned on with a password."""
+    if status != "available":
+        return NTSYNC_DETAIL.get(status)
+    if ((PACKAGED or {}).get("provides") or {}).get("ntsync_autoload"):
+        return ("your kernel has ntsync and the package turns it on at the next start of the computer; to use it "
+                "now: sudo modprobe ntsync")
+    return ("your kernel has ntsync but it isn't turned on. Turn it on once: "
+            "sudo sh -c 'echo ntsync > /etc/modules-load.d/ntsync.conf && modprobe ntsync'")
+
+
+class RuntimeNeedsNewerCli(RuntimeError):
+    """_install_runtime: the runtime's manifest asks for a newer CLI (min_cli)."""
+    def __init__(self, res):
+        super().__init__(res.get("reason"))
+        self.res = res
+
+
+def _min_cli_problem(manifest):
+    """None, or the refusal when the runtime's manifest names a min_cli newer than this CLI (PLAN.md 4.3): a
+    packaged CLI can lag the runtime releases, and some runtimes need a matching CLI. No min_cli = no constraint."""
+    need = manifest.get("min_cli") if isinstance(manifest, dict) else None
+    need = str(need).strip().lstrip("v") if need else ""
+    if not need or _release_version_key(CLI_VERSION) >= _release_version_key(need):
+        return None
+    hint = ("Update the Neutron package first, then run `neutron update` again. To update the package: %s"
+            % packaged_command("update") if PACKAGED else "Run `neutron update` again: it updates the CLI first")
+    return {"ok": False, "reason": "neutron-wine %s needs Neutron CLI %s or newer (this is %s)"
+                                   % (manifest.get("version"), need, CLI_VERSION),
+            "min_cli": need, "cli": CLI_VERSION, "hint": hint}
 
 
 def _ntsync_enable_cmd():
@@ -16568,7 +16861,7 @@ def _setup_checks():
     elif _mode is None:
         warnings.append("no Wayland or X11 session found: setup works, but the apps need a desktop "
                         "session to start in")
-    if LOCAL_BIN not in os.environ.get("PATH", "").split(":"):
+    if not PACKAGED and LOCAL_BIN not in os.environ.get("PATH", "").split(":"):
         warnings.append(f"{LOCAL_BIN} is not on your PATH; add it so `neutron` and `mudhut` work "
                         "in a terminal")
     return problems, warnings
@@ -16579,7 +16872,8 @@ def cmd_setup(args, updating=False):
     Adobe's ACCCx through it), Collider, menu entries, ntsync."""
     what = "update" if updating else "setup"
     problems, warnings = _setup_checks()
-    plan = _plan_with_ntsync(prereq_plan(), args)
+    # Packaged: no root command, ever (the package declares the system packages); a missing one is reported.
+    plan = _plan_with_ntsync(_packaged_prereq_plan(prereq_plan()) if PACKAGED else prereq_plan(), args)
     ntsync_tried = False
     # Only when the missing packages are all that stops setup (installing them can't fix an old glibc).
     others = [p for p in problems if not p.startswith(("the 32-bit", "cabextract"))]
@@ -16595,7 +16889,8 @@ def cmd_setup(args, updating=False):
         if failed and problems:
             plan["failed"] = failed
     if problems:
-        die({"ok": False, "reason": "; ".join(problems), "warnings": warnings, "prereqs": plan},
+        die({"ok": False, "reason": "; ".join(problems + ([plan["how"]] if PACKAGED and plan.get("how") else [])),
+             "warnings": warnings, "prereqs": plan, **({"installed_by": packaged_info()} if PACKAGED else {})},
             EX_DEP, args.json)
     for w in warnings:
         log("⚠️  " + w)
@@ -16603,6 +16898,7 @@ def cmd_setup(args, updating=False):
     inst = _installed()
     first = not updating and not inst.get("installed_at")
     steps = []
+    needs_cli = None          # the runtime's min_cli refusal, when this CLI is too old for the latest runtime
 
     def step(name, fn):
         event(args, event="progress", stage=name, msg=f"{what}: {name}")
@@ -16612,6 +16908,17 @@ def cmd_setup(args, updating=False):
         except Exception as e:                        # report every piece, never stop half-way
             steps.append({"step": name, "ok": False, "detail": str(e)})
             log(f"{name}: {e}")
+
+    def do_cli_packaged():
+        note = "managed by %s; update it with: %s" % (packaged_label(), packaged_command("update"))
+        if updating and not src:
+            try:
+                latest = _gh_latest("neutron")["version"]
+                if latest and _release_version_key(latest) > _release_version_key(CLI_VERSION):
+                    note = "%s is out; update %s with: %s" % (latest, packaged_label(), packaged_command("update"))
+            except Exception:                         # only a hint: no answer from GitHub changes nothing
+                pass
+        return {"version": CLI_VERSION, "status": "package", "path": PACKAGED["cli"], "note": note}
 
     def do_cli():
         kept = {}
@@ -16637,7 +16944,18 @@ def cmd_setup(args, updating=False):
         return {"version": ver, "path": path, "link": _link_on_path("neutron", path), **kept}
 
     def do_runtime():
-        ver, status = _install_runtime(args, src, getattr(args, "runtime_version", None))
+        nonlocal needs_cli
+        try:
+            ver, status = _install_runtime(args, src, getattr(args, "runtime_version", None))
+        except RuntimeNeedsNewerCli as e:
+            # min_cli: keep the runtime this CLI already has (prefixes stay on it) and say what to update first.
+            have_rt = inst.get("neutron_wine") if inst.get("neutron_wine") in _installed_runtime_versions() \
+                else next(iter(_installed_runtime_versions()), None)
+            needs_cli = e.res
+            if not have_rt:
+                raise RuntimeError("%s. %s" % (e.res["reason"], e.res["hint"]))
+            inst["neutron_wine"] = have_rt
+            return {"version": have_rt, "status": "kept", "note": "kept: %s. %s" % (e.res["reason"], e.res["hint"])}
         inst["neutron_wine"] = ver
         return {"version": ver, "status": status}
 
@@ -16646,6 +16964,32 @@ def cmd_setup(args, updating=False):
         if not r["ok"]:
             raise RuntimeError("; ".join(f"{k}: {v}" for k, v in r["failed"].items()))
         return {"downloaded": len(r["fetched"]), "already": len(r["present"])}
+
+    def do_mudhut_packaged():
+        # The package's Mud Hut, never a per-user copy; it still fetches Adobe's ACCCx into the home folder.
+        mh = packaged_tool("mudhut")
+        if not mh:
+            raise RuntimeError("Mud Hut, which %s installs, was not found; reinstall the package (%s)"
+                               % (packaged_label(), packaged_command("update")))
+        r = subprocess.run([mh, "accc"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, timeout=900)
+        if r.returncode != 0:
+            raise RuntimeError("Adobe's Creative Cloud package could not be downloaded: "
+                               + (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+        ver = ((PACKAGED.get("versions") or {}).get("mudhut")) or "package"
+        return {"version": ver, "status": "package", "path": mh, "accc": "ready",
+                "note": "managed by %s" % packaged_label()}
+
+    def do_collider_packaged():
+        col = packaged_tool("neutron-collider")
+        ver = ((PACKAGED.get("versions") or {}).get("collider")) or "package"
+        if ((PACKAGED.get("provides") or {}).get("collider", True)) is False:
+            return {"status": "not in the package", "note": "Collider is not part of %s" % packaged_label()}
+        if not col:
+            raise RuntimeError("Collider, which %s installs, was not found; reinstall the package (%s)"
+                               % (packaged_label(), packaged_command("update")))
+        return {"version": ver, "status": "package", "path": col,
+                "note": "managed by %s (its menu entry comes with the package)" % packaged_label()}
 
     def do_mudhut():
         dest = os.path.join(NEUTRON_BIN_DIR, "mudhut")
@@ -16669,13 +17013,17 @@ def cmd_setup(args, updating=False):
             inst["collider"] = ver or "local"
         return {"version": inst["collider"], "path": dest, "menu": _collider_desktop_entry(dest)}
 
-    step("cli", do_cli)
+    if PACKAGED:
+        adopt = _adopt_per_user_install(args)
+        if adopt:
+            steps.append(adopt)
+    step("cli", do_cli_packaged if PACKAGED else do_cli)
     step("neutron-wine", do_runtime)
     step("microsoft", do_microsoft)
     if not getattr(args, "no_mudhut", False):
-        step("mudhut", do_mudhut)
+        step("mudhut", do_mudhut_packaged if PACKAGED else do_mudhut)
     if not getattr(args, "no_collider", False):
-        step("collider", do_collider)
+        step("collider", do_collider_packaged if PACKAGED else do_collider)
     # The Premiere home-screen window rule and its setting were removed in 1.0.0-beta.2: take down
     # a rule an earlier version installed. Silent when there is none.
     try:
@@ -16685,8 +17033,12 @@ def cmd_setup(args, updating=False):
     except (OSError, subprocess.SubprocessError):
         pass
     if not getattr(args, "no_ntsync", False):
-        st = _ntsync_step(args, ntsync_tried)
-        steps.append({"step": "ntsync", "ok": True, "status": st, "detail": NTSYNC_DETAIL.get(st)})
+        if PACKAGED:                                  # reported only: never a password prompt
+            st = ntsync_status()
+            steps.append({"step": "ntsync", "ok": True, "status": st, "detail": _packaged_ntsync_detail(st)})
+        else:
+            st = _ntsync_step(args, ntsync_tried)
+            steps.append({"step": "ntsync", "ok": True, "status": st, "detail": NTSYNC_DETAIL.get(st)})
     if updating:
         step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
                                         if k not in ("step", "ok")})
@@ -16727,6 +17079,10 @@ def cmd_setup(args, updating=False):
     _save_installed(inst)
 
     out = {"ok": all(s["ok"] for s in steps), "steps": steps, "warnings": warnings}
+    if PACKAGED:
+        out["installed_by"] = packaged_info()
+    if needs_cli:
+        out["needs_newer_cli"] = needs_cli
     if updating:
         out["prefixes_on_older_runtimes"] = _prefixes_behind(inst.get("neutron_wine"),
                                                              [x["prefix"] for x in left])
@@ -17081,7 +17437,7 @@ def cmd_uninstall(args):
     asked (a separate question; default keep). ntsync stays enabled."""
     owned = [os.path.join(NEUTRON_DATA_DIR, d) for d in
              ("runtimes", "microsoft", "bin", "collider", "accc", "mudhut-tools", "logs", "icon-stamps",
-              "prefs-check", "superseded-desktop-entries")]
+              "prefs-check", "superseded-desktop-entries", os.path.basename(PACKAGED_ASIDE_DIR))]
     owned.append(NEUTRON_INSTALLED_JSON)
     owned.append(POST_UPDATE_MARKER)
     owned.append(NEUTRON_PREFIXES_JSON)
@@ -17181,6 +17537,11 @@ def cmd_uninstall(args):
     out = {"ok": not failed, "removed": len(plan["remove"]) - len(failed), "failed": failed,
            "prefixes_not_removed": kept, "kept_for_your_prefixes": plan["kept_for_your_prefixes"],
            "note": "ntsync stays enabled (it is a system setting other Wine programs use too)"}
+    if PACKAGED:
+        # The package's own files (the CLI, Mud Hut, Collider in /usr or the Nix store) are the package manager's.
+        out["installed_by"] = packaged_info()
+        out["package_note"] = ("Neutron itself is installed by %s; remove it with your package manager: %s"
+                               % (packaged_label(), packaged_command("remove")))
     if args.json:
         emit(out, True)
     else:
@@ -17191,6 +17552,8 @@ def cmd_uninstall(args):
             print("[neutron] Kept what your prefixes need: " + ", ".join(plan["kept_for_your_prefixes"])
                   + ". `neutron setup` brings the rest back.")
         print("[neutron] " + out["note"] + ".")
+        if PACKAGED:
+            print("[neutron] " + out["package_note"])
     return EX_OK if out["ok"] else EX_FAIL
 
 
