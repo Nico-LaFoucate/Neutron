@@ -1,0 +1,18 @@
+{
+  "_comment": "The released files the flake installs. Rewritten by the release automation after the owner's approval (packaging/nix/update-sources.py); hashes are the sha256 GitHub publishes for each asset (SRI form). Nothing else is downloaded by the build.",
+  "cli": {
+    "version": "1.0.0-beta.50",
+    "url": "https://github.com/Nico-LaFoucate/Neutron/releases/download/v1.0.0-beta.50/neutron",
+    "hash": "sha256-wSYysTiS0j5pgYabRQtoYdw/j97Q5eeuh8XwX2yTgy0="
+  },
+  "mudhut": {
+    "version": "0.3.14",
+    "url": "https://github.com/Nico-LaFoucate/Mud-Hut/releases/download/v0.3.14/mudhut",
+    "hash": "sha256-L7+h2n+cKkcyaJRKWgjLErVeJiWI/e48o30ORy/1uLA="
+  },
+  "collider": {
+    "version": "0.1.21",
+    "url": "https://github.com/Nico-LaFoucate/Collider/releases/download/v0.1.21/Collider-x86_64.AppImage",
+    "hash": "sha256-XwuU87YZlRsISpNQKGNLsCEm4W1AAQIimEZt6CNbLkg="
+  }
+}

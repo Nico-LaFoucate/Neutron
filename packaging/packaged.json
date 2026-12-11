@@ -1,0 +1,14 @@
+{
+  "_comment": "Shared template of the packaged-mode marker. A package installs it as <prefix>/share/neutron/packaged.json, the CLI finds it at <folder of the CLI>/../share/neutron/packaged.json (bin/neutron, near the top). Each package overrides channel, package, update_command, remove_command and, where needed, menu_path and provides (packaging/nix/package.nix does it for the flake).",
+  "channel": "",
+  "package": "neutron-collider",
+  "update_command": "",
+  "remove_command": "",
+  "provides": {
+    "cli": true,
+    "mudhut": "mudhut",
+    "collider": "neutron-collider",
+    "ntsync_autoload": false,
+    "system_dependencies": true
+  }
+}
