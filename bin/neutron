@@ -16464,7 +16464,7 @@ def _adopt_per_user_install(args):
     terminal; with --json or no terminal it needs --yes and otherwise only says what it would do. Returns a step,
     or None when there is nothing to adopt."""
     move = _per_user_copies()
-    entries = _menu_entries_with_old_path()
+    entries = [e for e in _menu_entries_with_old_path() if e not in move]   # the per-user Collider entry moves
     if not move and not entries:
         return None
     step = {"step": "adopt", "ok": True, "found": move, "menu_entries": entries}
@@ -16490,7 +16490,8 @@ def _adopt_per_user_install(args):
     aside = os.path.join(PACKAGED_ASIDE_DIR, time.strftime("%Y%m%d-%H%M%S"))
     moved, failed = {}, []
     for p in move:
-        dest = os.path.join(aside, p.replace(os.sep, "_").lstrip("_"))
+        rel = os.path.relpath(p, HOME) if p.startswith(HOME.rstrip(os.sep) + os.sep) else p
+        dest = os.path.join(aside, rel.replace(os.sep, "_").lstrip("_"))     # ~/.local/bin/neutron -> .local_bin_neutron
         try:
             os.makedirs(aside, exist_ok=True)
             shutil.move(p, dest)
@@ -16518,9 +16519,10 @@ def _adopt_per_user_install(args):
     if moved or rewritten:
         refresh_desktop_caches(APPS_DIR)
     return dict(step, ok=not failed, status="adopted", moved=moved, rewritten=rewritten, failed=failed,
-                detail="moved %d per-user cop%s aside to %s; %d menu entr%s now start the package's `neutron`"
+                detail="moved %d per-user cop%s aside to %s; %d menu entr%s now start%s the package's `neutron`"
                        % (len(moved), "y" if len(moved) == 1 else "ies", aside, len(rewritten),
-                          "y" if len(rewritten) == 1 else "ies") + (f"; failed: {failed}" if failed else ""))
+                          "y" if len(rewritten) == 1 else "ies", "s" if len(rewritten) == 1 else "")
+                       + (f"; failed: {failed}" if failed else ""))
 
 
 def _packaged_prereq_plan(plan):

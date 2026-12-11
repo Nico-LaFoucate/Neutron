@@ -156,6 +156,33 @@ class MenuPath(unittest.TestCase):
         self.assertIn("path = menu_path(LOCAL_BIN)", src)
 
 
+class MenuWriter(unittest.TestCase):
+    """A real menu writer (the prefix's link entry) in both modes."""
+    def _entry(self, packaged):
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = os.path.join(tmp, "applications")
+            st = contextlib.ExitStack()
+            with st:
+                if packaged:
+                    st.enter_context(mock.patch.object(N, "PACKAGED", dict(MARKER, cli="/opt/pkg/bin/neutron")))
+                st.enter_context(mock.patch.object(N, "APPS_DIR", apps))
+                st.enter_context(mock.patch.object(N, "_prefix_link_entry_schemes_wanted", return_value=["foo"]))
+                for k in ("refresh_desktop_caches", "_set_default_scheme_handlers", "xdg_mime_default"):
+                    if hasattr(N, k):
+                        st.enter_context(mock.patch.object(N, k, lambda *a, **kw: None))
+                st.enter_context(mock.patch.object(N.subprocess, "run"))
+                N.register_prefix_link_entry(os.path.join(tmp, "P"), "11.10-247")
+                path = N._link_entry_path(os.path.join(tmp, "P"))
+                with open(path) as f:
+                    return next(l for l in f.read().splitlines() if l.startswith("Exec="))
+
+    def test_paths(self):
+        self.assertTrue(self._entry(False).startswith(
+            "Exec=env PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin " % N.HOME))
+        self.assertTrue(self._entry(True).startswith(
+            "Exec=env PATH=/opt/pkg/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin " % N.HOME))
+
+
 class VersionAndDoctor(unittest.TestCase):
     def test_version_names_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,10 +235,10 @@ class PerUser:
         os.makedirs(self.local_bin)
         os.symlink(os.path.join(self.bin, "neutron"), os.path.join(self.local_bin, "neutron"))
         os.makedirs(self.apps)
-        with open(os.path.join(self.apps, "neutron-collider.desktop"), "w") as f:
-            f.write("[Desktop Entry]\nName=Neutron Collider\nExec=env PATH=x %s\n"
-                    % os.path.join(self.collider, "Collider.AppImage"))
         self.old_path = "PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % N.HOME
+        with open(os.path.join(self.apps, "neutron-collider.desktop"), "w") as f:   # as _collider_desktop_entry
+            f.write("[Desktop Entry]\nName=Neutron Collider\nExec=env %s %s\n"
+                    % (N.desktop_exec_arg(self.old_path), os.path.join(self.collider, "Collider.AppImage")))
         self.entry = os.path.join(self.apps, "neutron-photoshop.desktop")
         self.entry_text = ("[Desktop Entry]\nName=Photoshop\nExec=env %s NEUTRON_WINE_VERSION=11.10-247 neutron "
                            "launch photoshop --prefix /p\nIcon=x\n" % N.desktop_exec_arg(self.old_path))
