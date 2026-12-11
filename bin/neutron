@@ -9996,6 +9996,7 @@ def cmd_launch(args):
                           "    wine    : %s\n"
                           "    display : %s\n"
                           "    gpus    : %s\n"
+                          "    nofile  : %s\n"
                           "    nvapi   : DXVK_ENABLE_NVAPI=%s  WINEDLLOVERRIDES=%s\n"
                           "    egl     : __EGL_VENDOR_LIBRARY_FILENAMES=%s\n"
                           "    gates   : %s\n"
@@ -10003,6 +10004,7 @@ def cmd_launch(args):
                           % (_rtname, time.strftime("%Y-%m-%d %H:%M:%S"),
                              args.app, profile["name"], exe, prefix,
                              _prefix_stamp(prefix), wine, display_mode, _gpus,
+                             nofile_summary(),
                              env.get("DXVK_ENABLE_NVAPI", "(unset)"),
                              env.get("WINEDLLOVERRIDES", "(unset)"),
                              env.get("__EGL_VENDOR_LIBRARY_FILENAMES", "(unset: system default)"),
@@ -11419,6 +11421,111 @@ def ntsync_status():
     return "missing"
 
 
+# GitHub Neutron Discussion #73 (Premiere Pro on AMD, ALT Linux, 2026-12). Reporter's words: "Crash after a while:
+# 'Too many open files' with ~5600 ntsync descriptors. The login session ceiling was 16384 (set by
+# /etc/security/limits.d/90-samba.conf)."
+# Windows handles are not file descriptors (a process may hold ~16 million). Under Wine with ntsync every event, mutex
+# and semaphore is an open file in the program AND one in wineserver, which holds them for every program in the prefix.
+# Wine raises its soft limit to the hard one and no further (ntdll/unix/loader.c set_max_limit, server/main.c
+# init_limits), so at the hard limit creating an event fails and the app crashes. Lab, 2026-12-11 (runtime 247,
+# Premiere 2026, one 15-minute session): Premiere held ~4,300, wineserver peaked at 17,041 -- past a 16,384 limit --
+# and several Adobe apps share one wineserver. Only root can raise a hard limit, so doctor names the line that set it
+# and the file that raises it; Neutron never runs sudo for this. Below NOFILE_MIN is a problem; the advice asks for
+# NOFILE_WANTED, systemd's own default hard limit (v240+), which most distributions give a desktop session.
+NOFILE_MIN = 65536
+NOFILE_WANTED = 524288
+NOFILE_DROPIN = "/etc/security/limits.d/99-neutron.conf"
+PAM_LIMITS_DIR = "/etc/security"
+# NixOS builds /etc from its configuration: a hand-made file in /etc/security is not how a limit is set there (and the
+# packaged-mode Nix users are on it). /etc/NIXOS is the file every NixOS system has.
+NIXOS_MARKER = "/etc/NIXOS"
+NIXOS_NOFILE_FIX = ('security.pam.loginLimits = [ { domain = "*"; type = "-"; item = "nofile"; value = "%d"; } ];'
+                    % NOFILE_WANTED)
+
+
+def nofile_hard_limit():
+    """This process's hard RLIMIT_NOFILE (what `neutron launch` passes on to Wine), or None if unlimited/unreadable."""
+    try:
+        import resource
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    except (ImportError, OSError, ValueError):
+        return None
+    return None if hard == resource.RLIM_INFINITY else hard
+
+
+def nofile_limit_sources(base=None):
+    """Every pam_limits line that sets the hard 'nofile' limit, in the order PAM reads them (limits.conf, then
+    limits.d/*.conf sorted as in the C locale): [(path, domain, value, line)], value None for unlimited/infinity
+    and -1 if unreadable. Read-only; files this user cannot read are skipped."""
+    base = base or PAM_LIMITS_DIR
+    files = [os.path.join(base, "limits.conf")] + sorted(glob.glob(os.path.join(base, "limits.d", "*.conf")))
+    out = []
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split("#", 1)[0].split()
+            if len(fields) != 4 or fields[2].lower() != "nofile" or fields[1] not in ("hard", "-"):
+                continue
+            v = fields[3].lower()
+            value = None if v in ("unlimited", "infinity") else int(v) if v.isdigit() else -1
+            out.append((path, fields[0], value, " ".join(fields)))
+    return out
+
+
+def nofile_problem(hard=-1, sources=None, base=None):
+    """None when the open-file limit is high enough for the Adobe apps, else the text doctor prints: the limit, the
+    line that set it when one is found, and how to raise it. `hard` -1 = read this process's limit."""
+    hard = nofile_hard_limit() if hard == -1 else hard
+    if hard is None or hard >= NOFILE_MIN:
+        return None
+    base = base or PAM_LIMITS_DIR
+    sources = nofile_limit_sources(base) if sources is None else sources
+    # The line that set it: the last one PAM read with exactly this value, else the last one below NOFILE_MIN.
+    culprit = ([s for s in sources if s[2] == hard] or [s for s in sources if s[2] is not None and s[2] < NOFILE_MIN]
+               or [None])[-1]
+    dropin = os.path.join(base, "limits.d", os.path.basename(NOFILE_DROPIN))
+    dropin_raises = any(p == dropin and (v is None or v >= NOFILE_MIN) for p, _, v, _ in sources)
+    nixos = os.path.exists(NIXOS_MARKER)
+    if culprit:
+        where = " (set by %s: \"%s\")" % (culprit[0], culprit[3])
+    elif nixos:
+        where = " (on NixOS, security.pam.loginLimits or systemd's DefaultLimitNOFILE sets it)"
+    else:
+        where = (" (no line in %s/limits.conf or limits.d sets it; systemd's DefaultLimitNOFILE in "
+                 "/etc/systemd/system.conf or user.conf may)" % base)
+    text = ("a program may open at most %d files%s. Under Wine every Windows event, mutex and semaphore is an open "
+            "file, and wineserver holds one for each of them in every program of the prefix (17,000 in one Premiere "
+            "Pro session in our tests), so Adobe apps crash with \"Too many open files\" after a while. "
+            % (hard, where))
+    # A '*' line in a later file wins over an earlier '*' line, but a line naming a user or group outranks any '*'
+    # line, and a file read after 99-neutron.conf wins over it: then only that line itself can be changed.
+    later = culprit and os.path.dirname(culprit[0]) == os.path.dirname(dropin) and \
+        os.path.basename(culprit[0]) > os.path.basename(dropin)
+    if nixos:
+        return text + ("To raise it: add %s to your NixOS configuration, rebuild, then log out and back in."
+                       % NIXOS_NOFILE_FIX)
+    if culprit and (culprit[1] != "*" or later):
+        return text + ("To raise it (needs your password): change the value on that line to %d, then log out and "
+                       "back in." % NOFILE_WANTED)
+    if dropin_raises:
+        return text + ("%s already raises it: log out and back in (a new terminal is not enough)."
+                       % NOFILE_DROPIN)
+    return text + ("To raise it (needs your password): create %s with the two lines \"* soft nofile %d\" and "
+                   "\"* hard nofile %d\", then log out and back in." % (NOFILE_DROPIN, NOFILE_WANTED, NOFILE_WANTED))
+
+
+def nofile_summary():
+    """One line for the launch log: the hard open-file limit Wine gets, and a warning below NOFILE_MIN."""
+    hard = nofile_hard_limit()
+    return "%s (hard limit)%s" % (hard or "unlimited",
+                                  "  WARNING: below %d, Adobe apps can crash with \"Too many open files\"; "
+                                  "run `neutron doctor`" % NOFILE_MIN if hard and hard < NOFILE_MIN else "")
+
+
 NTSYNC_DETAIL = {
     "active": "active",
     "available": "your kernel has ntsync but it isn't turned on — run `neutron setup` to enable "
@@ -12116,6 +12223,11 @@ def doctor_checks(prefix_arg=None):
     check("ntsync", True, NTSYNC_DETAIL[_nts])
     if _nts != "active":
         checks[-1]["warning"] = True
+
+    # The open-file limit Wine inherits (Discussion #73): too low and the Adobe apps crash after a while. Advice only.
+    _nofile = nofile_problem()
+    check("open-files", not _nofile,
+          _nofile or "a program may open up to %s files" % (nofile_hard_limit() or "unlimited"))
 
     # GPUs: each one's vendor, kernel driver and Vulkan driver, and on an AMD machine the OpenCL that
     # Premiere, After Effects and Media Encoder need. Warnings at most, and a check that trips over an
