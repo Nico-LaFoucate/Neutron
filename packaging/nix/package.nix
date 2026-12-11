@@ -27,7 +27,7 @@ let
       channel = "nix-flake";
       package = "neutron-collider";
       update_command = "nix flake update neutron (then rebuild your system or home profile)";
-      remove_command = "remove programs.neutron.enable (or the neutron package) from your configuration and rebuild";
+      remove_command = "remove programs.neutron.enable (or the neutron-collider package) from your configuration, then rebuild";
       # Where a menu launch finds the `neutron` command on NixOS: the system profile, the per-user profile (NixOS
       # users.users.<name>.packages, home-manager), and `nix profile install`. Nothing is in /usr/bin there.
       menu_path = [ "/run/current-system/sw/bin" "/etc/profiles/per-user/$USER/bin"
@@ -95,9 +95,6 @@ let
     ];
     # The graphics drivers come from the system (/run/opengl-driver and /run/opengl-driver-32 on NixOS:
     # hardware.graphics.enable + enable32Bit, which the module turns on), as with Steam.
-    profile = ''
-      export NEUTRON_NIX=1
-    '';
     meta.mainProgram = name;
   };
 in

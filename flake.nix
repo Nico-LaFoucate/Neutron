@@ -27,10 +27,26 @@
         inherit neutron-collider;
       };
       apps.${system} = {
-        default = { type = "app"; program = "${neutron-collider}/bin/neutron-collider"; };
-        neutron-collider = { type = "app"; program = "${neutron-collider}/bin/neutron-collider"; };
-        neutron = { type = "app"; program = "${neutron-collider}/bin/neutron"; };
-        mudhut = { type = "app"; program = "${neutron-collider}/bin/mudhut"; };
+        default = {
+          type = "app";
+          program = "${neutron-collider}/bin/neutron-collider";
+          meta.description = "Neutron Collider (the app)";
+        };
+        neutron-collider = {
+          type = "app";
+          program = "${neutron-collider}/bin/neutron-collider";
+          meta.description = "Neutron Collider (the app)";
+        };
+        neutron = {
+          type = "app";
+          program = "${neutron-collider}/bin/neutron";
+          meta.description = "The neutron command (CLI)";
+        };
+        mudhut = {
+          type = "app";
+          program = "${neutron-collider}/bin/mudhut";
+          meta.description = "Mud Hut (Adobe installer helper)";
+        };
       };
       overlays.default = final: prev: {
         neutron-collider = final.callPackage ./packaging/nix/package.nix { };

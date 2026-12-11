@@ -31,8 +31,8 @@ in
     hardware.graphics.enable = true;
     hardware.graphics.enable32Bit = true;
     boot.kernelModules = lib.mkIf cfg.ntsync [ "ntsync" ];
-    # Wine opens /dev/ntsync as the user. systemd's own rule (50-udev-default.rules) only covers it on newer
-    # systemd versions; this one makes sure.
+    # Wine opens /dev/ntsync as the user. NixOS 26.11's systemd (262) has no rule for it, so the node would be
+    # root-only (checked in the NixOS 26.11 VM, 12-11).
     services.udev.extraRules = lib.mkIf cfg.ntsync ''
       KERNEL=="ntsync", MODE="0666"
     '';
