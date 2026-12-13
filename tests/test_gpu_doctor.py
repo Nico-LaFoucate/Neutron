@@ -57,6 +57,7 @@ PCI_IDS = """\
 RX6750 = ("0x1002", "0x73df", 100301)       # gfx1031
 RX7900 = ("0x1002", "0x744c", 110000)       # gfx1100
 RX5700 = ("0x1002", "0x731f", 100100)       # gfx1010
+RX570 = ("0x1002", "0x67df", 80003)          # gfx803 (Polaris)
 STRIX = ("0x1002", "0x1586", 110501)         # gfx1151 (Radeon 8060S, 40 CUs)
 RAPHAEL = ("0x1002", "0x164e", 100306)      # gfx1036 (Ryzen 7000/9000 iGPU)
 CEZANNE = ("0x1002", "0x1638", 90012)       # gfx90c
@@ -312,11 +313,39 @@ class AmdMachine(Base):
         self.assertEqual(c["opencl-loader"]["detail"], "/usr/lib/libOpenCL.so.1")
         self.assertEqual(c["gpu"]["gpus"][0]["gfx"], "gfx1031")
 
-    def test_without_rocm(self):
+    def test_without_rocm_with_rusticl(self):
+        # The runtime presents Rusticl as AMD's driver when ROCm is missing: a GPU path, not a warning.
         self.r.amd_desktop(rocm=False).rusticl()
-        self.assertWarning(self.checks()["amd-rocm-opencl"], "not installed", "render on the CPU",
-                           "Mesa's Rusticl", "rocm-opencl-runtime (Arch, CachyOS)", "rocm-opencl (Fedora",
-                           "rocm-opencl-icd (Ubuntu")
+        c = self.checks()["amd-rocm-opencl"]
+        self.assertClean(c)
+        for n in ("ROCm OpenCL is not installed", "the GPU through Mesa's Rusticl OpenCL",
+                  "/etc/OpenCL/vendors/rusticl.icd", "rocm-opencl-runtime (Arch, CachyOS)"):
+            self.assertIn(n, c["detail"])
+        self.assertNotIn("render on the CPU", c["detail"])
+
+    def test_without_any_amd_opencl(self):
+        self.r.amd_desktop(rocm=False)
+        self.assertWarning(self.checks()["amd-rocm-opencl"], "neither AMD's ROCm OpenCL nor Mesa's OpenCL",
+                           "render on the CPU", "rocm-opencl-runtime (Arch, CachyOS)", "rocm-opencl (Fedora",
+                           "rocm-opencl-icd (Ubuntu", "opencl-mesa (Arch, CachyOS)", "mesa-opencl-icd (Ubuntu")
+
+    def test_polaris_with_rusticl(self):
+        self.r.amd_desktop(ids=RX570, rocm=False).rusticl()
+        c = self.checks()["amd-rocm-opencl"]
+        self.assertClean(c)
+        self.assertIn("AMD's ROCm does not support", c["detail"])
+        self.assertIn("the GPU through Mesa's Rusticl OpenCL", c["detail"])
+
+    def test_polaris_without_opencl(self):
+        self.r.amd_desktop(ids=RX570, rocm=False)
+        self.assertWarning(self.checks()["amd-rocm-opencl"], "AMD's ROCm does not support", "render on the CPU",
+                           "Install Mesa's OpenCL", "opencl-mesa (Arch, CachyOS)", "mesa-libOpenCL (Fedora)")
+
+    def test_polaris_with_rocm_and_rusticl(self):
+        # With a ROCm platform present the runtime leaves Rusticl as it is (Windows has one AMD platform).
+        self.r.amd_desktop(ids=RX570).rusticl()
+        self.assertWarning(self.checks()["amd-rocm-opencl"], "AMD's ROCm OpenCL is installed",
+                           "render on the CPU", "when AMD's ROCm OpenCL is not installed")
 
     def strix(self, cwsr=19185664, rocm_version=None):
         self.r.amd_desktop(ids=STRIX)
@@ -345,31 +374,21 @@ class AmdMachine(Base):
     def test_strix_halo_kernel_without_the_bump(self):
         self.assertClean(self.strix(cwsr=13942784, rocm_version="6.3.2"))
 
-    # Mesa's Rusticl is not a GPU path for these apps on the Latest runtime (11.10-247 presents no Rusticl as AMD),
-    # so this CLI keeps beta.51's wording for it, also next to the cwsr check.
-    RUSTICL_IS_CPU = ("AMD's ROCm OpenCL is not installed, so Premiere, After Effects and Media Encoder render on "
-                      "the CPU: they accept only AMD's own OpenCL (found: Mesa's Rusticl). Install ")
-
-    def test_rusticl_without_rocm_still_means_cpu(self):
-        self.r.amd_desktop(rocm=False).rusticl()
-        c = self.checks()["amd-rocm-opencl"]
-        self.assertWarning(c, self.RUSTICL_IS_CPU)
-        self.assertTrue(c["detail"].startswith(self.RUSTICL_IS_CPU), c["detail"])
-        self.assertNotIn("through Mesa's Rusticl", c["detail"])
-
     def test_strix_halo_rusticl_without_rocm_no_cwsr_warning(self):
-        # No ROCm: the cwsr check does not apply; Rusticl is reported as before (CPU).
+        # No ROCm: the cwsr check does not apply; Rusticl is the GPU path.
         self.r.amd_desktop(ids=STRIX, rocm=False).rusticl()
         kfd_props(self.r, "simd_per_cu 2\nctl_stack_size 16384\ncwsr_size 19185664\n")
         c = self.checks()["amd-rocm-opencl"]
-        self.assertTrue(c["detail"].startswith(self.RUSTICL_IS_CPU), c["detail"])
+        self.assertClean(c)
+        self.assertIn("the GPU through Mesa's Rusticl OpenCL", c["detail"])
         self.assertNotIn("queue save area", c["detail"])
 
     def test_strix_halo_rocm_632_with_rusticl_installed_too(self):
+        # ROCm present: the runtime leaves Rusticl as it is, so the cwsr warning stands.
         self.r.rusticl()
         c = self.strix(rocm_version="6.3.2")
         self.assertWarning(c, "19185664", "13942784", "ROCm 6.3.2 can't create GPU queues", "7.2.1 or newer")
-        self.assertNotIn("Rusticl", c["detail"])
+        self.assertNotIn("through Mesa's Rusticl", c["detail"])
 
     def test_rocm_version_from_directory_name(self):
         self.r.lib("opt/rocm-6.3.2/lib/libamdocl64.so")

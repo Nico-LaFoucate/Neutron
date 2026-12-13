@@ -11724,6 +11724,7 @@ OPENCL_VENDORS_DIR = "etc/OpenCL/vendors"
 OPENCL_LOADER_HINT = "ocl-icd (Arch, Fedora), ocl-icd-libopencl1 (Debian, Ubuntu), libOpenCL1 (openSUSE)"
 ROCM_OPENCL_HINT = ("rocm-opencl-runtime (Arch, CachyOS), rocm-opencl (Fedora, openSUSE Tumbleweed), "
                     "rocm-opencl-icd (Ubuntu 25.10+, Debian 13+)")
+MESA_OPENCL_HINT = "opencl-mesa (Arch, CachyOS), mesa-libOpenCL (Fedora), mesa-opencl-icd (Ubuntu 24.04+, Debian 13+)"
 # 64-bit library directories the dynamic linker searches, plus whatever /etc/ld.so.conf adds (ROCm
 # puts libamdocl64.so in /opt/rocm/lib and adds that directory there).
 LIB_DIRS = ("usr/lib64", "usr/lib/x86_64-linux-gnu", "usr/lib", "lib64", "lib/x86_64-linux-gnu", "lib",
@@ -12111,18 +12112,39 @@ def gpu_checks(gpus, root="/", env=None):
                     "/sys/class/kfd)" % _gpu_label(g))
         return "AMD's ROCm does not support %s" % _gpu_label(g, gfx=True)
 
+    # Without AMD's own OpenCL the runtime presents Mesa's Rusticl to these apps the way AMD's Windows
+    # driver presents the GPU (wine opencl, 11.10-249+), so Rusticl is a GPU path too -- but only when
+    # no ROCm platform is installed: Windows has one AMD platform, and the runtime then leaves Rusticl as it is.
+    rusticl = [i for i in icds if i["kind"] == "rusticl" and i["path"]]
+    via_mesa = ("Neutron gives %s the GPU through Mesa's Rusticl OpenCL (%s)"
+                % (apps, _shown(rusticl[0]["icd"], root))) if rusticl else ""
     if not usable:
-        c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
-             "detail": "; ".join(why_not(g) for g in amd) +
-                       ", so %s render on the CPU, not on the GPU" % apps}
+        reasons = "; ".join(why_not(g) for g in amd)
+        if rusticl and not rocm:
+            c = {"name": "amd-rocm-opencl", "ok": True, "detail": reasons + ". " + via_mesa}
+        elif rusticl:
+            c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
+                 "detail": "%s, and AMD's ROCm OpenCL is installed (%s), so Neutron leaves Mesa's Rusticl "
+                           "OpenCL as it is and %s render on the CPU. Neutron uses Mesa's OpenCL for them "
+                           "when AMD's ROCm OpenCL is not installed"
+                           % (reasons, _shown(rocm[0]["icd"], root), apps)}
+        else:
+            c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
+                 "detail": "%s, so %s render on the CPU. Install Mesa's OpenCL and Neutron gives them the "
+                           "GPU through it: %s" % (reasons, apps, MESA_OPENCL_HINT)}
     elif not rocm:
-        others = sorted({{"rusticl": "Mesa's Rusticl", "clover": "Mesa's Clover"}.get(i["kind"],
-                         os.path.basename(i["library"]) or os.path.basename(i["icd"])) for i in icds})
-        c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
-             "detail": "AMD's ROCm OpenCL is not installed, so %s render on the CPU: they accept only "
-                       "AMD's own OpenCL%s. Install %s"
-                       % (apps, (" (found: %s)" % ", ".join(others)) if others else "",
-                          ROCM_OPENCL_HINT)}
+        if rusticl:
+            c = {"name": "amd-rocm-opencl", "ok": True,
+                 "detail": "AMD's ROCm OpenCL is not installed. %s. For AMD's own OpenCL, install %s"
+                           % (via_mesa, ROCM_OPENCL_HINT)}
+        else:
+            others = sorted({{"clover": "Mesa's Clover"}.get(i["kind"],
+                             os.path.basename(i["library"]) or os.path.basename(i["icd"])) for i in icds})
+            c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
+                 "detail": "neither AMD's ROCm OpenCL nor Mesa's OpenCL is installed%s, so %s render on "
+                           "the CPU. Install %s, or Mesa's OpenCL: %s"
+                           % ((" (found: %s)" % ", ".join(others)) if others else "", apps,
+                              ROCM_OPENCL_HINT, MESA_OPENCL_HINT)}
     elif not rocm_ok:
         c = {"name": "amd-rocm-opencl", "ok": True, "warning": True,
              "detail": "%s names %s, which is not installed, so %s render on the CPU. Reinstall %s"
