@@ -11736,7 +11736,14 @@ def _kfd_gpu_nodes(root="/"):
         except ValueError:
             continue
         if ver > 0:                              # CPU nodes have none
-            nodes.append({"gfx_version": ver, "vendor_id": "0x%04x" % vendor, "location": loc})
+            def num(k):
+                try:
+                    return int(props[k])
+                except (KeyError, ValueError):
+                    return None
+            nodes.append({"gfx_version": ver, "vendor_id": "0x%04x" % vendor, "location": loc,
+                          "cwsr_size": num("cwsr_size"), "ctl_stack_size": num("ctl_stack_size"),
+                          "simd_count": num("simd_count"), "simd_per_cu": num("simd_per_cu")})
     return nodes
 
 
@@ -11785,7 +11792,7 @@ def host_gpus(root="/"):
                     "device_id": device_id, "vendor": GPU_VENDOR_NAMES.get(vendor, vendor),
                     "name": _pci_device_name(vendor, device_id, root),
                     "driver": os.path.basename(os.path.realpath(drv)) if os.path.exists(drv) else None,
-                    "gfx": None, "gfx_version": None})
+                    "gfx": None, "gfx_version": None, "kfd": None})
     # AMD cards get their gfx target from the KFD node at the same PCI address (with one AMD card and
     # one AMD node, from that node whatever its address says).
     amd = [g for g in out if g["vendor_id"] == AMD_PCI_VENDOR]
@@ -11798,6 +11805,7 @@ def host_gpus(root="/"):
         if node:
             g["gfx_version"] = node["gfx_version"]
             g["gfx"] = _gfx_name(node["gfx_version"])
+            g["kfd"] = node
     try:
         nv_proc = sorted(os.listdir(os.path.join(root, NVIDIA_PROC_GPUS.lstrip("/"))))
     except OSError:
@@ -11892,6 +11900,45 @@ def vulkan_drivers(root="/", env=None):
                     found[vendor].append(name)
                 break
     return found
+
+
+ROCM_CWSR_FROM_SYSFS = (7, 2, 1)
+# ROCm before 7.2.1 sizes a GPU queue's save area itself; for gfx11 it reserves 0x40000 bytes of VGPRs per
+# CU (+ SGPRs 0x4000, LDS 0x10000, HW registers 0x1000). Kernels with "drm/amdkfd: bump the VGPR save
+# area" (6.19+, 6.18.4+, 6.12.64+) require more on some chips (gfx1151: 0x60000) and refuse the queue
+# (clCreateCommandQueue -6); 7.2.1 reads the size the kernel exports (cwsr_size) instead.
+ROCM_OLD_GFX11_PER_CU = 0x40000 + 0x4000 + 0x10000 + 0x1000
+
+
+def rocm_version_of(lib_path, root="/"):
+    """The ROCm release a resolved libamdocl64.so belongs to, as a tuple, or None: from the .info/version
+    file ROCm installs at the top of its tree (/opt/rocm-7.2.1/.info/version: '7.2.1-81'), else from a
+    'rocm-X.Y.Z' directory in its real path."""
+    if not lib_path:
+        return None
+    real = os.path.realpath(lib_path)
+    d = os.path.dirname(real)
+    while d and d != os.path.dirname(d) and len(d) >= len(root.rstrip("/")):
+        m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", (_read_text(os.path.join(d, ".info/version")) or "").strip())
+        if m:
+            return tuple(int(x or 0) for x in m.groups())
+        d = os.path.dirname(d)
+    m = re.search(r"rocm-(\d+)\.(\d+)(?:\.(\d+))?(?:/|$)", real)
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def rocm_cwsr_shortfall(node):
+    """(kernel's size, what ROCm before 7.2.1 asks for) when the kernel requires a bigger queue save area
+    on this gfx11 KFD node than such a ROCm requests, else None (not gfx11, or the kernel exports no size)."""
+    if not node or not 110000 <= (node.get("gfx_version") or 0) < 120000:
+        return None
+    need, ctl = node.get("cwsr_size"), node.get("ctl_stack_size")
+    simds, per_cu = node.get("simd_count"), node.get("simd_per_cu")
+    if not need or ctl is None or not simds or not per_cu:
+        return None
+    asked = ctl + (simds // per_cu) * ROCM_OLD_GFX11_PER_CU
+    asked = (asked + 4095) // 4096 * 4096
+    return (need, asked) if need > asked else None
 
 
 def opencl_icds(root="/"):
@@ -12013,6 +12060,17 @@ def gpu_checks(gpus, root="/", env=None):
         elif len(usable) < len(amd):
             c["detail"] = detail + "; " + "; ".join(why_not(g) for g in amd
                                                     if all(g is not u for u in usable))
+        ver = rocm_version_of(rocm_ok[0]["path"], root)
+        short = [(g, rocm_cwsr_shortfall(g.get("kfd"))) for g in usable]
+        short = [(g, s) for g, s in short if s]
+        if short and not c.get("warning") and (ver is None or ver < ROCM_CWSR_FROM_SYSFS):
+            g, (need, asked) = short[0]
+            c["warning"] = True
+            who = ("ROCm %s" % ".".join(map(str, ver))) if ver else "if this ROCm is older than 7.2.1, it"
+            c["detail"] = (detail + " -- but %s can't create GPU queues on %s with your kernel: the kernel needs "
+                           "a %d-byte queue save area and ROCm before 7.2.1 asks for %d, so %s render on the "
+                           "CPU. Install AMD's ROCm OpenCL 7.2.1 or newer"
+                           % (who, _gpu_label(g, gfx=True), need, asked, apps))
     checks.append(c)
 
     # --- the OpenCL ICD loader: Neutron's OpenCL.dll links libOpenCL.so.1 and cannot load without it ---

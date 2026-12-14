@@ -57,6 +57,7 @@ PCI_IDS = """\
 RX6750 = ("0x1002", "0x73df", 100301)       # gfx1031
 RX7900 = ("0x1002", "0x744c", 110000)       # gfx1100
 RX5700 = ("0x1002", "0x731f", 100100)       # gfx1010
+STRIX = ("0x1002", "0x1586", 110501)         # gfx1151 (Radeon 8060S, 40 CUs)
 RAPHAEL = ("0x1002", "0x164e", 100306)      # gfx1036 (Ryzen 7000/9000 iGPU)
 CEZANNE = ("0x1002", "0x1638", 90012)       # gfx90c
 RTX5070 = ("0x10de", "0x2f04", None)
@@ -161,6 +162,13 @@ class FakeRoot:
 
     def cleanup(self):
         shutil.rmtree(self.root)
+
+
+def kfd_props(r, extra):
+    """Append properties to the last GPU node FakeRoot.gpu wrote."""
+    p = r.path("sys/class/kfd/kfd/topology/nodes/%d/properties" % (r.nodes - 1))
+    with open(p, "a") as f:
+        f.write(extra)
 
 
 class Base(unittest.TestCase):
@@ -309,6 +317,64 @@ class AmdMachine(Base):
         self.assertWarning(self.checks()["amd-rocm-opencl"], "not installed", "render on the CPU",
                            "Mesa's Rusticl", "rocm-opencl-runtime (Arch, CachyOS)", "rocm-opencl (Fedora",
                            "rocm-opencl-icd (Ubuntu")
+
+    def strix(self, cwsr=19185664, rocm_version=None):
+        self.r.amd_desktop(ids=STRIX)
+        props = "simd_per_cu 2\nctl_stack_size 16384\n"
+        if cwsr is not None:
+            props += "cwsr_size %d\n" % cwsr
+        kfd_props(self.r, props)
+        if rocm_version:
+            self.r.write("opt/rocm/.info/version", rocm_version + "-81\n")
+        return self.checks()["amd-rocm-opencl"]
+
+    def test_strix_halo_kernel_needs_newer_rocm(self):
+        # Discussion #73: the kernel requires 19185664 bytes, ROCm 6.3.2 asks for 13942784 -> queue -6.
+        self.assertWarning(self.strix(rocm_version="6.3.2"), "19185664", "13942784",
+                           "ROCm 6.3.2 can't create GPU queues", "render on the CPU", "ROCm OpenCL 7.2.1 or newer")
+
+    def test_strix_halo_rocm_version_unknown(self):
+        self.assertWarning(self.strix(), "19185664", "if this ROCm is older than 7.2.1", "7.2.1 or newer")
+
+    def test_strix_halo_with_rocm_721(self):
+        self.assertClean(self.strix(rocm_version="7.2.1"))
+
+    def test_strix_halo_older_kernel_exports_no_size(self):
+        self.assertClean(self.strix(cwsr=None, rocm_version="6.3.2"))
+
+    def test_strix_halo_kernel_without_the_bump(self):
+        self.assertClean(self.strix(cwsr=13942784, rocm_version="6.3.2"))
+
+    # Mesa's Rusticl is not a GPU path for these apps on the Latest runtime (11.10-247 presents no Rusticl as AMD),
+    # so this CLI keeps beta.51's wording for it, also next to the cwsr check.
+    RUSTICL_IS_CPU = ("AMD's ROCm OpenCL is not installed, so Premiere, After Effects and Media Encoder render on "
+                      "the CPU: they accept only AMD's own OpenCL (found: Mesa's Rusticl). Install ")
+
+    def test_rusticl_without_rocm_still_means_cpu(self):
+        self.r.amd_desktop(rocm=False).rusticl()
+        c = self.checks()["amd-rocm-opencl"]
+        self.assertWarning(c, self.RUSTICL_IS_CPU)
+        self.assertTrue(c["detail"].startswith(self.RUSTICL_IS_CPU), c["detail"])
+        self.assertNotIn("through Mesa's Rusticl", c["detail"])
+
+    def test_strix_halo_rusticl_without_rocm_no_cwsr_warning(self):
+        # No ROCm: the cwsr check does not apply; Rusticl is reported as before (CPU).
+        self.r.amd_desktop(ids=STRIX, rocm=False).rusticl()
+        kfd_props(self.r, "simd_per_cu 2\nctl_stack_size 16384\ncwsr_size 19185664\n")
+        c = self.checks()["amd-rocm-opencl"]
+        self.assertTrue(c["detail"].startswith(self.RUSTICL_IS_CPU), c["detail"])
+        self.assertNotIn("queue save area", c["detail"])
+
+    def test_strix_halo_rocm_632_with_rusticl_installed_too(self):
+        self.r.rusticl()
+        c = self.strix(rocm_version="6.3.2")
+        self.assertWarning(c, "19185664", "13942784", "ROCm 6.3.2 can't create GPU queues", "7.2.1 or newer")
+        self.assertNotIn("Rusticl", c["detail"])
+
+    def test_rocm_version_from_directory_name(self):
+        self.r.lib("opt/rocm-6.3.2/lib/libamdocl64.so")
+        self.assertEqual(N.rocm_version_of(self.r.path("opt/rocm-6.3.2/lib/libamdocl64.so"), self.r.root),
+                         (6, 3, 2))
 
     def test_rocm_icd_without_its_library(self):
         self.r.amd_desktop(rocm=False)
