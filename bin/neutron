@@ -315,6 +315,8 @@ NO_RUNTIME_MSG = "neutron-wine isn't installed. Run `neutron setup` first."
 
 # NVIDIA's EGL vendor file: forced on a launch only when an NVIDIA GPU is in use (_apply_gl_vendor_env).
 NVIDIA_EGL_ICD = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+# Mesa's, beside it: named on a launch only where NVIDIA's GPU has no DRM node (_apply_gl_vendor_env, Neutron#76).
+MESA_EGL_ICD = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
 NVIDIA_PCI_VENDOR = "0x10de"
 
 
@@ -381,6 +383,45 @@ def nvidia_gpu_expected(gpus):
         return bool(os.listdir(NVIDIA_PROC_GPUS))
     except OSError:
         return False
+
+
+# An NVIDIA GPU with no DRM node next to another vendor's display GPU (GitHub Neutron#76, 2026-12-14). Reporter's
+# words: "Photoshop 2027 crashes shortly after launch on hybrid AMD iGPU + NVIDIA dGPU (nvidia_drm not loaded)".
+# Ryzen 5800H Vega (amdgpu, boot_vga=1, drives the GNOME Wayland desktop) + GTX 1650 on NVIDIA's driver without
+# nvidia-drm: /sys/class/drm lists only the AMD card, /proc/driver/nvidia/gpus lists the GTX. nvidia_gpu_expected()
+# counted the GTX, so _apply_gl_vendor_env forced NVIDIA's EGL/GLX vendor; NVIDIA's EGL found no configs on the AMD
+# desktop ("Failed to get any configs from eglChooseConfig"), wined3d got no GL context, and Photoshop's GPU sniffer
+# and Photoshop itself threw and exited. __NV_PRIME_RENDER_OFFLOAD=1 did not help there (render offload needs
+# nvidia-drm: NVIDIA's GPU can only hand frames to the display GPU through it). The reporter's tested fix, in
+# neutron-env.conf: Mesa's EGL/GLX vendor, and DXVK/vkd3d-proton pinned to "AMD".
+# Without a DRM node the GPU can compute (CUDA needs only nvidia.ko and nvidia-uvm) but cannot draw for the desktop --
+# what Windows calls a compute-only (TCC) GPU, which is not a display adapter there. Windows draws OpenGL and DirectX
+# on the display GPU, and so do we: no NVIDIA EGL/GLX vendor, and DXVK/vkd3d-proton see only the display GPU.
+# Device-name substrings as DXVK and vkd3d-proton match them (case-sensitive): RADV "AMD Radeon Graphics (RADV
+# RENOIR)", ANV "Intel(R) UHD Graphics 770 (ADL-S GT1)". A display GPU of another vendor gets no filter.
+DISPLAY_GPU_FILTER = {"0x1002": "AMD", "0x8086": "Intel"}
+
+
+def nvidia_without_drm_node(gpus):
+    """True when NVIDIA's driver has a GPU (/proc/driver/nvidia/gpus) but the kernel's DRM cards are all another
+    vendor's: nvidia-drm is not loaded, so that GPU cannot draw for the desktop, which runs on one of those cards
+    (Neutron#76, DISPLAY_GPU_FILTER). False when the DRM cards include an NVIDIA one (NVIDIA-only, or a hybrid with
+    nvidia-drm: unchanged) and when no DRM card could be read (nothing says where the display is)."""
+    if not gpus or any(v == NVIDIA_PCI_VENDOR for v, _ in gpus):
+        return False
+    try:
+        return bool(os.listdir(NVIDIA_PROC_GPUS))
+    except OSError:
+        return False
+
+
+def display_gpu_vendor(gpus, boot_vendor):
+    """PCI vendor of the GPU that drives the desktop: the boot GPU (boot_vga) when it is one of `gpus`, else the only
+    vendor `gpus` has, else None."""
+    vendors = {v for v, _ in gpus}
+    if boot_vendor in vendors:
+        return boot_vendor
+    return next(iter(vendors)) if len(vendors) == 1 else None
 
 
 # More places an NVIDIA GPU that CUDA could use shows up, for cuda_gpu_expected (2026-12-11, Discussion #73). Each is
@@ -494,8 +535,17 @@ def _apply_gl_vendor_env(env, gpus):
     NVIDIA's userspace installed (a GPU swap, or nvidia-utils pulled in by another package) was handed
     NVIDIA's EGL in place of Mesa's: no EGL display, so no OpenGL in Wine, and with it no OpenGL display
     for After Effects, Media Encoder and Premiere 2025 (AMD support audit, X5). Any NVIDIA GPU, or GPUs
-    that could not be read, keeps exactly the environment NVIDIA was tested with."""
+    that could not be read, keeps exactly the environment NVIDIA was tested with -- except an NVIDIA GPU with
+    no DRM node next to another vendor's display GPU (nvidia_without_drm_node, Neutron#76): NVIDIA's EGL has
+    no configs for that desktop, so OpenGL goes to Mesa on the display GPU, as on Windows. Mesa is named
+    there (MESA_EGL_ICD, GLX "mesa"), not left to glvnd's search order: NVIDIA's EGL sorts first and its
+    driver is loaded, and the named vendor is what the Neutron#76 reporter tested."""
     if not (os.path.isfile(NVIDIA_EGL_ICD) and nvidia_gpu_expected(gpus)):
+        return False
+    if nvidia_without_drm_node(gpus):
+        if os.path.isfile(MESA_EGL_ICD):
+            env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_ICD)
+            env.setdefault("__GLX_VENDOR_LIBRARY_NAME", "mesa")
         return False
     env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", NVIDIA_EGL_ICD)
     env.setdefault("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
@@ -510,6 +560,19 @@ def _apply_gl_vendor_env(env, gpus):
     if nvidia_render_offload(gpus, boot_gpu_vendor()):
         env.setdefault("__NV_PRIME_RENDER_OFFLOAD", "1")
     return True
+
+
+def launch_log_gpus(gpus, env, boot):
+    """The launch log header's `gpus` value: the DRM GPUs, the boot GPU on a multi-GPU machine, and what the launch
+    chose for them (PRIME render offload, a device filter, an NVIDIA GPU without a DRM node and why)."""
+    return (", ".join("%s %s" % g for g in gpus) or "(none found)") + \
+        ("  (boot %s)" % boot if boot and len(gpus) > 1 else "") + \
+        ("  (hybrid: __NV_PRIME_RENDER_OFFLOAD=%s)" % env["__NV_PRIME_RENDER_OFFLOAD"]
+         if "__NV_PRIME_RENDER_OFFLOAD" in env else "") + \
+        ("  (NVIDIA GPU without a DRM node, nvidia-drm not loaded: OpenGL and DirectX on the display GPU)"
+         if nvidia_without_drm_node(gpus) else "") + \
+        ("  (device filter: %s)" % env["DXVK_FILTER_DEVICE_NAME"]
+         if "DXVK_FILTER_DEVICE_NAME" in env else "")
 
 
 # DLL overrides that exist only for NVIDIA's API (dxvk-nvapi); a profile's copy is dropped when
@@ -1275,6 +1338,16 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         for var in HYBRID_ADOBE_GPU_FILTER_VARS:
             if var not in protected:
                 env.setdefault(var, HYBRID_ADOBE_GPU_FILTER)
+    # An NVIDIA GPU with no DRM node cannot draw for the desktop (Neutron#76, DISPLAY_GPU_FILTER): every app and
+    # program sees only the display GPU through DXVK and vkd3d-proton, as the reporter's tested fix had it.
+    # DXVK_ENABLE_NVAPI and nvapi64 stay as on any NVIDIA machine (that fix kept them): they only change how DXVK
+    # reports an NVIDIA adapter, and with none visible dxvk-nvapi's NvAPI_Initialize finds no NVIDIA GPU, as it
+    # does on Windows when the NVIDIA GPU is not a display adapter. nvcuda stays on: CUDA needs no DRM node.
+    if nvidia_without_drm_node(gpus):
+        _name = DISPLAY_GPU_FILTER.get(display_gpu_vendor(gpus, boot_gpu_vendor()))
+        for var in HYBRID_ADOBE_GPU_FILTER_VARS if _name else ():
+            if var not in protected:
+                env.setdefault(var, _name)
     # setdefault, NOT assignment: an explicitly pre-set NEUTRON_* in the caller's environment
     # must WIN, or no gate can ever be turned off from outside. Two independent failures of the
     # old `env[k] = v` (both 2026-08-09):
@@ -9701,7 +9774,8 @@ def _apply_launch_process_env(env):
         env["AMD_OCL_BUILD_OPTIONS_APPEND"] = (
             _ocl_opts + " -Wf,-Wno-error=incompatible-pointer-types").strip()
 
-    # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa).
+    # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa); Mesa's by name when
+    # NVIDIA's GPU has no DRM node and another vendor's GPU runs the display (Neutron#76).
     gpus = drm_gpus()
     _apply_gl_vendor_env(env, gpus)
     return gpus
@@ -10058,13 +10132,7 @@ def cmd_launch(args):
             # provenance into the file itself, before the child inherits the fd.
             _gates = " ".join("%s=%s" % (k, v) for k, v in sorted(env.items())
                               if k.startswith("NEUTRON_")) or "(none)"
-            _boot = boot_gpu_vendor()
-            _gpus = (", ".join("%s %s" % g for g in gpus) or "(none found)") + \
-                ("  (boot %s)" % _boot if _boot and len(gpus) > 1 else "") + \
-                ("  (hybrid: __NV_PRIME_RENDER_OFFLOAD=%s)" % env["__NV_PRIME_RENDER_OFFLOAD"]
-                 if "__NV_PRIME_RENDER_OFFLOAD" in env else "") + \
-                ("  (device filter: %s)" % env["DXVK_FILTER_DEVICE_NAME"]
-                 if "DXVK_FILTER_DEVICE_NAME" in env else "")
+            _gpus = launch_log_gpus(gpus, env, boot_gpu_vendor())
             # ⛔ Report the runtime we RESOLVED, never NEUTRON_WINE_VERSION. That variable is what
             # was ASKED FOR; the binary is what ran. Caught in testing 2026-08-26 when a scratch
             # XDG_DATA_HOME moved the runtimes directory, resolution fell through to the dev build
@@ -11792,7 +11860,8 @@ def host_gpus(root="/"):
                     "device_id": device_id, "vendor": GPU_VENDOR_NAMES.get(vendor, vendor),
                     "name": _pci_device_name(vendor, device_id, root),
                     "driver": os.path.basename(os.path.realpath(drv)) if os.path.exists(drv) else None,
-                    "gfx": None, "gfx_version": None, "kfd": None})
+                    "gfx": None, "gfx_version": None, "kfd": None, "drm": True,
+                    "boot_vga": _read_text(os.path.join(dev, "boot_vga")) == "1"})
     # AMD cards get their gfx target from the KFD node at the same PCI address (with one AMD card and
     # one AMD node, from that node whatever its address says).
     amd = [g for g in out if g["vendor_id"] == AMD_PCI_VENDOR]
@@ -11813,7 +11882,8 @@ def host_gpus(root="/"):
     for slot in nv_proc:
         if not any(g["pci"].lower() == slot.lower() for g in out):
             out.append({"pci": slot, "vendor_id": NVIDIA_PCI_VENDOR, "device_id": None, "vendor": "NVIDIA",
-                        "name": None, "driver": "nvidia", "gfx": None, "gfx_version": None})
+                        "name": None, "driver": "nvidia", "gfx": None, "gfx_version": None, "kfd": None, "drm": False,
+                        "boot_vga": False})
     return out
 
 
@@ -11998,6 +12068,16 @@ def gpu_checks(gpus, root="/", env=None):
             elif g["vendor_id"] in VULKAN_DRIVER_HINT:
                 warn.append("no Vulkan driver for the %s GPU: install %s"
                             % (g["vendor"], VULKAN_DRIVER_HINT[g["vendor_id"]]))
+    # An NVIDIA GPU with no DRM node (nvidia-drm not loaded) next to another vendor's display GPU (Neutron#76):
+    # launch draws OpenGL and DirectX on the display GPU (nvidia_without_drm_node). Advice only; launch works as is.
+    _display = [g for g in gpus if g.get("drm") and g["vendor_id"] != NVIDIA_PCI_VENDOR]
+    if any(g["vendor_id"] == NVIDIA_PCI_VENDOR and g.get("drm") is False for g in gpus) and _display and \
+            not any(g.get("drm") and g["vendor_id"] == NVIDIA_PCI_VENDOR for g in gpus):
+        _shown_gpu = next((g for g in _display if g.get("boot_vga")), _display[0])
+        warn.append("the NVIDIA GPU has no DRM node (the nvidia-drm kernel module is not loaded), so it cannot draw "
+                    "for the desktop: apps draw OpenGL and DirectX on the %s GPU that runs the display, and CUDA "
+                    "still uses the NVIDIA GPU. Optional: to let apps draw on the NVIDIA GPU, load nvidia-drm "
+                    "(kernel option nvidia-drm.modeset=1)" % _shown_gpu["vendor"])
     if not gpus:
         warn.append("the kernel lists no GPU in /sys/class/drm")
     if not loader:

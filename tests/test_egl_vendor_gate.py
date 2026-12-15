@@ -8,8 +8,9 @@ OpenGL. `_apply_gl_vendor_env` now forces it only when the file exists AND an NV
 (`nvidia_gpu_expected`, the same predicate as the NVIDIA-API gate).
 
 The invariants tested here:
-  * any NVIDIA GPU (alone, hybrid, on nouveau, bound with no DRM node), or a GPU list that could not be
-    read: exactly what the pre-gate code produced, PRIME render offload included;
+  * any NVIDIA GPU (alone, hybrid, on nouveau), or a GPU list that could not be read: exactly what the
+    pre-gate code produced, PRIME render offload included;
+  * an NVIDIA GPU bound with no DRM node next to another vendor's display GPU: Mesa's vendor (Neutron#76);
   * AMD and/or Intel only: no NVIDIA vendor variables, file or no file;
   * a value the caller set is never touched;
   * `cmd_launch` goes through the helper (no second, ungated copy of the rule).
@@ -122,12 +123,20 @@ class EglVendorGate(unittest.TestCase):
         pre_gate(want, *WITHOUT_NVIDIA["amd"], self.icd)
         self.assertIn("__EGL_VENDOR_LIBRARY_FILENAMES", want)
 
-    def test_nvidia_driver_without_a_drm_node_counts(self):
+    def test_nvidia_driver_without_a_drm_node_keeps_the_display_gpus_gl(self):
+        # Neutron#76: NVIDIA's EGL has no configs for a desktop another vendor's GPU drives when NVIDIA's GPU has no
+        # DRM node, so Mesa's vendor is named instead (tests/test_nvidia_without_drm_node.py).
         os.makedirs(os.path.join(self.tmp, "nvproc", "0000:01:00.0"))
         N.NVIDIA_PROC_GPUS = os.path.join(self.tmp, "nvproc")
-        got, forced = self.apply(*WITHOUT_NVIDIA["intel"])
-        self.assertTrue(forced)
-        self.assertEqual(got["__EGL_VENDOR_LIBRARY_FILENAMES"], self.icd)
+        saved, N.MESA_EGL_ICD = N.MESA_EGL_ICD, os.path.join(self.tmp, "50_mesa.json")
+        try:
+            open(N.MESA_EGL_ICD, "w").close()
+            got, forced = self.apply(*WITHOUT_NVIDIA["intel"])
+            self.assertFalse(forced)
+            self.assertEqual(got, {"__EGL_VENDOR_LIBRARY_FILENAMES": N.MESA_EGL_ICD,
+                                   "__GLX_VENDOR_LIBRARY_NAME": "mesa"})
+        finally:
+            N.MESA_EGL_ICD = saved
 
     def test_a_value_the_caller_set_is_left_alone(self):
         mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
