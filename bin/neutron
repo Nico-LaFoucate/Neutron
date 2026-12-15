@@ -3630,6 +3630,106 @@ def _prune_app_logs(log_dir, app, slug, keep=20):
         pass
 
 
+# The names the CLI gives the logs it writes into NEUTRON_LOGS_DIR. Every one ends in the time it was started:
+#   <app>-<prefix slug>-YYYYmmdd-HHMMSS.log    a session (`launch`), since 2026-09-18
+#   <app>-YYYYmmdd-HHMMSS.log                  a session from an older CLI (no longer pruned by _prune_app_logs)
+#   wineboot-YYYYmmdd-HHMMSS.log               a provision's wineboot
+#   <kind>-<verb>-<stem>-YYYYmmdd-HHMMSS.log   an installer run (_run_installer), with a -msi.log beside an MSI's
+# `group` is the name without its time: the files one app in one prefix (or one installer) writes.
+_NEUTRON_LOG_NAME = re.compile(r"^(?P<group>[A-Za-z0-9._-]+?)-(?P<ts>[0-9]{8}-[0-9]{6})(?P<msi>-msi)?\.log$")
+LOG_KEEP_DAYS_DEFAULT = 7
+# The newest logs of each group stay whatever their age: `neutron report` attaches an app's newest log, and after a
+# crash the relaunch that checks "does it still happen" is the newest, so the crash is the one before it.
+LOG_KEEP_NEWEST = 2
+
+
+def log_keep_days():
+    """How many days `launch` keeps the CLI's logs: NEUTRON_LOG_KEEP_DAYS (0 = keep all), else 7."""
+    raw = os.environ.get("NEUTRON_LOG_KEEP_DAYS", "").strip()
+    if not raw:
+        return LOG_KEEP_DAYS_DEFAULT
+    try:
+        days = float(raw)
+    except ValueError:
+        log("NEUTRON_LOG_KEEP_DAYS=%r is not a number of days; keeping logs for %d days"
+            % (raw, LOG_KEEP_DAYS_DEFAULT))
+        return LOG_KEEP_DAYS_DEFAULT
+    return days if days > 0 else 0
+
+
+def _files_open_in(dirpath):
+    """The real paths of the files in `dirpath` that a running process has open (its /proc/<pid>/fd), as far as this
+    user can see: a session log stays open in the app (and every Wine process it started) until the last one exits."""
+    want = os.path.realpath(dirpath).rstrip("/") + "/"
+    held = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return held
+    for pid in pids:
+        fd_dir = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd_dir + "/" + fd)
+            except OSError:
+                continue
+            if target.startswith(want):
+                held.add(target)
+    return held
+
+
+def prune_old_logs(log_dir=None, days=None, now=None, keep_newest=LOG_KEEP_NEWEST):
+    """Delete the CLI's own logs (_NEUTRON_LOG_NAME) last written more than `days` days ago, except the newest
+    `keep_newest` of each app+prefix (or installer) and any file a running process still has open. Nothing else in
+    the folder is touched: a file with another name, a folder, a link. `launch` runs it once per launch; `days`
+    defaults to log_keep_days(), and 0 keeps everything. Returns the deleted paths. Never raises.
+    Why: the CLI wrote a session log per launch and only ever capped them at 20 per app+prefix, while wineboot and
+    installer logs and the older per-app names were never removed at all: a tester asked for a week's limit
+    (2026-12-13), and the owner's folder had grown to 351 files, 949 MB."""
+    log_dir = log_dir or NEUTRON_LOGS_DIR
+    days = log_keep_days() if days is None else days
+    if not days or days <= 0:
+        return []
+    cutoff = (time.time() if now is None else now) - days * 86400
+    groups = {}
+    try:
+        entries = list(os.scandir(log_dir))
+    except OSError:
+        return []
+    for e in entries:
+        m = _NEUTRON_LOG_NAME.match(e.name)
+        if not m:
+            continue
+        try:
+            if not e.is_file(follow_symlinks=False):
+                continue
+            mtime = e.stat(follow_symlinks=False).st_mtime
+        except OSError:
+            continue
+        groups.setdefault((m.group("group"), bool(m.group("msi"))), []).append((m.group("ts"), mtime, e.path))
+    old = []
+    for files in groups.values():
+        files.sort(reverse=True)                     # newest first, by the start time in the name
+        old += [path for _ts, mtime, path in files[keep_newest:] if mtime < cutoff]
+    if not old:
+        return []
+    held = _files_open_in(log_dir)
+    deleted = []
+    for path in old:
+        if os.path.realpath(path) in held:
+            continue
+        try:
+            os.remove(path)
+            deleted.append(path)
+        except OSError:
+            pass
+    return deleted
+
+
 def _cooltype_cache_files(prefix):
     """Every CoolType font cache file in a prefix, found by the ARTEFACT name rather
     than by Adobe's per-app directory name.
@@ -10112,6 +10212,12 @@ def cmd_launch(args):
     # menu cursor bug. The redirect workaround (`> file 2>&1`) works by making stderr not a tty,
     # which is a side effect nobody should have to know.
     want_log = not args.no_log and (args.log or not interactive)
+    # The CLI's logs older than a week (NEUTRON_LOG_KEEP_DAYS; 0 keeps all), once per launch and whether or not this
+    # one writes a log: a scan of one folder, plus /proc only when something is old enough to go.
+    _pruned = prune_old_logs()
+    if _pruned:
+        log("removed %d log%s older than %g days from %s (NEUTRON_LOG_KEEP_DAYS=0 keeps them)"
+            % (len(_pruned), "" if len(_pruned) == 1 else "s", log_keep_days(), NEUTRON_LOGS_DIR))
     log_path, log_fh = None, None
     if want_log:
         try:
