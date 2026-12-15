@@ -181,9 +181,10 @@ class Base(unittest.TestCase):
         self.r.cleanup()
         shutil.rmtree(self.tmp)
 
-    def checks(self, env=None):
+    def checks(self, env=None, runtime=(11, 10, 256)):
         gpus = N.host_gpus(self.r.root)
-        return {c["name"]: c for c in N.gpu_checks(gpus, self.r.root, env={} if env is None else env)}
+        return {c["name"]: c for c in N.gpu_checks(gpus, self.r.root, env={} if env is None else env,
+                                                   runtime=runtime)}
 
     def prefix(self, conf=None, name="Adobe"):
         p = os.path.join(self.tmp, name)
@@ -390,6 +391,40 @@ class AmdMachine(Base):
         self.assertWarning(c, "19185664", "13942784", "ROCm 6.3.2 can't create GPU queues", "7.2.1 or newer")
         self.assertNotIn("through Mesa's Rusticl", c["detail"])
 
+    # Runtimes before 11.10-249 present no Rusticl to these apps: doctor keeps beta.52's wording there.
+    RUSTICL_IS_CPU = ("AMD's ROCm OpenCL is not installed, so Premiere, After Effects and Media Encoder render on "
+                      "the CPU: they accept only AMD's own OpenCL (found: Mesa's Rusticl). Install ")
+
+    def test_rusticl_on_a_runtime_before_249_still_means_cpu(self):
+        self.r.amd_desktop(rocm=False).rusticl()
+        for rt in ((11, 10, 247), (11, 10, 248), None):
+            c = self.checks(runtime=rt)["amd-rocm-opencl"]
+            self.assertWarning(c, self.RUSTICL_IS_CPU)
+            self.assertTrue(c["detail"].startswith(self.RUSTICL_IS_CPU), (rt, c["detail"]))
+            self.assertNotIn("through Mesa's Rusticl", c["detail"])
+
+    def test_rusticl_from_runtime_249_and_point_releases(self):
+        self.r.amd_desktop(rocm=False).rusticl()
+        for rt in ((11, 10, 249), (11, 10, 249, 1), (12, 0, 1)):
+            c = self.checks(runtime=rt)["amd-rocm-opencl"]
+            self.assertClean(c)
+            self.assertIn("the GPU through Mesa's Rusticl OpenCL", c["detail"])
+
+    def test_polaris_on_a_runtime_before_249(self):
+        # beta.52's text: no Mesa advice the old runtime cannot act on.
+        self.r.amd_desktop(ids=RX570, rocm=False).rusticl()
+        c = self.checks(runtime=(11, 10, 247))["amd-rocm-opencl"]
+        self.assertWarning(c, "AMD's ROCm does not support", "render on the CPU, not on the GPU")
+        self.assertNotIn("Mesa", c["detail"])
+
+    def test_strix_halo_rocm_632_on_a_runtime_before_249(self):
+        # The cwsr warning does not depend on the runtime.
+        self.r.amd_desktop(ids=STRIX)
+        kfd_props(self.r, "simd_per_cu 2\nctl_stack_size 16384\ncwsr_size 19185664\n")
+        self.r.write("opt/rocm/.info/version", "6.3.2-81\n")
+        c = self.checks(runtime=(11, 10, 247))["amd-rocm-opencl"]
+        self.assertWarning(c, "19185664", "ROCm 6.3.2 can't create GPU queues", "7.2.1 or newer")
+
     def test_rocm_version_from_directory_name(self):
         self.r.lib("opt/rocm-6.3.2/lib/libamdocl64.so")
         self.assertEqual(N.rocm_version_of(self.r.path("opt/rocm-6.3.2/lib/libamdocl64.so"), self.r.root),
@@ -534,6 +569,33 @@ class DoctorOutput(Base):
         names = [x["name"] for x in d["checks"]]
         self.assertLess(names.index("gpu"), names.index("prefix"))       # machine checks come first
         self.assertGreater(names.index("amd-gfx-override"), names.index("prefix"))
+
+    def test_doctor_passes_the_runtime_it_uses(self):
+        # doctor names Rusticl as the GPU path only when the runtime in its `wine` row is 11.10-249 or newer.
+        self.r.amd_desktop(rocm=False).rusticl()
+        p = self.prefix()
+        seen = {}
+        for ver in ("11.10-247", "11.10-256"):
+            rt = os.path.join(self.tmp, "runtimes", "neutron-wine-" + ver)
+            os.makedirs(os.path.join(rt, "bin"), exist_ok=True)
+            wine = os.path.join(rt, "bin", "wine")
+            open(wine, "w").close()
+            saved = (N.host_gpus, N.gpu_checks, N.resolve_wine, N._runtime_integrity_checks)
+            N.host_gpus = functools.partial(saved[0], root=self.r.root)
+            N.gpu_checks = functools.partial(saved[1], root=self.r.root, env={})
+            N.resolve_wine = lambda w=wine: (w, True)
+            N._runtime_integrity_checks = lambda w: []
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    N.main(["--json", "doctor", "--prefix", p])
+            finally:
+                N.host_gpus, N.gpu_checks, N.resolve_wine, N._runtime_integrity_checks = saved
+            seen[ver] = {x["name"]: x for x in json.loads(out.getvalue())["checks"]}["amd-rocm-opencl"]
+        self.assertTrue(seen["11.10-247"].get("warning"), seen["11.10-247"])
+        self.assertIn("render on the CPU", seen["11.10-247"]["detail"])
+        self.assertFalse(seen["11.10-256"].get("warning"), seen["11.10-256"])
+        self.assertIn("through Mesa's Rusticl", seen["11.10-256"]["detail"])
 
     def test_nvidia(self):
         self.r.gpu(RTX5070, "nvidia").nvidia_vk().vk_loader()
