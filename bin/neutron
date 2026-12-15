@@ -16575,41 +16575,153 @@ def _gh_rate_limited(e):
             "Without signing in, GitHub allows 60 requests an hour per network address.")
 
 
-def _gh_latest(repo):
-    """The release GitHub marks Latest for <owner>/<repo> (pre-releases never are):
-    {"version", "assets": {name: url}}. Raises RuntimeError with a readable reason. A transient
-    failure is retried like a download's (_download_retryable), except 429: a used-up rate limit
-    lasts up to an hour."""
-    import socket, urllib.error, urllib.request
+# GitHub lookups in one run of the CLI (#76, 12-15). Without a sign-in GitHub's REST API (api.github.com) allows 60
+# requests an hour per network address, shared by everyone behind the same address (CGNAT, a university or company
+# network, a VPN): a first `neutron setup` there could fail through no fault of the user's. The release pages on
+# github.com are not that API and not metered by it, and every download already comes from github.com, so when the API
+# refuses, the latest release is found the way a browser finds it: github.com/<owner>/<repo>/releases/latest answers
+# with a redirect to .../releases/tag/<tag>, and the files are at .../releases/download/<tag>/<name> (the same URLs the
+# API lists as browser_download_url). "latest": repo -> the release found (each repo is looked up once per run);
+# "api_refused": why the API refused (its rate limit, a refused token), after which this run does not ask it again.
+_GH_RUN = {"latest": {}, "api_refused": None, "api_refused_short": None}
+
+
+def _gh_run_reset():
+    """Forget this run's GitHub lookups (tests)."""
+    _GH_RUN.update(latest={}, api_refused=None, api_refused_short=None)
+
+
+class _GhApiRefused(RuntimeError):
+    """The API's rate limit is used up or it refused the token: asking again this run only costs a round trip.
+    `short`: the same without the wait, for a line about something else (_gh_runtime_release_exists)."""
+
+    def __init__(self, msg, short):
+        super().__init__(msg)
+        self.short = short
+
+
+_GH_LIMIT_SHORT = "GitHub's limit on requests from this network is used up for now"
+
+
+class _GhNoRelease(RuntimeError):
+    """GitHub says the repo has no release (404): the release page cannot know better."""
+
+
+def _gh_api_headers():
+    """Headers for an api.github.com request. A token in GH_TOKEN or GITHUB_TOKEN (gh's own order) is sent, to the
+    API only: signed in, GitHub allows 5,000 requests an hour per account instead of 60 per network address."""
+    h = {"User-Agent": "neutron-cli", "Accept": "application/vnd.github+json"}
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        h["Authorization"] = "Bearer " + token
+    return h
+
+
+def _gh_open(req, what, read):
+    """urlopen(req) -> read(response), a transient failure retried like a download's (_download_retryable), except
+    429: a used-up rate limit lasts up to an hour."""
+    import urllib.error, urllib.request
+    for attempt in range(len(DOWNLOAD_RETRY_DELAYS) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return read(r)
+        except (urllib.error.URLError, OSError) as e:
+            if (attempt == len(DOWNLOAD_RETRY_DELAYS) or not _download_retryable(e)
+                    or getattr(e, "code", None) == 429):
+                raise
+            log(f"GitHub lookup failed ({e}); trying again in {DOWNLOAD_RETRY_DELAYS[attempt]} s: {what}")
+            time.sleep(DOWNLOAD_RETRY_DELAYS[attempt])
+
+
+def _gh_unreachable(e, host):
+    import socket
+    if isinstance(getattr(e, "reason", e), socket.gaierror):
+        return (f"could not reach GitHub (this computer could not look up {host}; "
+                "check the internet connection)")
+    return f"could not reach GitHub ({e})"
+
+
+def _gh_latest_api(repo):
+    """The Latest release from the REST API: {"version", "assets": {name: url}}."""
+    import urllib.error, urllib.request
     url = f"https://api.github.com/repos/{GITHUB_OWNER}/{repo}/releases/latest"
-    req = urllib.request.Request(url, headers={"User-Agent": "neutron-cli",
-                                               "Accept": "application/vnd.github+json"})
+    req = urllib.request.Request(url, headers=_gh_api_headers())
     try:
-        for attempt in range(len(DOWNLOAD_RETRY_DELAYS) + 1):
-            try:
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    rel = json.load(r)
-                break
-            except (urllib.error.URLError, OSError) as e:
-                if (attempt == len(DOWNLOAD_RETRY_DELAYS) or not _download_retryable(e)
-                        or getattr(e, "code", None) == 429):
-                    raise
-                log(f"GitHub lookup failed ({e}); trying again in {DOWNLOAD_RETRY_DELAYS[attempt]} s: {repo}")
-                time.sleep(DOWNLOAD_RETRY_DELAYS[attempt])
+        rel = _gh_open(req, repo, json.load)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise RuntimeError(f"{GITHUB_OWNER}/{repo} has no published release yet")
+            raise _GhNoRelease(f"{GITHUB_OWNER}/{repo} has no published release yet")
         limit = _gh_rate_limited(e)
         if limit:
-            raise RuntimeError(limit)
+            raise _GhApiRefused(limit, _GH_LIMIT_SHORT)
+        if e.code == 401 and "Authorization" in req.headers:
+            refused = "GitHub refused the token in GH_TOKEN/GITHUB_TOKEN (401)"
+            raise _GhApiRefused(refused, refused)
         raise RuntimeError(f"GitHub answered {e.code} for {GITHUB_OWNER}/{repo}")
     except (urllib.error.URLError, OSError, ValueError) as e:
-        if isinstance(getattr(e, "reason", e), socket.gaierror):
-            raise RuntimeError("could not reach GitHub (this computer could not look up api.github.com; "
-                               "check the internet connection)")
-        raise RuntimeError(f"could not reach GitHub ({e})")
+        raise RuntimeError(_gh_unreachable(e, "api.github.com"))
     return {"version": rel.get("tag_name", "").lstrip("v"),
             "assets": {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}}
+
+
+def _gh_latest_page(repo):
+    """The Latest release from its release page, no API: github.com/<owner>/<repo>/releases/latest redirects to
+    .../releases/tag/<tag> (GitHub documents the link in "Linking to releases"; the same release the API marks
+    Latest, never a pre-release). {"version", "download": <the release's download folder URL>,
+    "assets": {"SHA256SUMS": url}, "from_page": True}: the page names the tag, not the files (_fetch_piece reads
+    them from SHA256SUMS). None when the page names no release; RuntimeError when it cannot be reached."""
+    import urllib.error, urllib.parse, urllib.request
+    req = urllib.request.Request(f"https://github.com/{GITHUB_OWNER}/{repo}/releases/latest", method="HEAD",
+                                 headers={"User-Agent": "neutron-cli"})
+    try:
+        final = _gh_open(req, repo, lambda r: r.geturl())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError(f"GitHub answered {e.code} for github.com/{GITHUB_OWNER}/{repo}/releases/latest")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(_gh_unreachable(e, "github.com"))
+    # The redirect's owner/repo, not ours: GitHub spells them as the repo is named now (as the API's URLs do).
+    m = re.fullmatch(r"(https://github\.com/[^/?#]+/[^/?#]+)/releases/tag/([^/?#]+)", final or "")
+    if not m:
+        return None
+    tag = urllib.parse.unquote(m.group(2))
+    download = f"{m.group(1)}/releases/download/{urllib.parse.quote(tag, safe='')}"
+    return {"version": tag.lstrip("v"), "download": download,
+            "assets": {"SHA256SUMS": download + "/SHA256SUMS"}, "from_page": True}
+
+
+def _gh_latest(repo):
+    """The release GitHub marks Latest for <owner>/<repo> (pre-releases never are): {"version", "assets": {name:
+    url}} from the API, or, when the API refuses or cannot be reached, the same release from its release page
+    (_gh_latest_page: "from_page", files from SHA256SUMS). Looked up once per run. Raises RuntimeError with a
+    readable reason; when both fail, the API's (its rate-limit sentence, _gh_rate_limited)."""
+    hit = _GH_RUN["latest"].get(repo)
+    if hit:
+        return hit
+    api_error = _GH_RUN["api_refused"]
+    rel = None
+    if not api_error:
+        try:
+            rel = _gh_latest_api(repo)
+        except _GhNoRelease as e:
+            raise RuntimeError(str(e))
+        except _GhApiRefused as e:
+            _GH_RUN.update(api_refused=str(e), api_refused_short=e.short)
+            api_error = str(e)
+            log(f"{e} Using GitHub's release pages instead, which this limit does not count.")
+        except RuntimeError as e:
+            api_error = str(e)
+    if rel is None:
+        try:
+            rel = _gh_latest_page(repo)
+        except RuntimeError:
+            raise RuntimeError(api_error)
+        if rel is None:
+            raise RuntimeError(f"{api_error}; and github.com/{GITHUB_OWNER}/{repo}/releases/latest "
+                               "names no release either")
+    _GH_RUN["latest"][repo] = rel
+    return rel
 
 
 def _local_release(src_dir, match):
@@ -16643,10 +16755,20 @@ def _fetch_piece(piece, dest, as_json, src_dir=None):
     came from --from without one)."""
     repo, match = RELEASE_PIECES[piece]
     rel = _local_release(src_dir, match) if src_dir else _gh_latest(repo)
+    sums = None
+    if rel.get("from_page"):
+        # Found through the release page (the API refused, _gh_latest): it names the tag, not the files. SHA256SUMS
+        # lists every file taken from these releases (one without a checksum is refused below anyway); sorted, as
+        # the API lists them, so the same file is picked (Collider's two AppImages).
+        import urllib.parse
+        sums = _sha256sums(rel["assets"])
+        rel = dict(rel, assets=dict({n: rel["download"] + "/" + urllib.parse.quote(n) for n in sorted(sums)},
+                                    **rel["assets"]))
     name = rel.get("hit") or next((n for n in rel["assets"] if match(n)), None)
     if not name:
         raise RuntimeError(f"the {repo} release has no {piece} file")
-    sums = _sha256sums(rel["assets"])
+    if sums is None:
+        sums = _sha256sums(rel["assets"])
     if not sums.get(name) and not src_dir:
         raise RuntimeError(f"the {repo} release lists no checksum for {name}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -16722,6 +16844,11 @@ def _install_runtime(args, src_dir=None, version=None):
     elif not version:
         rel = _gh_latest(NEUTRON_WINE_REPO.split("/", 1)[1])
         man = next((n for n in rel["assets"] if n.endswith(".manifest.json")), None)
+        if not man and rel.get("from_page") and rel["version"]:
+            # Found through the release page: every runtime release names its manifest after its version (the URL
+            # `runtime install --version` reads too).
+            man = f"neutron-wine-{rel['version']}.manifest.json"
+            rel = dict(rel, assets={man: f"{rel['download']}/{man}"})
         if not man:
             raise RuntimeError("the latest neutron-wine release has no manifest")
         ns.manifest, ns.version = rel["assets"][man], rel["version"]
@@ -17561,21 +17688,41 @@ _GH_RELEASE_CHECK_FAILED = {}   # version -> why _gh_runtime_release_exists coul
 def _gh_runtime_release_exists(version):
     """True when neutron-wine has a release (or pre-release) v<version> on GitHub, False when GitHub answers
     404, None when it cannot tell (offline, rate limit; the reason goes in _GH_RELEASE_CHECK_FAILED). One
-    request, no retries: when GitHub cannot tell, update leaves the prefix and says so (_left_on_test_build)."""
+    request, no retries: when GitHub cannot tell, update leaves the prefix and says so (_left_on_test_build).
+    When the API refuses or cannot be reached (#76: its 60 requests an hour per network address), the release's
+    manifest is asked for on github.com instead (not counted by that limit; every runtime release has one, named
+    after its version): there, 404 = no such release."""
     import urllib.error, urllib.request
-    req = urllib.request.Request(f"https://api.github.com/repos/{NEUTRON_WINE_REPO}/releases/tags/v{version}",
-                                 headers={"User-Agent": "neutron-cli", "Accept": "application/vnd.github+json"})
+    why = _GH_RUN["api_refused_short"]
+    if not why:
+        req = urllib.request.Request(f"https://api.github.com/repos/{NEUTRON_WINE_REPO}/releases/tags/v{version}",
+                                     headers=_gh_api_headers())
+        try:
+            with urllib.request.urlopen(req, timeout=15):
+                return True
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            limit = _gh_rate_limited(e)
+            if limit:
+                _GH_RUN.update(api_refused=limit, api_refused_short=_GH_LIMIT_SHORT)
+                why = _GH_LIMIT_SHORT
+            else:
+                why = f"GitHub answered {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            why = f"could not reach GitHub ({getattr(e, 'reason', None) or e})"
+    req = urllib.request.Request(f"https://github.com/{NEUTRON_WINE_REPO}/releases/download/v{version}/"
+                                 f"neutron-wine-{version}.manifest.json", method="HEAD",
+                                 headers={"User-Agent": "neutron-cli"})
     try:
         with urllib.request.urlopen(req, timeout=15):
             return True
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return False
-        _GH_RELEASE_CHECK_FAILED[version] = (
-            "GitHub's limit on requests from this network is used up for now" if _gh_rate_limited(e)
-            else f"GitHub answered {e.code}")
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        _GH_RELEASE_CHECK_FAILED[version] = f"could not reach GitHub ({getattr(e, 'reason', None) or e})"
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    _GH_RELEASE_CHECK_FAILED[version] = why
     return None
 
 

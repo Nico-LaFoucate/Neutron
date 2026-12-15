@@ -169,6 +169,7 @@ class NameLookup(unittest.TestCase):
     def setUp(self):
         self.saved = getattr(N, "DOWNLOAD_RETRY_DELAYS", None)
         N.DOWNLOAD_RETRY_DELAYS = (0, 0, 0)
+        getattr(N, "_gh_run_reset", lambda: None)()
 
     def tearDown(self):
         N.DOWNLOAD_RETRY_DELAYS = self.saved

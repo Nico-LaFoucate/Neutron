@@ -362,6 +362,7 @@ class GitHubCannotTell(RuntimesOnDisk):
     def setUp(self):
         super().setUp()
         N._gh_runtime_release_exists.cache_clear()
+        getattr(N, "_gh_run_reset", lambda: None)()
         getattr(N, "_GH_RELEASE_CHECK_FAILED", {}).clear()     # (getattr: the same test runs on older CLIs)
         self.asked = []
 
@@ -402,8 +403,12 @@ class GitHubCannotTell(RuntimesOnDisk):
 
     def test_rate_limit_leaves_the_prefix_and_says_why(self):
         step, calls, behind = self._update_real(403)
-        self.assertEqual(len(self.asked), 1)
+        # The API, then (#76: it refused) the release's manifest on github.com, which its limit does not count;
+        # here that answers 403 too.
+        self.assertEqual(len(self.asked), 2)
         self.assertTrue(self.asked[0].endswith("/releases/tags/v11.10-225"))
+        self.assertEqual(self.asked[1], "https://github.com/%s/releases/download/v11.10-225/"
+                                        "neutron-wine-11.10-225.manifest.json" % N.NEUTRON_WINE_REPO)
         self.assertEqual((calls, step["moved"], behind), ([], [], []), "C1112: the prefix must not move")
         left = step["left"][0]
         self.assertEqual((left["prefix"], left["runtime"], left["latest"]),
@@ -418,6 +423,7 @@ class GitHubCannotTell(RuntimesOnDisk):
         for answer, words in ((502, "GitHub answered 502"),
                               (urllib.error.URLError("timed out"), "could not reach GitHub (timed out)")):
             N._gh_runtime_release_exists.cache_clear()
+            getattr(N, "_gh_run_reset", lambda: None)()
             self.prefixes.clear()
             step, calls, _ = self._update_real(answer)
             self.assertEqual((calls, step["moved"]), ([], []), words)
@@ -435,6 +441,7 @@ class GitHubCannotTell(RuntimesOnDisk):
         self.assertEqual(self._origin(), "local")
         # the next update does not depend on GitHub: it cannot answer at all now, and the prefix is still left
         N._gh_runtime_release_exists.cache_clear()
+        getattr(N, "_gh_run_reset", lambda: None)()
         self.prefixes.clear()
         self.asked.clear()
         step, calls, _ = self._update_real(403)

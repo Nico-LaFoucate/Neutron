@@ -42,6 +42,7 @@ def _error(code, remaining=None, reset=None):
 
 
 def _latest_message(err):
+    getattr(N, "_gh_run_reset", lambda: None)()
     with mock.patch.object(urllib.request, "urlopen", side_effect=err):
         with self_raises() as cm:
             N._gh_latest("Collider")
