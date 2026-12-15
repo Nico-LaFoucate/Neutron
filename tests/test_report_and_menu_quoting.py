@@ -302,7 +302,8 @@ class Report(FakeHome):
     def test_launch_records_every_start_beside_the_logs(self):
         with open(_CLI, encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("    _note_launch(args.app, prefix, log_path, interactive)\n", src)
+        # `interactive or stream`: a --console launch is watched live too, and keeps no file unless --log.
+        self.assertIn("    _note_launch(args.app, prefix, log_path, interactive or stream)\n", src)
 
     def test_launch_writes_the_header_end_the_report_looks_for(self):
         with open(_CLI, encoding="utf-8") as f:

@@ -9760,7 +9760,7 @@ def _pe_subsystem(exe):
     return struct.unpack_from("<H", h, 24 + 68)[0]
 
 
-def _launch_command(wine, prefix, exe, exe_args, cwd, env):
+def _launch_command(wine, prefix, exe, exe_args, cwd, env, console=False):
     """(the command a launch runs, True when it opens a console window). A console program (its PE header says CUI)
     started from the Start menu gets a console window of its own on Windows: Explorer starts it with
     CREATE_NEW_CONSOLE. `wine <exe>` starts it with no console at all (start.exe /exec, SEE_MASK_NO_CONSOLE), so it
@@ -9769,11 +9769,127 @@ def _launch_command(wine, prefix, exe, exe_args, cwd, env):
     Explorer does and waits for it, so the session still ends when the program does (or when its window is closed);
     /d keeps the folder the program starts in (`cwd`), which /unix alone would change to the exe's.
     Every launch surface gets the window, a terminal too: `neutron launch` returns at once, so a program left on the
-    terminal would read it at the same time as the shell. NEUTRON_CUI_CONSOLE=0: the console program starts as before."""
-    if env.get("NEUTRON_CUI_CONSOLE") != "0" and _pe_subsystem(exe) == IMAGE_SUBSYSTEM_WINDOWS_CUI:
+    terminal would read it at the same time as the shell. NEUTRON_CUI_CONSOLE=0: the console program starts as before.
+    `console` (`launch --console`): the launch stays until the program ends and shows its output, so a console program
+    writes there, as under `wine prog.exe`, instead of into a window of its own."""
+    if (not console and env.get("NEUTRON_CUI_CONSOLE") != "0"
+            and _pe_subsystem(exe) == IMAGE_SUBSYSTEM_WINDOWS_CUI):
         win_cwd = _win_path(prefix, cwd) if cwd else None
         return [wine, "start", "/wait"] + (["/d", win_cwd] if win_cwd else []) + ["/unix", exe] + exe_args, True
     return [wine, exe] + exe_args, False
+
+
+def merge_winedebug(current, channels):
+    """WINEDEBUG with `channels` (`launch --debug +tooltips,+listview`) after what it already says: Wine reads the list
+    from left to right and a later entry wins, so the channels asked for on the command line apply over the caller's."""
+    parts = [p.strip() for p in ",".join(x for x in (current, channels) if x).split(",")]
+    return ",".join(p for p in parts if p)
+
+
+# What `--debug` takes: Wine's own WINEDEBUG syntax (+chan, -chan, warn+chan, trace-all, +all, ...), nothing else.
+_WINEDEBUG_CHANNELS = re.compile(r"^[A-Za-z0-9_+,.-]+$")
+# NDJSON `output` events carry lines in batches: a trace prints thousands of lines a second, one event each would
+# flood Collider's IPC. A batch goes out at this age or size, whichever comes first.
+CONSOLE_BATCH_SECONDS = 0.1
+CONSOLE_BATCH_LINES = 500
+# After the program ends: how long its output may still arrive. Wine processes it started (wineserver, services,
+# explorer) inherit the same pipe and can hold it open for seconds, so the end of output is not the end of the program.
+CONSOLE_DRAIN_SECONDS = 1.0
+
+
+def _pid_running(pid):
+    """True while `pid` exists and is not a zombie (a process this CLI did not start is never reaped by it)."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def console_stream(proc, as_json, out=None, log_fh=None, handoff=None):
+    """`launch --console`: show what the started program prints (stdout and stderr, one pipe) until it ends, as
+    `wine app.exe` in a terminal does. Returns ("exited", exit code or None) or ("detached", None) after Ctrl+C.
+    Terminal: the bytes as they come, to `out` (stdout). --json: NDJSON `{"event": "output", "lines": [...]}` batches.
+    `log_fh` (--log) gets the same bytes. `handoff()` -> a pid, asked once when the process exits 0: a program's
+    launcher that started the program and exited (Filmora's), whose output then keeps coming down the same pipe.
+    ⛔ Ctrl+C stops SHOWING the output and leaves the program running. `wine app.exe` would end the program (Wine turns
+    SIGINT into CTRL_C_EVENT, and a GUI program's default handler exits at once): an Adobe app with unsaved work open
+    would lose it, with its helper processes left behind, to a key pressed to copy a line. Wine ignores SIGPIPE
+    (ntdll unix/server.c), so after we stop reading the program's writes fail quietly and it carries on."""
+    import queue
+    import threading
+    out = out if out is not None else sys.stdout.buffer
+    q = queue.Queue()
+
+    def reader():
+        try:
+            for line in iter(lambda: proc.stdout.readline(65536), b""):
+                q.put(line)
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+
+    batch, batch_t = [], time.monotonic()
+
+    def flush():
+        nonlocal batch, batch_t
+        if as_json and batch:
+            out.write((json.dumps({"event": "output", "lines": batch}) + "\n").encode("utf-8"))
+        batch, batch_t = [], time.monotonic()
+        out.flush()
+        if log_fh:
+            log_fh.flush()
+
+    def note(msg):
+        if as_json:
+            flush()
+            out.write((json.dumps({"event": "note", "msg": msg}) + "\n").encode("utf-8"))
+            out.flush()
+        else:
+            log(msg)
+
+    follow, ended, eof, code = None, None, False, None
+    try:
+        while True:
+            try:
+                line = q.get(timeout=0.05)
+            except queue.Empty:
+                line = b""
+            if line is None:
+                eof = True
+            elif line:
+                if log_fh:
+                    log_fh.write(line)
+                if as_json:
+                    batch.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+                else:
+                    out.write(line)
+            if as_json and (len(batch) >= CONSOLE_BATCH_LINES or time.monotonic() - batch_t >= CONSOLE_BATCH_SECONDS):
+                flush()
+            elif not as_json and q.empty():
+                flush()
+            if ended is None:
+                if follow is None and proc.poll() is not None:
+                    code = proc.returncode
+                    pid = handoff() if (handoff and code == 0) else None
+                    if pid and pid != proc.pid:
+                        follow, code = pid, None
+                        note("its launcher handed over to process %d; showing that one's output" % pid)
+                    else:
+                        ended = time.monotonic()
+                elif follow is not None and not _pid_running(follow):
+                    ended = time.monotonic()
+            elif eof or (q.empty() and time.monotonic() - ended >= CONSOLE_DRAIN_SECONDS) \
+                    or time.monotonic() - ended >= 4 * CONSOLE_DRAIN_SECONDS:
+                flush()
+                return "exited", code
+    except KeyboardInterrupt:
+        try:
+            flush()
+        except OSError:
+            pass
+        return "detached", None
 
 
 def apply_launch_dpi(wine, prefix, cli_scale=None):
@@ -10037,6 +10153,14 @@ def cmd_launch(args):
     #
     # ⚠️ err is deliberately untouched: every Neutron diagnostic (MASKFALLBACK, neutron-role,
     # the perf reports) is ERR-level and must keep printing.
+    # `--debug CHANNELS`: Wine's debug channels for this launch, merged after the caller's own WINEDEBUG (the same
+    # merge rule: what was asked for is never dropped), before the fixme default below.
+    _dbg = (getattr(args, "debug", None) or "").strip()
+    if _dbg:
+        if not _WINEDEBUG_CHANNELS.match(_dbg):
+            die({"launched": False, "reason": "--debug takes Wine debug channels separated by commas, e.g. "
+                                              "+tooltips,+listview or warn+all (got %r)" % _dbg}, EX_FAIL, args.json)
+        env["WINEDEBUG"] = merge_winedebug(env.get("WINEDEBUG", ""), _dbg)
     _wd = env.get("WINEDEBUG", "")
     if "fixme" not in _wd:
         env["WINEDEBUG"] = ("fixme-all," + _wd).rstrip(",") if _wd else "fixme-all"
@@ -10168,8 +10292,10 @@ def cmd_launch(args):
             _t.sleep(4)
 
     cwd = _program_dir(exe, program and program["cwd"])
+    # `--console`: stay until the program ends and show its output (console_stream), as `wine app.exe` does.
+    stream = bool(getattr(args, "console", False))
     cmd, console = _launch_command(wine, prefix, exe, (program["args"] if program else []) + ([project] if project else []),
-                                   cwd, env)
+                                   cwd, env, console=stream)
 
     log(f"launching: {profile['name']} -> {wine} {exe} {project or ''}")
     if console:
@@ -10212,6 +10338,9 @@ def cmd_launch(args):
     # menu cursor bug. The redirect workaround (`> file 2>&1`) works by making stderr not a tty,
     # which is a side effect nobody should have to know.
     want_log = not args.no_log and (args.log or not interactive)
+    if stream:
+        # --console shows the output live (a terminal, or Collider's log window): a file only when asked for.
+        want_log = bool(args.log) and not args.no_log
     # The CLI's logs older than a week (NEUTRON_LOG_KEEP_DAYS; 0 keeps all), once per launch and whether or not this
     # one writes a log: a scan of one folder, plus /proc only when something is old enough to go.
     _pruned = prune_old_logs()
@@ -10285,23 +10414,31 @@ def cmd_launch(args):
         log("GStreamer's plugin list not checked (%s); the app starts anyway" % _gst["status"])
     try:
         # Detach so Collider supervises via PID, not via this process.
+        # --console: one pipe this process reads (console_stream), and the log file (--log) is written from here.
+        # Still a session of its own, so Ctrl+C in the terminal reaches this process only, never the program.
         proc = subprocess.Popen(
             cmd, env=env, cwd=cwd,
             # log file > the caller's terminal > nowhere. Never inherit a tty we are also
             # writing to, or the log and the terminal interleave the same bytes.
-            stdout=log_fh if log_fh else (None if interactive else subprocess.DEVNULL),
-            stderr=(subprocess.STDOUT if log_fh
+            stdin=(subprocess.DEVNULL if stream and args.json else None),
+            stdout=(subprocess.PIPE if stream
+                    else log_fh if log_fh else (None if interactive else subprocess.DEVNULL)),
+            stderr=(subprocess.STDOUT if stream or log_fh
                     else (None if interactive else subprocess.DEVNULL)),
             start_new_session=True,
         )
     except Exception as e:
+        if log_fh:
+            log_fh.close()
         die({"launched": False, "reason": f"spawn failed: {e}"}, EX_FAIL, args.json)
     finally:
         # The child holds its own dup'd fd; the parent must not keep this open or
         # the file would stay held by a process Collider does not supervise.
-        if log_fh:
+        if log_fh and not stream:
             log_fh.close()
-    _note_launch(args.app, prefix, log_path, interactive)
+    _note_launch(args.app, prefix, log_path, interactive or stream)
+    if stream:
+        return _console_session(args, proc, profile, program, prefix, env, log_path, log_fh, display_mode, is_neutron)
 
     # Brief liveness check: if Premiere dies instantly (bad env, missing DLL),
     # report that rather than a misleading "launched: true".
@@ -10342,6 +10479,59 @@ def cmd_launch(args):
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
         _start_program_scheme_watch(prefix, args.app[len("program-"):], pid)
     return EX_OK
+
+
+def _console_session(args, proc, profile, program, prefix, env, log_path, log_fh, display_mode, is_neutron):
+    """The rest of `launch --console` once the program has started: say so (--json: a `launched` event with its pid,
+    which Collider supervises as it does a plain launch's), show its output until it ends (console_stream), then end
+    with a `result`. Exit status: the program's exit code in a terminal, as `wine app.exe`; 0 with --json, whose
+    result carries `exit_code`; 0 after Ctrl+C, which leaves the program running."""
+    name = profile["name"] or args.app
+    launched = {"event": "launched", "ok": True, "app": args.app, "pid": proc.pid, "display": display_mode,
+                "neutron_wine": is_neutron, "log": log_path, "winedebug": env.get("WINEDEBUG", "")}
+    if args.json:
+        sys.stdout.write(json.dumps(launched) + "\n")
+        sys.stdout.flush()
+    else:
+        log("%s started (pid %d), WINEDEBUG=%s. Its output follows until it closes%s. Ctrl+C stops showing it and "
+            "leaves %s running." % (name, proc.pid, launched["winedebug"],
+                                    "; it is also written to %s" % log_path if log_path else
+                                    " and is not written to disk (add --log for a file)", name))
+    if (program and not program.get("link") and not program.get("tool")
+            and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
+        _start_program_scheme_watch(prefix, args.app[len("program-"):], proc.pid)
+
+    def handoff():
+        # A program's Start-menu entry may be a launcher that starts the program and exits 0 (as cmd_launch).
+        if not program or program.get("tool") or program.get("link"):
+            return None
+        for _ in range(20):
+            pid = _program_pids(prefix).get(args.app[len("program-"):])
+            if pid:
+                return pid
+            time.sleep(0.25)
+        return None
+    out = sys.stdout.buffer
+    try:
+        how, code = console_stream(proc, args.json, out=out, log_fh=log_fh, handoff=handoff)
+    finally:
+        if log_fh:
+            log_fh.close()
+    result = {"ok": True, "launched": True, "app": args.app, "pid": proc.pid, "log": log_path}
+    if how == "detached":
+        result["detached"] = True
+        if not args.json:
+            log("stopped showing %s's output; %s is still running (pid %d). Close it as usual." % (name, name, proc.pid))
+    else:
+        result.update(exited=True, exit_code=code)
+        if not args.json:
+            log("%s closed%s." % (name, "" if code is None else " (exit code %d)" % code))
+    if args.json:
+        emit(result, True, streaming=True)
+        return EX_OK
+    if how == "detached" or code is None:
+        return EX_OK
+    return 128 - code if code < 0 else code & 0xFF
 
 
 def _app_version(exe_rel):
@@ -18281,6 +18471,8 @@ def build_parser():
         ptl.add_argument("--log", action="store_true", help="always write a session log, as `launch --log`")
         ptl.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
         ptl.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
+        ptl.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
+        ptl.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
         ptl.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
         ptl.set_defaults(func=cmd_prefix_tool)
 
@@ -18312,6 +18504,14 @@ def build_parser():
                          "a log is written whenever nobody is watching the output live (menu, "
                          "dock, Collider, file association); an interactive terminal keeps "
                          "inheriting the tty as before.")
+    pl.add_argument("--console", action="store_true",
+                    help="stay in the terminal until the app closes and show its output (Wine's and the "
+                         "app's) as it comes, like `wine app.exe`. Nothing is written to disk unless "
+                         "--log is given too. Ctrl+C stops showing the output and leaves the app running. "
+                         "With --json: NDJSON events (launched, output, result).")
+    pl.add_argument("--debug", metavar="CHANNELS", default=None,
+                    help="Wine debug channels for this launch, e.g. +tooltips,+listview or warn+all "
+                         "(added after any WINEDEBUG you set). Traces get large fast: pair with --console.")
     pl.add_argument("--allow-restamp", action="store_true",
                     help="launch even when this runtime's stamp differs from the prefix's. Wine "
                          "will run `wineboot -u` and REVERT the prefix's patched natives. To "
@@ -18437,6 +18637,8 @@ def build_parser():
     pgr.add_argument("--log", action="store_true", help="always write a session log, as `launch --log`")
     pgr.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
     pgr.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
+    pgr.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
+    pgr.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
     pgr.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
     pgr.set_defaults(func=cmd_programs_launch, project=None, software=False, gpu=False, with_=None, without=None)
     pgo = pgsub.add_parser("open-link", help="open a link in a URL scheme a program in the prefix registered, as "
