@@ -89,6 +89,9 @@ class ConsoleStream(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 3 * N.CONSOLE_DRAIN_SECONDS + 1)
 
     def test_ctrl_c_stops_showing_and_leaves_the_program_running(self):
+        # A shell starts background jobs with SIGINT ignored, and Python then keeps it ignored: give this test the
+        # handler a terminal's foreground process has, so it does not depend on how the suite was started.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         p = spawn("echo up; sleep 20")
         self.addCleanup(kill_group, p)
         threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
