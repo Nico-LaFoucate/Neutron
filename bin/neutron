@@ -517,8 +517,48 @@ def _apply_nvcuda_parity(env, gpus):
 # On Windows, NVIDIA's driver profile puts Adobe apps on the NVIDIA GPU on such laptops. Our lab emulation of a hybrid
 # (a software GPU dressed as the iGPU) did NOT reproduce the difference, so the mechanism is unproven; the reporter's
 # hardware is the evidence. Device-name substring, as DXVK and vkd3d-proton match it. A value the caller sets wins.
+# The value is the NVIDIA GPU's own name as NVIDIA's driver reports it (hybrid_nvidia_filter), not a fixed word:
+# GitHub Neutron#78 (Intel UHD 630 + Quadro RTX 3000 laptop, Premiere 2025): the Vulkan name is "Quadro RTX 3000",
+# with no "NVIDIA" in it, so "NVIDIA" matched no device, DXVK found no adapter ("Failed to initialize DXVK.") and
+# Premiere crashed at launch. HYBRID_ADOBE_GPU_FILTER stays the value when the driver's GPU list can't be read.
 HYBRID_ADOBE_GPU_FILTER = "NVIDIA"
 HYBRID_ADOBE_GPU_FILTER_VARS = ("DXVK_FILTER_DEVICE_NAME", "VKD3D_FILTER_DEVICE_NAME")
+
+
+def nvidia_driver_gpu_names(proc=None):
+    """The `Model:` of every GPU NVIDIA's driver has bound (/proc/driver/nvidia/gpus/<bus>/information), in bus order.
+    It is the name NVIDIA's Vulkan driver gives the same GPU (VkPhysicalDeviceProperties.deviceName): both come from
+    the driver's own name string ("NVIDIA GeForce RTX 5070" in both on the lab RTX 5070; "Quadro RTX 3000" in the
+    Neutron#78 reporter's DXVK log). Empty when nothing is readable."""
+    names = []
+    base = proc or NVIDIA_PROC_GPUS
+    try:
+        buses = sorted(os.listdir(base))
+    except OSError:
+        return names
+    for bus in buses:
+        try:
+            with open(os.path.join(base, bus, "information"), errors="replace") as f:
+                for line in f:
+                    key, sep, val = line.partition(":")
+                    if sep and key.strip() == "Model" and val.strip():
+                        names.append(val.strip())
+                        break
+        except OSError:
+            continue
+    return names
+
+
+def hybrid_nvidia_filter(proc=None):
+    """DXVK_FILTER_DEVICE_NAME / VKD3D_FILTER_DEVICE_NAME that selects the NVIDIA GPU on a hybrid (see
+    HYBRID_ADOBE_GPU_FILTER): its driver-reported name. Two or more NVIDIA GPUs keep "NVIDIA" when every name has it
+    (all of them stay visible, as before Neutron#78), else the first one's name; nothing readable keeps "NVIDIA"."""
+    names = nvidia_driver_gpu_names(proc)
+    if len(set(names)) == 1:
+        return names[0]
+    if names and all(HYBRID_ADOBE_GPU_FILTER in n for n in names):
+        return HYBRID_ADOBE_GPU_FILTER
+    return names[0] if names else HYBRID_ADOBE_GPU_FILTER
 
 
 def nvidia_hybrid_on_nvidia_driver(gpus):
@@ -1335,9 +1375,10 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         env["DXVK_ENABLE_NVAPI"] = "1"
     # Adobe apps on an NVIDIA + other-vendor machine see only the NVIDIA GPU (HYBRID_ADOBE_GPU_FILTER, Neutron#49).
     if app in APP_PROFILES and nvidia_hybrid_on_nvidia_driver(gpus):
+        _name = hybrid_nvidia_filter()     # the GPU's own name: "NVIDIA" matched no device on a Quadro (Neutron#78)
         for var in HYBRID_ADOBE_GPU_FILTER_VARS:
             if var not in protected:
-                env.setdefault(var, HYBRID_ADOBE_GPU_FILTER)
+                env.setdefault(var, _name)
     # An NVIDIA GPU with no DRM node cannot draw for the desktop (Neutron#76, DISPLAY_GPU_FILTER): every app and
     # program sees only the display GPU through DXVK and vkd3d-proton, as the reporter's tested fix had it.
     # DXVK_ENABLE_NVAPI and nvapi64 stay as on any NVIDIA machine (that fix kept them): they only change how DXVK

@@ -16,6 +16,7 @@ import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwa
 import importlib.machinery
 import importlib.util
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -89,6 +90,85 @@ class AdobeGpuFilter(unittest.TestCase):
         e = self.env("program-capcut", HYBRID["amd+nvidia laptop"], profile=dict(N.APP_PROFILES["premiere"]))
         for var in VARS:
             self.assertNotIn(var, e, var)
+
+    def _proc(self, *models):
+        """A fake /proc/driver/nvidia/gpus with one entry per model, in bus order."""
+        base = os.path.join(self.tmp.name, "proc-gpus")
+        for i, model in enumerate(models):
+            d = os.path.join(base, "0000:%02x:00.0" % (i + 1))
+            os.makedirs(d)
+            with open(os.path.join(d, "information"), "w") as f:
+                f.write("Model: \t\t %s\nIRQ:   \t\t 150\nGPU UUID: \t GPU-00000000-0000-0000-0000-00000000000%d\n"
+                        "Bus Location: \t 0000:%02x:00.0\n" % (model, i, i + 1))
+        return base
+
+    def test_the_filter_is_the_gpus_own_name(self):
+        # Neutron#78: the Quadro's Vulkan name has no "NVIDIA" in it; the filter must still select it.
+        old = N.NVIDIA_PROC_GPUS
+        try:
+            for model in ("Quadro RTX 3000", "NVIDIA GeForce RTX 5050 Laptop GPU", "NVIDIA RTX A2000 Laptop GPU"):
+                N.NVIDIA_PROC_GPUS = self._proc(model)
+                for name, gpus in HYBRID.items():
+                    e = self.env("premiere", gpus)
+                    for var in VARS:
+                        self.assertEqual(e.get(var), model, (model, name, var))
+                shutil.rmtree(N.NVIDIA_PROC_GPUS)
+            # ...and the iGPU's name never matches it
+            self.assertNotIn("Quadro RTX 3000", "Intel(R) UHD Graphics 630 (CFL GT2)")
+        finally:
+            N.NVIDIA_PROC_GPUS = old
+
+    def test_several_nvidia_gpus(self):
+        self.assertEqual(N.hybrid_nvidia_filter(self._proc("NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4080")), "NVIDIA")
+        shutil.rmtree(os.path.join(self.tmp.name, "proc-gpus"))
+        self.assertEqual(N.hybrid_nvidia_filter(self._proc("Quadro RTX 3000", "Quadro RTX 3000")), "Quadro RTX 3000")
+        shutil.rmtree(os.path.join(self.tmp.name, "proc-gpus"))
+        self.assertEqual(N.hybrid_nvidia_filter(self._proc("Quadro RTX 5000", "NVIDIA GeForce RTX 4080")), "Quadro RTX 5000")
+
+    def test_unreadable_driver_list_keeps_nvidia(self):
+        self.assertEqual(N.hybrid_nvidia_filter(), N.HYBRID_ADOBE_GPU_FILTER)
+        os.makedirs(os.path.join(self.tmp.name, "empty"))
+        self.assertEqual(N.hybrid_nvidia_filter(os.path.join(self.tmp.name, "empty")), N.HYBRID_ADOBE_GPU_FILTER)
+
+    def test_the_reporters_information_file(self):
+        # Neutron#78: the reporter's file, one GPU directory, "Model:" then two tabs and a space before the name.
+        base = os.path.join(self.tmp.name, "proc-reporter")
+        os.makedirs(os.path.join(base, "0000:01:00.0"))
+        with open(os.path.join(base, "0000:01:00.0", "information"), "w") as f:
+            f.write("Model: \t\t Quadro RTX 3000\n"
+                    "IRQ:   \t\t 156\n"
+                    "GPU UUID: \t GPU-00000000-0000-0000-0000-000000000000\n"
+                    "Video BIOS: \t 90.04.4b.00.0d\n"
+                    "Bus Type: \t PCIe\n"
+                    "DMA Size: \t 47 bits\n"
+                    "DMA Mask: \t 0x7fffffffffff\n"
+                    "Bus Location: \t 0000:01:00.0\n"
+                    "Device Minor: \t 0\n"
+                    "GPU Excluded:\t No\n")
+        self.assertEqual(N.nvidia_driver_gpu_names(base), ["Quadro RTX 3000"])
+        self.assertEqual(N.hybrid_nvidia_filter(base), "Quadro RTX 3000")
+        old = N.NVIDIA_PROC_GPUS
+        try:
+            N.NVIDIA_PROC_GPUS = base
+            e = self.env("premiere", HYBRID["intel+nvidia laptop"])
+            for var in VARS:
+                self.assertEqual(e[var], "Quadro RTX 3000", var)
+        finally:
+            N.NVIDIA_PROC_GPUS = old
+
+    def test_a_gpu_entry_without_a_name_is_skipped(self):
+        base = os.path.join(self.tmp.name, "proc-partial")
+        os.makedirs(os.path.join(base, "0000:01:00.0"))                         # no information file
+        os.makedirs(os.path.join(base, "0000:02:00.0", "information"))          # not a file
+        os.makedirs(os.path.join(base, "0000:03:00.0"))
+        with open(os.path.join(base, "0000:03:00.0", "information"), "w") as f:
+            f.write("IRQ:   \t\t 156\nModel: \t\t \n")                          # no name after Model
+        self.assertEqual(N.nvidia_driver_gpu_names(base), [])
+        self.assertEqual(N.hybrid_nvidia_filter(base), N.HYBRID_ADOBE_GPU_FILTER)
+        os.makedirs(os.path.join(base, "0000:04:00.0"))
+        with open(os.path.join(base, "0000:04:00.0", "information"), "w") as f:
+            f.write("Model:Quadro RTX 3000\n")                                  # no spaces at all
+        self.assertEqual(N.hybrid_nvidia_filter(base), "Quadro RTX 3000")
 
     def test_the_filter_names_only_the_nvidia_device(self):
         self.assertIn(N.HYBRID_ADOBE_GPU_FILTER, "NVIDIA GeForce RTX 5050 Laptop GPU")
