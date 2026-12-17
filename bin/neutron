@@ -9933,6 +9933,196 @@ def console_stream(proc, as_json, out=None, log_fh=None, handoff=None):
         return "detached", None
 
 
+# --- A terminal launch shows only the lines that matter (GitHub Neutron#78, 2026-12-17) -------------------------------
+# "it just started spamming nonsense about Wayland and main window didn't open for a long time": a terminal launch
+# used to hand Wine the terminal, so every diagnostic line of a session (in the #78 log 289 of 335 were our own
+# neutron-* gate and placement lines) scrolled through the shell after the prompt came back, and no file was kept.
+# Now Wine writes the session log itself, exactly as for a menu or Collider launch (byte for byte the whole stream, and
+# no reader the app could ever wait on), and a small detached follower copies to the terminal only the lines below.
+# The allowlist is measured, not guessed: in the owner's last 60 session logs the upstream Wine err lines that are not
+# ours numbered ~32,000 (trackbar/header/listview "unknown msg", COM "class not registered", RoGetActivationFactory,
+# RevokeDragDrop, optional Wayland protocols), so "every err line that is not ours" would still flood.
+# --verbose or NEUTRON_LOG_TERMINAL=all: every line, as before (and still the file). NEUTRON_LOG_TERMINAL=off: none.
+# Wine's debug line: [timestamp:][pid:]tid:level:channel:function message (vkd3d-proton: `function:` with a colon).
+_WINE_DEBUG_LINE = re.compile(rb"^(?:\d+\.\d+:)?(?:[0-9a-f]{4,8}:){1,2}(err|fixme|warn|trace|info):([^:\s]*):(\S*)\s?(.*)")
+# DXVK's (and vkd3d-proton's own logger's) line: `err:   message`.
+_DXVK_LINE = re.compile(rb"^(err|warn|info|debug|trace):\s+(.*)")
+# Our runtime's diagnostic lines (the neutron-wine patch set, its DXVK and vkd3d-proton patches). They are for bug
+# reports, which read the file; err is only the level that survives a default WINEDEBUG.
+_OUR_DIAGNOSTIC = re.compile(rb"^(?:neutron[-_]|NEUTRON[-_]|NT-|dcomp-(?:bridge|hook)\b|blit-(?:dbg|to-window)\b"
+                             rb"|vkd3d-(?:presentlog|winlog)\b)")
+# DXVK err-level messages printed in every healthy session (measured in the owner's logs).
+_DXVK_ROUTINE_ERR = re.compile(rb"readMonitorEdidFromKey: Failed to get EDID|DXGI: Failed to parse display metadata"
+                               rb"|CreateSwapChainForComposition: Not implemented")
+# A process dying, the display connection failing, or the GPU going away, in whatever format it is printed.
+_TERMINAL_FATAL = re.compile(rb"[@#]\d+: error \d+: |[Pp]rotocol error|X Error of failed request|VK_ERROR_DEVICE_LOST"
+                             rb"|Segmentation fault|core dumped|^Aborted\b|terminate called|Assertion .*failed|:FATAL:")
+TERMINAL_MAX_LINES = 100          # a terminal launch shows at most this many lines; the log has the rest
+TERMINAL_FOLLOW_POLL = 0.25       # how often the follower looks for new output
+TERMINAL_FOLLOW_IDLE = 1.0        # quiet this long -> check whether anything still writes the log
+
+
+def terminal_line_matters(line):
+    """True when a terminal launch shows this line of the app's output (bytes, without its newline): a crash, a DLL that
+    does not load, a graphics or display connection failure. Never our runtime's diagnostics; the log has every line."""
+    m = _WINE_DEBUG_LINE.match(line)
+    if m:
+        level, channel, func, msg = m.groups()
+        if level != b"err" or func.startswith(b"neutron_") or _OUR_DIAGNOSTIC.match(msg):
+            return False
+        return channel in (b"seh", b"module") or bool(_TERMINAL_FATAL.search(msg))
+    m = _DXVK_LINE.match(line)
+    if m:
+        level, msg = m.groups()
+        if _OUR_DIAGNOSTIC.match(msg):
+            return False
+        if level == b"err":
+            return not _DXVK_ROUTINE_ERR.search(msg)
+        return level == b"warn" and b"No adapters found" in msg
+    return line.startswith(b"wine: ") or bool(_TERMINAL_FATAL.search(line))
+
+
+def _terminal_line_key(line):
+    """The same message from another thread, address or count: one key (a terminal shows each message once)."""
+    line = re.sub(rb"^(?:\d+\.\d+:)?(?:[0-9a-f]{4,8}:){1,2}", b"", line)
+    return re.sub(rb"0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+", b"#", line)
+
+
+def terminal_log_mode(args, env=None):
+    """What a terminal launch shows of the app's output: "all" (--verbose, NEUTRON_LOG_TERMINAL=all), "off"
+    (NEUTRON_LOG_TERMINAL=off) or "errors" (the default: terminal_line_matters)."""
+    if getattr(args, "verbose", False):
+        return "all"
+    want = (env if env is not None else os.environ).get("NEUTRON_LOG_TERMINAL", "").strip().lower()
+    return want if want in ("all", "off") else "errors"
+
+
+def _log_writers(path, pids=None):
+    """The pids (of `pids`, else of every process this user can see) that have `path` open for writing. A reader (a
+    follow-mode tail, `neutron report`) does not count: the follower must not wait on it."""
+    want = os.path.realpath(path)
+    found = set()
+    if pids is None:
+        try:
+            pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return found
+    me = os.getpid()
+
+    def writes(pid, fd):
+        try:
+            if os.readlink("/proc/%d/fd/%s" % (pid, fd)) != want:
+                return False
+            with open("/proc/%d/fdinfo/%s" % (pid, fd)) as f:
+                flags = next((ln.split()[1] for ln in f if ln.startswith("flags:")), "0")
+            return bool(int(flags, 8) & 3)              # O_WRONLY or O_RDWR
+        except (OSError, IndexError, ValueError):
+            return False
+    for pid in pids:
+        if pid == me:
+            continue
+        # A Wine process has the log as its stdout/stderr: two checks a second, not a walk of an Adobe app's
+        # thousands of handles. The walk only when those two are something else.
+        if writes(pid, "1") or writes(pid, "2"):
+            found.add(pid)
+            continue
+        try:
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            continue
+        if any(writes(pid, fd) for fd in fds if fd not in ("1", "2")):
+            found.add(pid)
+    return found
+
+
+def follow_log_to_terminal(path, offset, out_fd, mode="errors", writers=None, pids=(), sleep=time.sleep,
+                           max_lines=TERMINAL_MAX_LINES):
+    """Copy the session log from `offset` to `out_fd` (the terminal) until nothing writes it any more: every line when
+    `mode` is "all", else the lines terminal_line_matters() accepts, each message once and at most `max_lines`.
+    `writers(pids)` -> the pids still writing (default _log_writers on the log; None = look at every process). Only
+    reads the file. Returns the number of lines shown; stops early (quietly) when the terminal is gone."""
+    writers = writers or (lambda p: _log_writers(path, p))
+    known = set(pids)
+    seen, shown, pending, idle = set(), 0, b"", 0.0
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return 0
+    with f:
+        f.seek(offset)
+
+        def show(lines):
+            nonlocal shown
+            out = []
+            for line in lines:
+                if mode != "all":
+                    if not terminal_line_matters(line):
+                        continue
+                    key = _terminal_line_key(line)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if shown == max_lines:
+                        out.append(b"[neutron] more errors follow in the log; this terminal shows no more of them\n")
+                        shown += 1
+                    if shown > max_lines:
+                        continue
+                shown += 1
+                out.append(line + b"\n")
+            if out:
+                data = b"".join(out)
+                while data:
+                    data = data[os.write(out_fd, data):]
+
+        try:
+            while True:
+                chunk = f.read(1 << 20)
+                if chunk:
+                    idle = 0.0
+                    lines = (pending + chunk).split(b"\n")
+                    pending = lines.pop()
+                    show(lines)
+                    continue
+                if idle >= TERMINAL_FOLLOW_IDLE:
+                    idle = 0.0
+                    known = writers(known) if known else set()
+                    if not known:
+                        known = writers(None)
+                    if not known:
+                        lines = (pending + f.read()).split(b"\n")
+                        pending = lines.pop()
+                        show(lines + ([pending] if pending else []))
+                        return min(shown, max_lines)
+                sleep(TERMINAL_FOLLOW_POLL)
+                idle += TERMINAL_FOLLOW_POLL
+        except OSError:                                 # the terminal closed (EIO) or went away: stop showing
+            return min(shown, max_lines)
+
+
+def _start_terminal_follow(path, offset, mode, pid):
+    """follow_log_to_terminal in a detached child that keeps this terminal (stderr) and outlives the CLI, as Wine used
+    to when it held the terminal itself. Its own session, so Ctrl+C at the shell never reaches it."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        child = os.fork()
+    except OSError as e:
+        log("the app's errors are not shown here (%s); they are in the log" % e)
+        return
+    if child:
+        return
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null, 0)
+        os.closerange(3, os.sysconf("SC_OPEN_MAX"))    # nothing of the CLI's (a lock, a log) stays held by it
+        follow_log_to_terminal(path, offset, 2, mode, pids=(pid,))
+    except BaseException:
+        pass
+    finally:
+        os._exit(0)
+
+
 def apply_launch_dpi(wine, prefix, cli_scale=None):
     """auto-DPI on Wayland: LogPixels = round(96 * scale) so System-DPI-aware apps render at device resolution; the
     wp_fractional_scale patch maps it 1:1. Returns (scale, source, LogPixels).
@@ -10382,13 +10572,21 @@ def cmd_launch(args):
     if stream:
         # --console shows the output live (a terminal, or Collider's log window): a file only when asked for.
         want_log = bool(args.log) and not args.no_log
+    # ⭐ A TERMINAL LAUNCH KEEPS A LOG TOO, AND SHOWS ONLY WHAT MATTERS (GitHub Neutron#78, 2026-12-17): "it just
+    # started spamming nonsense about Wayland and main window didn't open for a long time". Handing Wine the terminal
+    # put every diagnostic line of the session into the shell, after the prompt was back, and kept no file for a bug
+    # report. Wine now writes the log as for a menu launch, and _start_terminal_follow shows the app's errors here
+    # (terminal_line_matters). --verbose / NEUTRON_LOG_TERMINAL=all: everything, as before; --no-log: the old way.
+    term_mode = None
+    if interactive and not stream and not args.no_log:
+        want_log, term_mode = True, terminal_log_mode(args)
     # The CLI's logs older than a week (NEUTRON_LOG_KEEP_DAYS; 0 keeps all), once per launch and whether or not this
     # one writes a log: a scan of one folder, plus /proc only when something is old enough to go.
     _pruned = prune_old_logs()
     if _pruned:
         log("removed %d log%s older than %g days from %s (NEUTRON_LOG_KEEP_DAYS=0 keeps them)"
             % (len(_pruned), "" if len(_pruned) == 1 else "s", log_keep_days(), NEUTRON_LOGS_DIR))
-    log_path, log_fh = None, None
+    log_path, log_fh, log_offset = None, None, 0
     if want_log:
         try:
             os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
@@ -10441,6 +10639,7 @@ def cmd_launch(args):
                              _gates)
                           ).encode("utf-8", "replace"))
             log_fh.flush()
+            log_offset = log_fh.tell()          # where the app's own output starts (what a terminal follows)
         except OSError as e:
             # Never let logging break a launch. Fall back to the old behaviour.
             log(f"app log unavailable ({e}); output discarded")
@@ -10478,6 +10677,14 @@ def cmd_launch(args):
         if log_fh and not stream:
             log_fh.close()
     _note_launch(args.app, prefix, log_path, interactive or stream)
+    if term_mode and log_path:
+        log("full log: %s  %s" % (log_path, {
+            "errors": "(this terminal shows only the app's errors; --verbose or NEUTRON_LOG_TERMINAL=all shows "
+                      "everything)",
+            "all": "(all of the app's output is shown here too)",
+            "off": "(NEUTRON_LOG_TERMINAL=off: none of the app's output is shown here)"}[term_mode]))
+        if term_mode != "off":
+            _start_terminal_follow(log_path, log_offset, term_mode, proc.pid)
     if stream:
         return _console_session(args, proc, profile, program, prefix, env, log_path, log_fh, display_mode, is_neutron)
 
@@ -16643,7 +16850,7 @@ def _launch_note_path(app, prefix):
 
 
 def _note_launch(app, prefix, log_path, interactive):
-    """Record this launch beside the logs: when, and which log it wrote (None from a terminal, which keeps none). A few
+    """Record this launch beside the logs: when, and which log it wrote (None with --no-log or --console). A few
     bytes per app and prefix, so `neutron report` can say when the newest log is not from the latest launch (the #62
     reporter's report, 2026-11-26: a terminal launch, so the report attached the previous day's log as if it were
     that run's). Never fails a launch."""
@@ -18513,6 +18720,7 @@ def build_parser():
         ptl.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
         ptl.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
         ptl.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
+        ptl.add_argument("--verbose", action="store_true", help="in a terminal, show all of its output, as `launch --verbose`")
         ptl.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
         ptl.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
         ptl.set_defaults(func=cmd_prefix_tool)
@@ -18537,14 +18745,19 @@ def build_parser():
                     help="turn a gate ON for this launch (repeatable) -- for the ones that ship "
                          "off by default.")
     pl.add_argument("--log", action="store_true",
-                    help="ALWAYS write a session log, even from an interactive terminal. Use this "
-                         "when capturing a WINEDEBUG trace: without it a terminal launch keeps the "
-                         "tty and no file is kept, which cost two capture rounds on 2026-09-14.")
+                    help="ALWAYS write a session log, also with --console (which keeps none by default). "
+                         "A plain terminal launch writes one anyway since beta.55; before, it kept the "
+                         "tty and no file, which cost two capture rounds on 2026-09-14.")
     pl.add_argument("--no-log", action="store_true",
                     help="do not write a session log to ~/.local/share/neutron/logs/. By default "
-                         "a log is written whenever nobody is watching the output live (menu, "
-                         "dock, Collider, file association); an interactive terminal keeps "
-                         "inheriting the tty as before.")
+                         "every launch writes one (a terminal shows only the app's errors and names "
+                         "the file); with --no-log a terminal shows all of the app's output and "
+                         "nothing is kept.")
+    pl.add_argument("--verbose", action="store_true",
+                    help="in a terminal, show ALL of the app's output there (Wine's diagnostics too), as before "
+                         "beta.55; by default a terminal shows only its errors (crashes, DLLs that do not load, "
+                         "graphics or display failures) and the log file has everything. Same as "
+                         "NEUTRON_LOG_TERMINAL=all (off: show nothing).")
     pl.add_argument("--console", action="store_true",
                     help="stay in the terminal until the app closes and show its output (Wine's and the "
                          "app's) as it comes, like `wine app.exe`. Nothing is written to disk unless "
@@ -18679,6 +18892,7 @@ def build_parser():
     pgr.add_argument("--no-log", action="store_true", help="do not write a session log, as `launch --no-log`")
     pgr.add_argument("--allow-restamp", action="store_true", help="as `launch --allow-restamp`")
     pgr.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
+    pgr.add_argument("--verbose", action="store_true", help="in a terminal, show all of its output, as `launch --verbose`")
     pgr.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
     pgr.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
     pgr.set_defaults(func=cmd_programs_launch, project=None, software=False, gpu=False, with_=None, without=None)
