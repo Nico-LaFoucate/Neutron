@@ -38,6 +38,11 @@ class PlainEntryNamesTheSection(unittest.TestCase):
         sec = dict(self.sections()[R.lower()])
         self.assertEqual(sec["NEUTRON_APP"], "program-davinci-resolve")
         self.assertIn("davinci-resolve", sec["NEUTRON_WAYLAND_APP_ID"])
+        # Neutron#81 (lab i81, 2026-12-19): a direct launch must carry the SAME name, or Wine applies the section over
+        # the launch's own environment (a command-line NEUTRON_NVCUDA_AUTO_OFF=0 or WINEDLLOVERRIDES never reached
+        # Resolve; the launch log's gates line read NEUTRON_APP=program-blackmagic-proxy-generator-lite).
+        exe = os.path.join(self.prefix, "drive_c", *R[3:].split("\\"))
+        self.assertEqual(self.cli._program_appenv_app(self.prefix, exe), "program-davinci-resolve")
 
 
 if __name__ == "__main__":

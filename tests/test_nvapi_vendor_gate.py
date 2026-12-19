@@ -153,7 +153,7 @@ class ProfileEnv(unittest.TestCase):
                     for key in N.CUDA_ONLY_ENV:
                         w.pop(key, None)
                     # ... and no nvcuda.dll, as on Windows without NVIDIA's driver (test_nvcuda_parity.py)
-                    w["WINEDLLOVERRIDES"] = ";".join(filter(None, (w.get("WINEDLLOVERRIDES"), "nvcuda=d")))
+                    w["WINEDLLOVERRIDES"] = ";".join(filter(None, (w.get("WINEDLLOVERRIDES"), N.NVCUDA_SYSTEM32_OFF)))
                 if N.nvidia_hybrid_on_nvidia_driver(gpus):   # Adobe apps see only NVIDIA (test_hybrid_adobe_gpu_filter.py)
                     for key in N.HYBRID_ADOBE_GPU_FILTER_VARS:
                         w[key] = N.HYBRID_ADOBE_GPU_FILTER
@@ -172,16 +172,16 @@ class ProfileEnv(unittest.TestCase):
                     want.pop(key, None)
                 ovr = N._drop_dll_overrides(profile["overrides"], N.NVIDIA_ONLY_DLL_OVERRIDES)
                 # No CUDA either, so no nvcuda.dll (test_nvcuda_parity.py).
-                want["WINEDLLOVERRIDES"] = ";".join(filter(None, (ovr, "nvcuda=d")))
+                want["WINEDLLOVERRIDES"] = ";".join(filter(None, (ovr, N.NVCUDA_SYSTEM32_OFF)))
                 self.assertEqual(got, want, "%s on %s" % (app, name))
 
     def test_issue_18_apps_by_name_on_amd(self):
         amd = WITHOUT_NVIDIA["amd"]
-        # nvcuda=d: no CUDA on AMD (Discussion #73, test_nvcuda_parity.py).
-        self.assertEqual(self.env("photoshop", amd)["WINEDLLOVERRIDES"], "dwrite=b;nvcuda=d")
-        self.assertEqual(self.env("lightroom", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;nvcuda=d")
-        self.assertEqual(self.env("lightroomcc", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;nvcuda=d")
-        self.assertEqual(self.env("aftereffects", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;nvcuda=d")
+        # System32 nvcuda off: no CUDA on AMD (Neutron#81: by path) (Discussion #73, test_nvcuda_parity.py).
+        self.assertEqual(self.env("photoshop", amd)["WINEDLLOVERRIDES"], "dwrite=b;" + N.NVCUDA_SYSTEM32_OFF)
+        self.assertEqual(self.env("lightroom", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;" + N.NVCUDA_SYSTEM32_OFF)
+        self.assertEqual(self.env("lightroomcc", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;dcomp=n,b;" + N.NVCUDA_SYSTEM32_OFF)
+        self.assertEqual(self.env("aftereffects", amd)["WINEDLLOVERRIDES"], "ucrtbase=n,b;dwrite=b;" + N.NVCUDA_SYSTEM32_OFF)
         for app in NVAPI_APPS:
             self.assertNotIn("DXVK_ENABLE_NVAPI", self.env(app, amd), app)
             self.assertEqual(self.env(app, NVIDIA)["DXVK_ENABLE_NVAPI"], "1", app)
@@ -190,7 +190,7 @@ class ProfileEnv(unittest.TestCase):
         with open(os.path.join(self.prefix, "neutron-env.conf"), "w") as f:
             f.write("WINEDLLOVERRIDES=foo=d\n")
         got = self.env("aftereffects", WITHOUT_NVIDIA["amd"])
-        self.assertEqual(got["WINEDLLOVERRIDES"], "foo=d;ucrtbase=n,b;dwrite=b;nvcuda=d")
+        self.assertEqual(got["WINEDLLOVERRIDES"], "foo=d;ucrtbase=n,b;dwrite=b;" + N.NVCUDA_SYSTEM32_OFF)
 
     def test_a_value_the_caller_set_is_left_alone(self):
         # The gate stops ADDING the variable; it never removes one the user chose to set.

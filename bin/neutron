@@ -485,7 +485,20 @@ def cuda_gpu_expected(gpus):
 # cuda_gpu_expected() is False a launch gets nvcuda=d: the prefix behaves as that Windows PC does. A WINEDLLOVERRIDES
 # entry naming nvcuda (the caller's or neutron-env.conf's) wins; NEUTRON_NVCUDA_AUTO_OFF=0 (gate "nvcuda-auto-off")
 # turns this off.
+#
+# ONLY System32's copy (GitHub Neutron#81, 2026-12-19). Reporter's words: "Crashes at launch" (DaVinci Resolve 21.2.2,
+# Intel Iris Xe). Resolve.exe imports llama.dll and mtmd.dll -> ggml.dll -> ggml-cuda.dll -> nvcuda.dll, all statically,
+# and ships its own nvcuda.dll (NVIDIA's loader) beside Resolve.exe; on a Windows PC without NVIDIA's driver that copy
+# loads (the exe's folder is searched first) and answers CUDA_ERROR_NO_DEVICE, so Resolve starts. A bare `nvcuda=d`
+# disables EVERY nvcuda.dll by name, Resolve's own too: "Library nvcuda.dll (which is needed by ggml-cuda.dll) not
+# found", status c0000135. Wine's load order checks a module's full path before its base name (dlls/ntdll/unix/
+# loadorder.c get_load_order), so the entry names System32's file by path: our nvcuda.dll there is absent, as on that
+# Windows PC (LoadLibrary error 126, Discussion #73's plugin skips CUDA), and a program's own nvcuda.dll still loads
+# (lab i81: both, runtime 256). Not `*nvcuda`: our System32 copy is a Unix library, and Wine checks those
+# (load_so_dll) as an explicit path, so `*nvcuda=n` loads it again. No spaces in the paths: the override parser splits
+# names at spaces. NEUTRON_NVCUDA_SYSTEM32_ONLY=0 (gate "nvcuda-system32-only") goes back to the bare `nvcuda=d`.
 _NVCUDA_OVERRIDE_RE = re.compile(r"(^|[;,])\s*nvcuda(\.dll)?\s*([,=;]|$)", re.I)
+NVCUDA_SYSTEM32_OFF = r"c:\windows\system32\nvcuda,c:\windows\syswow64\nvcuda=d"
 
 
 def nvcuda_auto_off_state(env, gpus):
@@ -504,8 +517,9 @@ def _apply_nvcuda_parity(env, gpus):
     Returns True when it was added. Call AFTER the caller's, neutron-env.conf's and the profile's overrides are in."""
     if nvcuda_auto_off_state(env, gpus)[0] != "off":
         return False
+    off = "nvcuda=d" if env.get("NEUTRON_NVCUDA_SYSTEM32_ONLY") == "0" else NVCUDA_SYSTEM32_OFF
     pre = env.get("WINEDLLOVERRIDES", "").strip(";")
-    env["WINEDLLOVERRIDES"] = (pre + ";nvcuda=d") if pre else "nvcuda=d"
+    env["WINEDLLOVERRIDES"] = (pre + ";" + off) if pre else off
     return True
 
 
@@ -8932,6 +8946,12 @@ def cmd_prefix_remove(args):
 # ⛔ Only list a gate here once its fix has SHIPPED. This is the bisect surface for released
 # behaviour, not a dumping ground for every getenv in the tree.
 NEUTRON_GATES = {
+    "nvcuda-system32-only": {
+        "env": "NEUTRON_NVCUDA_SYSTEM32_ONLY", "default": True,
+        "what": "where nvcuda-auto-off applies, only System32's nvcuda.dll is left out; a program's own copy still loads",
+        "why": "DaVinci Resolve 21.2 imports nvcuda.dll through its AI libraries and ships NVIDIA's loader beside "
+               "Resolve.exe; switching off every nvcuda.dll stopped it at launch (Neutron#81, status c0000135).",
+    },
     "nvcuda-auto-off": {
         "env": "NEUTRON_NVCUDA_AUTO_OFF", "default": True,
         "what": "no nvcuda.dll (CUDA) on a machine without an NVIDIA GPU, as on a Windows PC without NVIDIA's driver",
@@ -16478,9 +16498,13 @@ def _program_image(prefix, now):
 def _program_appenv_app(prefix, exe):
     """NEUTRON_APP for a program launched from `exe` (a Linux path): `program-<id>` of the FIRST record with that exe,
     the name its neutron-appenv.conf section carries (write_appenv_conf), so Wine leaves a direct launch of a second
-    entry for the same exe (CapCut's desktop entry) alone. None when no record has it."""
+    entry for the same exe (CapCut's desktop entry) alone. None when no record has it.
+    Same order as write_appenv_conf (an entry without arguments first): DaVinci Resolve's "Blackmagic Proxy Generator
+    Lite" (`Resolve.exe -pg`) is recorded before "DaVinci Resolve", so a direct launch carried the Proxy Generator's
+    name, Wine saw a different app's name and applied Resolve's section over the launch's own environment: a variable
+    set on the command line (NEUTRON_NVCUDA_AUTO_OFF=0, WINEDLLOVERRIDES) never reached Resolve (Neutron#81, lab i81)."""
     want = None
-    for prog in _load_programs(prefix):
+    for prog in sorted(_load_programs(prefix), key=lambda p: bool((p.get("args") or "").strip())):
         now = _program_now(prefix, prog)
         if not now["path"]:
             continue

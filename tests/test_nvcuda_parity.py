@@ -14,6 +14,9 @@ dGPU) and never runs a program. Also: the caller's or neutron-env.conf's nvcuda 
 NEUTRON_NVCUDA_AUTO_OFF=0 turns the step off.
 
 Known-bad: NEUTRON_CLI_UNDER_TEST=<the nix-flake branch's bin/neutron> fails (no nvcuda=d, no PCI/dev signals).
+Neutron#81 (2026-12-19, "Crashes at launch", DaVinci Resolve 21.2.2): only System32's copy is left out, by path, so a
+program's own nvcuda.dll (Resolve ships NVIDIA's loader beside Resolve.exe and imports it statically) still loads.
+Known-bad for that part: NEUTRON_CLI_UNDER_TEST=<v1.0.0-beta.55's bin/neutron> (bare nvcuda=d).
 
 Run:  python3 tests/test_nvcuda_parity.py
 """
@@ -258,7 +261,7 @@ class LaunchEnv(Base):
 
     @staticmethod
     def has_off(e):
-        return "nvcuda=d" in e.get("WINEDLLOVERRIDES", "").split(";")
+        return N.NVCUDA_SYSTEM32_OFF in e.get("WINEDLLOVERRIDES", "").split(";")
 
     def test_every_case_every_app(self):
         for name, gpus, setup, want in CASES:
@@ -274,7 +277,8 @@ class LaunchEnv(Base):
         for app, profile in N.APP_PROFILES.items():
             got = self.env(app, [(AMD, "amdgpu")])["WINEDLLOVERRIDES"]
             base = N._drop_dll_overrides(profile["overrides"], N.NVIDIA_ONLY_DLL_OVERRIDES)
-            self.assertEqual(got, (base + ";nvcuda=d") if base else "nvcuda=d", app)
+            off = N.NVCUDA_SYSTEM32_OFF
+            self.assertEqual(got, (base + ";" + off) if base else off, app)
 
     def test_a_caller_entry_for_nvcuda_wins(self):
         self.machine(_amd_apu)
@@ -292,7 +296,7 @@ class LaunchEnv(Base):
             with self.subTest(ovr):
                 e = self.env("premiere", [(AMD, "amdgpu")], start={"WINEDLLOVERRIDES": ovr})
                 self.assertTrue(e["WINEDLLOVERRIDES"].startswith(ovr + ";"), e["WINEDLLOVERRIDES"])
-                self.assertTrue(e["WINEDLLOVERRIDES"].endswith(";nvcuda=d"), e["WINEDLLOVERRIDES"])
+                self.assertTrue(e["WINEDLLOVERRIDES"].endswith(";" + N.NVCUDA_SYSTEM32_OFF), e["WINEDLLOVERRIDES"])
 
     def test_neutron_env_conf_entry_wins(self):
         self.machine(_amd_apu)
@@ -315,7 +319,34 @@ class LaunchEnv(Base):
         # write_appenv_conf builds each section from an empty environment: an app another app starts gets the same.
         self.machine(_amd_apu)
         self.assertEqual(self.env("aftereffects", [(AMD, "amdgpu")], start={})["WINEDLLOVERRIDES"].split(";")[-1],
-                         "nvcuda=d")
+                         N.NVCUDA_SYSTEM32_OFF)
+
+    def test_only_system32s_copy_is_left_out(self):
+        # Neutron#81: Resolve 21.2 imports nvcuda.dll statically (ggml-cuda.dll) and ships NVIDIA's loader beside
+        # Resolve.exe. The entry names System32's (and SysWOW64's) file by path, never the base name, so a program's
+        # own nvcuda.dll still loads; no space inside (Wine's override parser splits names at spaces), not `*nvcuda`.
+        self.machine(_amd_apu)
+        e = self.env("premiere", [(AMD, "amdgpu")])
+        entries = e["WINEDLLOVERRIDES"].split(";")
+        self.assertNotIn("nvcuda=d", entries)
+        self.assertEqual(entries[-1], "c:\\windows\\system32\\nvcuda,c:\\windows\\syswow64\\nvcuda=d")
+        self.assertNotIn(" ", entries[-1])
+        self.assertNotRegex(e["WINEDLLOVERRIDES"], r"(?i)(^|[;,])\s*\*?nvcuda\s*[,=]")
+
+    def test_system32_only_kill_switch(self):
+        self.machine(_amd_apu)
+        amd = [(AMD, "amdgpu")]
+        for start, conf in (({"NEUTRON_NVCUDA_SYSTEM32_ONLY": "0"}, None), ({}, "NEUTRON_NVCUDA_SYSTEM32_ONLY=0\n")):
+            e = self.env("premiere", amd, start=start, conf=conf)
+            self.assertEqual(e["WINEDLLOVERRIDES"].split(";")[-1], "nvcuda=d")
+            self.assertFalse(self.has_off(e))
+        g = N.NEUTRON_GATES["nvcuda-system32-only"]
+        self.assertEqual(g["env"], "NEUTRON_NVCUDA_SYSTEM32_ONLY")
+        self.assertTrue(g["default"])
+        # NVIDIA machine: neither form.
+        self.machine(_desktop)
+        e = self.env("premiere", [(NV, "nvidia")])
+        self.assertNotRegex(e.get("WINEDLLOVERRIDES", ""), r"(?i)nvcuda")
 
     def test_no_profile_names_nvcuda(self):
         # Otherwise a profile entry would silently switch the step off (_NVCUDA_OVERRIDE_RE).
