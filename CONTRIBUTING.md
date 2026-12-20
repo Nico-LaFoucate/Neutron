@@ -23,6 +23,14 @@ Neutron is four repositories, and this guide covers all of them:
 
 Please open an issue to discuss the approach before a large pull request.
 
+## What Neutron covers
+
+Neutron is for Adobe Creative Cloud and other creative apps on Linux, on KDE Plasma, GNOME, Hyprland and niri. That's where review and testing time goes. Every patch we take is carried through every future Wine update, so the patch set stays limited to what helps those apps.
+
+- **In scope:** bugs and fixes that affect a supported app or a supported desktop. A general Wine bug counts when a supported app runs into it.
+- **Out of scope:** fixes only for apps Neutron doesn't support (for example Microsoft Office), and fixes only for compositors, Wine modes or build setups Neutron doesn't use. We're glad when other projects build on Neutron; keep those fixes in your own patch set, which the license fully allows. A small, self-contained fix that can't affect supported apps may still be taken.
+- **Bugs from a modified build:** if you use Neutron through another project or distribution that adds its own patches, please check the bug on an official Neutron release first. If it only happens with the extra patches, report it to that project.
+
 ## Ground rules
 
 - **Test on a real app.** Run the Adobe app your change affects and do the thing it changes,
@@ -90,6 +98,7 @@ license.
 - Say what you tested: the app and its version, your distribution, desktop and GPU, and what you
   saw before and after the change.
 - For anything visual, include a screenshot.
+- **Performance changes:** one change per pull request, measured on a real creative-app task (launching an app, opening a project, playback, export) before and after, built with the same compiler settings both times. Code that uses newer CPU instructions must check for them at runtime and fall back on older CPUs.
 
 ## Code of conduct
 

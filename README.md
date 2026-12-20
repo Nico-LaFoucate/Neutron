@@ -353,6 +353,10 @@ Neutron was made for free, and every donation helps keep the project alive and i
 - [Patreon](https://patreon.com/neutronproject): monthly support
 - [Ko-fi](https://ko-fi.com/neutroncollider): one-time or monthly
 
+## Downstream projects and custom work
+
+If you ship a distribution or product built on Neutron and need work outside Neutron's roadmap, such as testing on your setup, fixes for apps Neutron doesn't support, or keeping your own patches working across Wine updates, write to contact@neutronproject.org about paid work. Fixes within Neutron's scope are always free; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## License
 
 The `neutron` CLI is original code, licensed under the **GNU Lesser General Public License,
