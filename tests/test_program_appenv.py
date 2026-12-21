@@ -146,10 +146,12 @@ class ProgramAppEnv(unittest.TestCase):
         self.assertEqual(env["NEUTRON_APP"], self.cli.PROGRAMS_INSTALLER_APP)
         self.assertNotIn("NEUTRON_WAYLAND_APP_ID", env)     # the installer's windows keep their own ids
 
-    def test_a_plugin_installer_is_unchanged(self):
+    def test_a_plugin_installer_gets_only_the_dxvk_config(self):
+        # The programs DXVK config, for the program a vendor launcher starts (2026-12-20, Boris FX Hub: WebView2 needs
+        # its composition swap chains; tests/test_plugin_installer_dxvk.py). Nothing else of a program's settings.
         env = self.run_installer("plugin")
         self.assertEqual(env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d")
-        self.assertNotIn("DXVK_CONFIG_FILE", env)
+        self.assertEqual(env["DXVK_CONFIG_FILE"], os.path.join(self.prefix, self.cli.PROGRAMS_DXVK_CONF))
         self.assertNotIn("NEUTRON_APP", env)
 
 

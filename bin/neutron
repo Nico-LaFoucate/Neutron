@@ -13887,6 +13887,19 @@ def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="
         # vendor's EGL/GLX): the program the installer starts at its end inherits this environment (2026-12-04).
         if env.get("NEUTRON_INSTALLER_AS_LAUNCH") != "0":
             _apply_launch_process_env(env)
+    elif "DXVK_CONFIG_FILE" not in os.environ and env.get("NEUTRON_PLUGINS_INSTALLER_DXVK") != "0":
+        # A plugin's installer gets the programs DXVK config too (2026-12-20, Neutron#82, Boris FX Hub 2.0.22): vendor
+        # launchers start their own Qt + WebView2 app as a child (the Hub), and WebView2's GPU process needs the
+        # composition swap chain ([msedgewebview2.exe] section). Without any config DXVK ran on its defaults and the Hub
+        # showed "Failed to load the Boris FX Hub Interface" (lab sap82, cli57: `plugins install` of the launcher gave
+        # 8 'GPU process exited' then 'Web UI failed', 2/2; with this config 0 exits and the Hub's Sign In page, 3/3).
+        # An installer that draws with GDI (Inno Setup, NSIS) loads no Direct3D DLL, so DXVK and its config never run in
+        # it (cli57: Sapphire's Inno Setup installer, same DLLs and the same first page either way). A DXVK_CONFIG_FILE
+        # the user set wins. NEUTRON_PLUGINS_INSTALLER_DXVK=0: no config, as before.
+        conf = os.path.join(prefix, PROGRAMS_DXVK_CONF)
+        ensure_dxvk_gpl(conf, PROGRAMS_DXVK_CONF_BODY)
+        _ensure_programs_dxvk_conf(conf)
+        env["DXVK_CONFIG_FILE"] = conf
     env.setdefault("WINEDEBUG", "-all")
     os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(path))[0])[:60]
