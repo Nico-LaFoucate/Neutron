@@ -580,6 +580,25 @@ def nvidia_hybrid_on_nvidia_driver(gpus):
     return nvidia_hybrid(gpus) and any(v == NVIDIA_PCI_VENDOR and drv == "nvidia" for v, drv in gpus)
 
 
+MESA_ORDERED_PRESENT = "vk_wsi_disable_unordered_submits"
+
+
+def _apply_intel_present_env(env, gpus):
+    """Intel's Mesa Vulkan driver: show a frame only after everything submitted before it has been drawn.
+    `gpus` is drm_gpus().
+
+    Neutron#84 (Substance 3D Modeler, Iris Xe, Mesa 26.3.2, explicit sync): Modeler draws its 3D view and then
+    its interface. The driver could hand the frame to the compositor before the second part was done, so the
+    interface was missing from about half the frames. The reporter measured 8-11 of 20 frames without it, and
+    0 of 21 with this Mesa option on. Mesa itself turns the option on for GTK.
+
+    A Mesa driver option (drirc) can be set by an environment variable of the same name. Only drivers that
+    declare it read it; it is set only with an Intel GPU present. A value the caller set is kept, so
+    `vk_wsi_disable_unordered_submits=false` turns this off."""
+    if any(vendor == INTEL_PCI_VENDOR for vendor, _ in gpus):
+        env.setdefault(MESA_ORDERED_PRESENT, "true")
+
+
 def _apply_gl_vendor_env(env, gpus):
     """NVIDIA's EGL and GLX vendor for a launch, plus PRIME render offload on a hybrid laptop. `gpus` is
     drm_gpus(). Returns True when NVIDIA's vendor was requested.
@@ -10245,6 +10264,7 @@ def _apply_launch_process_env(env):
     # NVIDIA's GPU has no DRM node and another vendor's GPU runs the display (Neutron#76).
     gpus = drm_gpus()
     _apply_gl_vendor_env(env, gpus)
+    _apply_intel_present_env(env, gpus)
     return gpus
 
 
@@ -10648,6 +10668,7 @@ def cmd_launch(args):
                           "    nvapi   : DXVK_ENABLE_NVAPI=%s  WINEDLLOVERRIDES=%s\n"
                           "    egl     : __EGL_VENDOR_LIBRARY_FILENAMES=%s\n"
                           "    gates   : %s\n"
+                          "%s"
                           "=== everything below this line is the application's own output\n\n"
                           % (_rtname, time.strftime("%Y-%m-%d %H:%M:%S"),
                              args.app, profile["name"], exe, prefix,
@@ -10656,7 +10677,9 @@ def cmd_launch(args):
                              env.get("DXVK_ENABLE_NVAPI", "(unset)"),
                              env.get("WINEDLLOVERRIDES", "(unset)"),
                              env.get("__EGL_VENDOR_LIBRARY_FILENAMES", "(unset: system default)"),
-                             _gates)
+                             _gates,
+                             "    present : %s=%s\n" % (MESA_ORDERED_PRESENT, env[MESA_ORDERED_PRESENT])
+                             if MESA_ORDERED_PRESENT in env else "")
                           ).encode("utf-8", "replace"))
             log_fh.flush()
             log_offset = log_fh.tell()          # where the app's own output starts (what a terminal follows)
