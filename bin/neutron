@@ -13899,10 +13899,57 @@ def _wait_installer_stages(prefix, before, path, timeout=3600):
     return False
 
 
+# An installer's exit code as the Linux side sees it. Wine hands over its low 8 bits (measured, 2026-12-23: 3010 -> 194,
+# 1641 -> 105, 1603 -> 67), so Windows' "installed, restart needed" codes looked like failures.
+INSTALLER_RESTART_CODES = {3010 & 0xFF: 3010, 1641 & 0xFF: 1641}
+# Windows Installer's own codes, for an .msi: the reason a user can act on.
+MSI_EXIT_CODES = {code & 0xFF: (code, why) for code, why in (
+    (1602, "it was cancelled"), (1603, "a step of it failed"), (1618, "another installation is still running"),
+    (1619, "the package could not be opened"), (1620, "it is not a valid Windows Installer package"),
+    (1633, "the package is for another kind of processor"),
+    (1638, "another version of this product is already installed; uninstall that one first"))}
+
+
+def _session_alive(prefix):
+    """Whether a Wine process of the prefix is running, the server aside. The session may have been started through
+    another spelling of the prefix's path (a symlink), so WINEPREFIX is compared resolved."""
+    if any(comm != "wineserver" for _pid, comm, _is_app in _prefix_procs(prefix)):
+        return True
+    real, mine, seen = os.path.realpath(prefix), _self_and_ancestors(), {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) in mine:
+            continue
+        try:
+            for e in _proc_read(int(p), "environ").split(b"\0"):
+                if e.startswith(b"WINEPREFIX="):
+                    path = os.fsdecode(e[len(b"WINEPREFIX="):])
+                    if seen.setdefault(path, os.path.realpath(path)) == real:
+                        with open("/proc/%s/comm" % p) as f:
+                            if f.read().strip() != "wineserver":
+                                return True
+        except OSError:
+            pass
+    return False
+
+
+def _installer_failure(rc, msi):
+    """What a failed installer's exit status says, as a sentence without its end."""
+    if rc < 0:
+        return "the installer was stopped (signal %d) before it finished" % -rc
+    if msi and rc in MSI_EXIT_CODES:
+        return "the installer exited with code %d, Windows Installer's %d: %s" % ((rc,) + MSI_EXIT_CODES[rc])
+    return "the installer exited with code %d" % rc
+
+
 def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="install"):
     """Run a vendor installer in the prefix and wait until it and every later stage of it has finished. `command`: the
     Windows command to run instead of `path` ([exe, args...] or ["msiexec", ...]); `path` is then the uninstaller's
-    Linux path (`programs remove`): its folder is where its stages run from and where it starts. `verb` names the log."""
+    Linux path (`programs remove`): its folder is where its stages run from and where it starts. `verb` names the log.
+
+    `ok` is what the exit code says, and 0 is not proof: an installer Wine is told to stop can exit 0 (2026-12-21: a
+    vendor's Inno Setup installer, stopped on its first page, 2 of 2). So the result also has `session_closed`, True
+    when none of Wine's processes were left right after the installer: a session outlives its last program by 3 s, so
+    everything in the prefix was stopped at once. And `stages_running`, True when a later stage outlasted the wait."""
     mode = session_display()
     if not mode:
         return {"ok": False, "reason": "no desktop session: the installer needs one to show its "
@@ -13974,13 +14021,64 @@ def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="
     with open(log_path, "wb") as logf:
         rc = subprocess.run(cmd, env=env, cwd=_program_dir(path), stdout=logf, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL).returncode
+    ended = time.monotonic()
+    session_closed = not _session_alive(prefix)
+    if time.monotonic() - ended > 2:
+        session_closed = False                      # looked too late to tell
     # Installers often hand the work to a later stage (msiexec, a bootstrapper's copy in %TEMP%) and exit.
-    if not _wait_installer_stages(prefix, before, path):
+    stages_running = not _wait_installer_stages(prefix, before, path)
+    if stages_running:
         log("installer: a stage of %s was still running after an hour; not waiting for it" % os.path.basename(path))
     if msi_log and not os.path.exists(msi_log):
         msi_log = None
-    return {"ok": rc == 0, "exit_code": rc, "log": log_path, **({"msi_log": msi_log} if msi_log else {}),
-            **({} if rc == 0 else {"reason": "the installer exited with code %d (log: %s)" % (rc, msi_log or log_path)})}
+    ok = rc == 0 or rc in INSTALLER_RESTART_CODES
+    return {"ok": ok, "exit_code": rc, "log": log_path, **({"msi_log": msi_log} if msi_log else {}),
+            "session_closed": session_closed, "stages_running": stages_running,
+            **({"restart_code": INSTALLER_RESTART_CODES[rc]} if rc in INSTALLER_RESTART_CODES else {}),
+            **({} if ok else {"reason": "%s (log: %s)" % (
+                _installer_failure(rc, cmd[1].lower() == "msiexec"), msi_log or log_path)})}
+
+
+def _install_traces(prefix):
+    """What an installer leaves behind that can be compared: (its entries in Windows' list of installed programs, the
+    plugins in the prefix's plugin folders). Microsoft's and Wine's entries are left out: installers bring Visual C++
+    or WebView2 along, which says nothing about the plugin."""
+    entries = {(e["hive"], e["key"]): e["values"] for e in _uninstall_registry(prefix)
+               if not re.match(r"(microsoft|wine)\b", str(e["values"].get("DisplayName") or e["key"]), re.I)}
+    inv = plugins_inventory(prefix)
+    apps = {app: sorted(_listdir(dirs["plugins"])) for app, dirs in inv["apps"].items() if dirs["plugins"]}
+    return entries, {**{k: inv[k] for k in ("extensions", "uxp", "shared", "vst3")}, "apps": apps}
+
+
+def _installer_outcome(prefix, wine, r, before, name, programs=()):
+    """What a vendor installer that reported no error (`r`, _run_installer's result) really did, as the fields to add
+    to its result. `confirmed`: it left something `before` (_install_traces) did not have, or a program (`programs`).
+    Without that, a session that was closed under it means it was stopped; otherwise nothing is claimed: a reinstall of
+    the same version leaves nothing new, and is no failure."""
+    after = _install_traces(prefix)
+    if after[0] == before[0]:
+        registry_to_disk(wine, prefix)              # its entry may not be in system.reg yet
+        after = _install_traces(prefix)
+    registered = any(before[0].get(k) != v for k, v in after[0].items())
+    if r.get("session_closed") and not registered:
+        return {"ok": False, "confirmed": False,
+                "reason": "the installer was closed before it finished: everything running in this prefix was stopped, "
+                          "and it is not in the prefix's list of installed programs. Run it again (log: %s)"
+                          % (r.get("msi_log") or r.get("log"))}
+    notes = []
+    if r.get("restart_code"):
+        notes.append("It asks for a restart of Windows to finish (exit code %d): close every app in this prefix, then "
+                     "open them again." % r["restart_code"])
+    confirmed = registered or after[1] != before[1] or bool(programs)
+    if r.get("stages_running"):
+        confirmed = False
+        notes.append("A part of %s was still running after an hour, so Neutron stopped waiting for it." % name)
+    elif not confirmed:
+        notes.append("%s ended without an error, but Neutron finds nothing new in the prefix's list of installed "
+                     "programs or its plugin folders, so it cannot tell whether it finished. That is normal when the "
+                     "same version was installed before. If you closed the installer before its last page, run it "
+                     "again." % name)
+    return {"confirmed": confirmed, **({"note": " ".join(notes)} if notes else {})}
 
 
 def cmd_plugins_install(args):
@@ -14023,12 +14121,16 @@ def cmd_plugins_install(args):
                 else:
                     vst3_before = set(_listdir(plugin_dir(prefix, "vst3")))
                     shortcuts_before = _shortcut_state(prefix)
-                    r.update(_run_installer(args, prefix, path, wine))
+                    traces_before = _install_traces(prefix)
+                    ran = _run_installer(args, prefix, path, wine)
+                    r.update({k: v for k, v in ran.items() if k not in ("session_closed", "stages_running")})
                     added = sorted(set(_listdir(plugin_dir(prefix, "vst3"))) - vst3_before)
-                    if r.get("ok") and added:
-                        r.update(vst3=added, note=VST_SCAN_NOTE)
                     # A whole program run through the plugins path: say which command gives it a menu entry.
                     progs = _programs_from_shortcuts(prefix, _changed_shortcuts(prefix, shortcuts_before))
+                    if r.get("ok"):
+                        r.update(_installer_outcome(prefix, wine, ran, traces_before, os.path.basename(path), progs))
+                    if r.get("ok") and added:
+                        r.update(vst3=added, note=((r["note"] + " ") if r.get("note") else "") + VST_SCAN_NOTE)
                     if progs:
                         r["programs"] = [p["name"] for p in progs]
                         r["note"] = ((r["note"] + " ") if r.get("note") else "") + (
@@ -14071,14 +14173,15 @@ def cmd_plugins_install(args):
             name = os.path.basename(r["file"].rstrip("/"))
             if r.get("ok"):
                 where = r.get("to")
-                print("[neutron] Installed %s (%s)%s%s." % (
-                    name, r["type"], (" into " + where) if where else "",
+                print("[neutron] %s %s (%s)%s%s." % (
+                    "Installed" if r.get("confirmed", True) else "Not confirmed:", name, r["type"],
+                    (" into " + where) if where else "",
                     ", replacing the one there" if r.get("replaced") else ""))
                 if r.get("note"):
                     print("[neutron] " + r["note"])
             else:
                 print("[neutron] Not installed: %s: %s" % (name, r.get("reason", "failed")))
-        if any(r.get("ok") for r in results):
+        if any(r.get("ok") and r.get("confirmed", True) for r in results):
             print("[neutron] " + out["note"])
     return EX_OK if ok else EX_FAIL
 
