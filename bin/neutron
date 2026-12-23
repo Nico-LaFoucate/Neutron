@@ -3960,13 +3960,15 @@ _NEUTRON_CEP_FLAG_INSERT = re.compile(
     rb"</Parameter>)+\n         (?=</CEFCommandLine>)")
 
 
-def _cep_manifests(prefix):
-    """Every installed CEP extension manifest, as (extension_id, path)."""
+def _cep_manifests(prefix, x64=True):
+    """Every installed CEP extension manifest, as (extension_id, path).
+
+    CEP reads two all-users folders, one under each Program Files, and a per-user one. `x64` False
+    leaves out the 64-bit one."""
     user = prefix_user(prefix)
-    roots = [
-        os.path.join(prefix, "drive_c", "Program Files (x86)", "Common Files",
-                     "Adobe", "CEP", "extensions"),
-    ]
+    roots = [os.path.join(prefix, "drive_c", *PLUGIN_CEP_DIR)]
+    if x64:
+        roots.append(os.path.join(prefix, "drive_c", *PLUGIN_CEP_X64_DIR))
     # Per-user extensions only when the prefix has a real user dir -- never a guessed name.
     if user:
         roots.append(os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming",
@@ -3984,6 +3986,18 @@ def _cep_manifests(prefix):
             if os.path.isfile(man):
                 out.append((name, man))
     return out
+
+
+def _is_adobe_panel(ext_id, man):
+    """Whether a CEP extension is one of Adobe's own: its folder or its bundle id is com.adobe.*. The
+    folder of the libraries panel says nothing (CC_LIBRARIES_PANEL_EXTENSION_4_15_60); its id does."""
+    if ext_id.lower().startswith("com.adobe."):
+        return True
+    try:
+        with open(man, encoding="utf-8", errors="replace") as f:
+            return bool(re.search(r"""\bExtensionBundleId\s*=\s*["']com\.adobe\.""", f.read(), re.I))
+    except OSError:
+        return False
 
 
 def _cep_signed_digests(ext_dir):
@@ -4051,7 +4065,7 @@ def cep_signature_status(ext_dir):
 def cep_extension_damage(prefix):
     """Extensions whose signed files are missing or changed, split as (ours, vendor).
 
-    `ours`: Adobe's own (com.adobe.*) or a manifest an older Neutron edited -- a prefix problem.
+    `ours`: Adobe's own (_is_adobe_panel) or a manifest an older Neutron edited -- a prefix problem.
     `vendor`: any other extension -- its vendor's install. Each entry is
     {id, name, missing, changed, edited_by_neutron}."""
     ours, vendor = [], []
@@ -4062,7 +4076,7 @@ def cep_extension_damage(prefix):
         entry = {"id": ext_id, "name": cep_extension_name(man),
                  "missing": len(st[0]), "changed": len(st[1]),
                  "edited_by_neutron": os.path.exists(man + CEP_MANIFEST_BACKUP_SUFFIX)}
-        (ours if entry["edited_by_neutron"] or ext_id.startswith("com.adobe.") else vendor).append(entry)
+        (ours if entry["edited_by_neutron"] or _is_adobe_panel(ext_id, man) else vendor).append(entry)
     return ours, vendor
 
 
@@ -4087,9 +4101,11 @@ def restore_cep_manifests(prefix, log_fn=None):
     """Put back the signed original of every CEP manifest an older Neutron edited.
 
     Returns (restored, unmatched): extension ids restored, and ids whose manifest is not the signed
-    original and that we could not rebuild (left exactly as they are)."""
+    original and that we could not rebuild (left exactly as they are).
+
+    Not in the 64-bit folder: the old patcher never looked there, so there is nothing of ours to undo."""
     restored, unmatched = [], []
-    for ext_id, man in _cep_manifests(prefix):
+    for ext_id, man in _cep_manifests(prefix, x64=False):
         bak = man + CEP_MANIFEST_BACKUP_SUFFIX
         if not os.path.exists(bak):
             continue                      # never edited by Neutron
@@ -13609,6 +13625,7 @@ PLUGIN_UXP_INFO_DIR = ("Program Files", "Common Files", "Adobe", "UXP", "Plugins
 # A UXP manifest's host "app" -> the app it runs in.
 UXP_HOSTS = {"PS": "photoshop", "ID": "indesign", "indesign": "indesign", "premierepro": "premiere"}
 PLUGIN_CEP_DIR = ("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+PLUGIN_CEP_X64_DIR = ("Program Files", "Common Files", "Adobe", "CEP", "extensions")     # some vendors' installers use it
 PLUGIN_VST3_DIR = ("Program Files", "Common Files", "VST3")
 # Where each app keeps its own plugins and scripts, relative to its folder under Program Files\Adobe.
 PLUGIN_APP_DIRS = {
@@ -14241,7 +14258,7 @@ def plugins_inventory(prefix):
             inv["uxp"].append({"id": m.get("id"), "name": m.get("name") or m.get("id"),
                                "version": str(m.get("version") or "") or None, "path": d})
     for ext_id, man in _cep_manifests(prefix):
-        if ext_id.startswith("com.adobe."):
+        if _is_adobe_panel(ext_id, man):
             continue
         try:
             with open(man, encoding="utf-8", errors="replace") as f:
@@ -14353,14 +14370,17 @@ def plugin_items(prefix, inv=None):
             if d and app in PLUGIN_APP_CODES:
                 places["%s-%s" % (app, k)] = (d, PLUGIN_APP_CODES[app])
     adobes = _adobe_installed_names(prefix, places)
+    cep_x64 = os.path.join(drive, *PLUGIN_CEP_X64_DIR)
     items = []
 
     def add(place, kind, path, name=None, version=None, **more):
         base = os.path.basename(path)
         if base.lower() in (adobes[place] or ()) or _NOT_A_PLUGIN.match(base):
             return
-        # Two folders (all users, this user) hold panels and UXP plugins; the id says which.
-        scope = "" if os.path.dirname(path) == places[place][0] else "-user"
+        # Panels and UXP plugins are in more than one folder (all users, this user; panels also in the 64-bit
+        # Program Files). The id says which, so the same folder name in two of them is two items.
+        at = os.path.dirname(path)
+        scope = "" if at == places[place][0] else "-x64" if at == cep_x64 else "-user"
         items.append({"id": "%s%s:%s" % (place, scope, base), "kind": kind, "name": name or base, "version": version,
                       "path": path, **more})
 

@@ -26,6 +26,7 @@ from test_programs_remove import UNINSTALL, reg_section
 MC = ("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
 VST3 = ("Program Files", "Common Files", "VST3")
 CEP = ("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+CEP64 = ("Program Files", "Common Files", "Adobe", "CEP", "extensions")
 MANIFESTS = ("Program Files (x86)", "Common Files", "Adobe", "Installers", "uninstallXml")
 PS = ("Program Files", "Adobe", "Adobe Photoshop 2026")
 AE = ("Program Files", "Adobe", "Adobe After Effects 2026", "Support Files")
@@ -238,6 +239,48 @@ class PluginsRemove(unittest.TestCase):
         self.assertEqual(self.run_cli("list")[1]["shared"], [])
         for n in ("dummy.txt", "Neutron.prm.neutron-disabled", "Adobe Panel", "com.adobe.x"):
             self.refused(n)
+
+    def test_panels_in_the_64_bit_folder(self):
+        """The same folder name in the three folders panels are in is three panels, each removed alone."""
+        user = self.run_cli("folder")[1]["folders"]["uxp"].split("AppData")[0]
+        roots = {"extensions": self.drive(*CEP), "extensions-x64": self.drive(*CEP64),
+                 "extensions-user": os.path.join(user, "AppData", "Roaming", "Adobe", "CEP", "extensions")}
+        ids = {}
+        for n, (scope, root) in enumerate(sorted(roots.items())):
+            man = os.path.join(root, "com.example.panel", "CSXS", "manifest.xml")
+            os.makedirs(os.path.dirname(man))
+            with open(man, "w") as f:
+                f.write('<x ExtensionBundleId="com.example.panel" ExtensionBundleName="Panel" '
+                        'ExtensionBundleVersion="%d.0"/>' % n)
+            ids[scope + ":com.example.panel"] = os.path.join(root, "com.example.panel")
+        self.assertEqual({k: v["path"] for k, v in self.items().items()}, ids)
+        self.assertEqual(sorted(e["path"] for e in self.run_cli("list")[1]["extensions"]), sorted(ids.values()))
+        out = self.refused("Panel", says="3 plugins here match")
+        self.assertEqual({i["id"] for i in out["matches"]}, set(ids))
+        self.trashed("extensions-x64:com.example.panel", ids.pop("extensions-x64:com.example.panel"))
+        self.assertEqual({k: v["path"] for k, v in self.items().items()}, ids)
+        for p in ids.values():
+            self.assertTrue(os.path.isfile(os.path.join(p, "CSXS", "manifest.xml")))
+
+    def test_a_vendors_panel_in_the_64_bit_folder(self):
+        self.put(*CEP64, "com.vendor.panel", "CSXS", "manifest.xml", data='<x ExtensionBundleName="Vendor Panel"/>')
+        self.reg(self.vendor(InstallLocation="C:\\Program Files\\Common Files\\Adobe\\CEP\\extensions\\com.vendor.panel"))
+        out = self.refused("extensions-x64:com.vendor.panel", says="Vendor FX")
+        self.assertEqual([p["name"] for p in out["installed_by"]], ["Vendor FX"])
+
+    def test_adobes_panels_in_either_folder(self):
+        """Adobe's libraries panel says whose it is only inside; without Adobe's manifests its id is enough."""
+        for root in (CEP, CEP64):
+            for ext, inside in (("CC_LIBRARIES_PANEL_EXTENSION_4_15_60", "com.adobe.DesignLibraries.angular.2015.1"),
+                                ("com.adobe.panel", "x")):
+                self.put(*root, ext, "CSXS", "manifest.xml",
+                         data='<ExtensionManifest ExtensionBundleId="%s" ExtensionBundleName="DesignLibrary"/>' % inside)
+        listed = self.run_cli("list")[1]
+        self.assertEqual((listed["items"], listed["extensions"]), ([], []))
+        self.refused("DesignLibrary")
+        for scope in ("extensions", "extensions-x64"):
+            self.refused(scope + ":CC_LIBRARIES_PANEL_EXTENSION_4_15_60")
+        self.refused(self.drive(*CEP64, "CC_LIBRARIES_PANEL_EXTENSION_4_15_60"))
 
     def test_nothing_outside_the_plugin_folders(self):
         self.put(*MC, "Effect.aex")

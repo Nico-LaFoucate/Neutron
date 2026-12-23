@@ -170,6 +170,15 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(N.restore_cep_manifests(self.ext.prefix), ([], []))
         self.assertEqual(self.ext.read(self.ext.man), hand)
 
+    def test_the_64_bit_folder_is_left_alone(self):
+        """The old patcher never wrote there, so a file of that name there is not Neutron's to act on."""
+        self._edit_like_beta5()
+        x64 = self.ext.dir.replace("Program Files (x86)", "Program Files")
+        shutil.copytree(self.ext.dir, x64)
+        self.assertEqual(N.restore_cep_manifests(self.ext.prefix), ([EXT_ID], []))
+        self.assertTrue(os.path.exists(os.path.join(x64, "CSXS", "manifest.xml" + N.CEP_MANIFEST_BACKUP_SUFFIX)))
+        self.assertEqual(self.ext.read(os.path.join(x64, "CSXS", "manifest.xml")), _old_patch(MANIFEST))
+
 
 class SignatureTests(unittest.TestCase):
     def setUp(self):
@@ -207,6 +216,19 @@ class SignatureTests(unittest.TestCase):
                          [("com.example.panel", 1, 0)])
         self.assertEqual(ours[1]["edited_by_neutron"], True)
         self.assertEqual(ours[0]["changed"], 1)
+
+    def test_the_64_bit_folder(self):
+        """Damage there is reported too, and Adobe's libraries panel is Adobe's by the id inside."""
+        x64 = self.ext.dir.replace("Program Files (x86)", "Program Files")
+        libs = os.path.join(os.path.dirname(x64), "CC_LIBRARIES_PANEL_EXTENSION_4_15_60")
+        shutil.copytree(self.ext.dir, x64)
+        shutil.copytree(self.ext.dir, libs)
+        with open(os.path.join(libs, "CSXS", "manifest.xml"), "wb") as f:
+            f.write(MANIFEST.replace(b"com.example.panel", b"com.adobe.DesignLibraries.angular.2015.1", 1))
+        os.remove(os.path.join(x64, "js", "main.js"))
+        ours, theirs = N.cep_extension_damage(self.ext.prefix)
+        self.assertEqual([(e["id"], e["changed"]) for e in ours], [("CC_LIBRARIES_PANEL_EXTENSION_4_15_60", 1)])
+        self.assertEqual([(e["id"], e["missing"]) for e in theirs], [(EXT_ID, 1)])
 
     def test_extension_name(self):
         self.assertEqual(N.cep_extension_name(self.ext.man), "com.example.panel")
