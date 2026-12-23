@@ -8816,7 +8816,8 @@ def _trash_dir_for(path):
     home trash ($XDG_DATA_HOME/Trash, Path absolute) for a file on the same file system, else the trash at the top of
     the file system the file is on ($topdir/.Trash/$uid when an administrator made a sticky, non-link .Trash, else
     $topdir/.Trash-$uid; Path relative to $topdir). A move into the trash is a rename, never a copy."""
-    dev = os.stat(path).st_dev
+    # A link is moved itself, whatever file system it points to.
+    dev = (os.lstat if os.path.islink(path) else os.stat)(path).st_dev
     home_trash = os.path.join(DATA_HOME, "Trash")
     probe = home_trash
     while not os.path.exists(probe):
@@ -8841,13 +8842,31 @@ def _trash_dir_for(path):
     return os.path.join(top, ".Trash-%d" % os.getuid()), rel
 
 
+def trash_problem(path):
+    """Why `path` cannot be moved to the trash, as part of a sentence, or None. Changes nothing (a dry run asks this)."""
+    try:
+        at = _trash_dir_for(path)[0]
+    except OSError as e:
+        return "the trash cannot be found (%s)" % e
+    for d in (os.path.join(at, "files"), os.path.join(at, "info")):
+        while not os.path.lexists(d):
+            d = os.path.dirname(d)
+        if not (os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK)):
+            return "the trash is not available (%s)" % d
+    for d in (os.path.dirname(path),) + ((path,) if os.path.isdir(path) and not os.path.islink(path) else ()):
+        if not os.access(d, os.W_OK | os.X_OK):
+            return "%s is read-only" % d
+    return None
+
+
 def trash_path(path):
     """Move `path` to the desktop's trash (freedesktop.org Trash specification): it shows in the file manager's Trash,
     which can restore it. The .trashinfo is written first (O_EXCL, so two moves never share a name), then the rename;
     a failed rename takes its .trashinfo back out. Returns where it went. Raises OSError (nothing moved) when the trash
-    is on another file system or cannot be made."""
+    is on another file system or cannot be made. A link is moved itself; what it points to is not touched."""
     import urllib.parse
     path = os.path.abspath(path)
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
     tdir, recorded = _trash_dir_for(path)
     files, info = os.path.join(tdir, "files"), os.path.join(tdir, "info")
     for d in (files, info):
@@ -14186,26 +14205,21 @@ def cmd_plugins_install(args):
     return EX_OK if ok else EX_FAIL
 
 
+def _vendor_entries(prefix):
+    """The Uninstall entries of third-party products: not Adobe's, Microsoft's or Wine's own, by who published them (by
+    name when the entry does not say). A vendor's product "for Adobe After Effects" is the vendor's."""
+    out = []
+    for e in _uninstall_registry(prefix):
+        name, publisher = e["values"].get("DisplayName"), str(e["values"].get("Publisher") or "")
+        if isinstance(name, str) and name and not re.search(r"adobe|microsoft|wine", publisher or name, re.I):
+            out.append(e)
+    return out
+
+
 def _installed_programs(prefix):
     """Third-party programs the prefix's uninstall list names (what vendor installers registered)."""
-    try:
-        with open(os.path.join(prefix, "system.reg"), encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return []
-    out = []
-    for m in re.finditer(r'\n\[Software\\\\(?:Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall'
-                         r'\\\\[^\]]+\][^\n]*\n(.*?)(?=\n\[|\Z)', text, re.S):
-        body = m.group(1)
-        name = re.search(r'"DisplayName"="([^"]*)"', body)
-        pub = re.search(r'"Publisher"="([^"]*)"', body)
-        if not name:
-            continue
-        publisher = pub.group(1) if pub else ""
-        if re.search(r"adobe|microsoft|wine", publisher + " " + name.group(1), re.I):
-            continue
-        ver = re.search(r'"DisplayVersion"="([^"]*)"', body)
-        out.append({"name": name.group(1), "publisher": publisher, "version": ver.group(1) if ver else None})
+    out = [{"name": e["values"]["DisplayName"], "publisher": str(e["values"].get("Publisher") or ""),
+            "version": e["values"].get("DisplayVersion")} for e in _vendor_entries(prefix)]
     return sorted({p["name"]: p for p in out}.values(), key=lambda p: p["name"].lower())
 
 
@@ -14240,7 +14254,7 @@ def plugins_inventory(prefix):
     for key, kind in (("shared", "shared"), ("vst3", "vst3")):
         d = plugin_dir(prefix, kind)
         try:
-            inv[key] = sorted(n for n in os.listdir(d) if not n.startswith(".") and n != "dummy.txt")
+            inv[key] = sorted(n for n in os.listdir(d) if not n.startswith(".") and not _NOT_A_PLUGIN.match(n))
         except OSError:
             pass
     for app_id in ("aftereffects", "photoshop", "illustrator"):
@@ -14254,7 +14268,7 @@ def cmd_plugins_list(args):
     prefix = _command_prefix(args)
     inv = plugins_inventory(prefix)
     if args.json:
-        emit({"ok": True, "prefix": prefix, **inv}, True)
+        emit({"ok": True, "prefix": prefix, **inv, "items": plugin_items(prefix, inv)}, True)
         return EX_OK
     print("Extension panels:")
     for e in inv["extensions"] or [{"name": "(none)"}]:
@@ -14264,9 +14278,392 @@ def cmd_plugins_list(args):
         print("  %s%s" % (e["name"], " %s" % e["version"] if e.get("version") else ""))
     print("Shared plugins (After Effects, Premiere Pro, Media Encoder): %s" % (", ".join(inv["shared"]) or "(none)"))
     print("VST3 audio plugins: %s" % (", ".join(inv["vst3"]) or "(none)"))
+    own = {}
+    for i in plugin_items(prefix, inv):
+        if i.get("app"):
+            own.setdefault("%s %s" % (APP_PROFILES[i["app"]]["name"], "plugins" if i["kind"] == "app-plugin" else "scripts"),
+                           []).append(i["name"])
+    for what, names in own.items():
+        print("%s: %s" % (what, ", ".join(names)))
     print("Other programs in this prefix:")
     for p in inv["programs"] or [{"name": "(none)"}]:
         print("  %s%s" % (p["name"], " %s" % p["version"] if p.get("version") else ""))
+    return EX_OK
+
+
+# --- plugins remove (2026-12-23) -----------------------------------------------------------------------------------------
+# What `plugins remove` accepts is what `plugins list --json` gives in `items`, nothing else. Two kinds of thing are in it:
+#   * a plugin in one of the prefix's plugin folders: it is moved to the desktop's trash, never deleted;
+#   * a program a vendor's installer registered: its own uninstaller runs, as `programs remove` runs one.
+# A plugin a vendor's installer put there is refused, and the answer names that program. Trashing one file of a product
+# would leave its other files, its registry entries and its uninstaller behind, and Windows' own answer is to uninstall
+# the product. A program whose uninstaller is gone claims nothing: its plugin can then still go to the trash.
+#
+# Adobe's own plugins are never items. Its installer keeps a manifest of every package it installed (the .pimx files its
+# uninstaller works from), so an entry one of them names is Adobe's. Photoshop, Illustrator and After Effects keep their
+# own plugins and third-party ones in the same folder; without the app's manifest the two cannot be told apart, and
+# then nothing in that folder is an item.
+PLUGIN_ADOBE_MANIFESTS = ("Program Files (x86)", "Common Files", "Adobe", "Installers", "uninstallXml")
+PLUGIN_APP_CODES = {"photoshop": "PHSP", "illustrator": "ILST", "aftereffects": "AEFT"}
+# Never items: the placeholder Adobe's apps leave in MediaCore, Explorer's folder settings, and the monitor plugin an early
+# Neutron put there (renamed so that no app loads it).
+_NOT_A_PLUGIN = re.compile(r"(?i)^(dummy\.txt|desktop\.ini|thumbs\.db|neutron\.prm(\..*)?)$")
+
+
+def _adobe_installed_names(prefix, places):
+    """{place: the lowercased names in that folder Adobe's installers put there} for `places` ({place: (folder, app code
+    or None)}), from the manifests of the packages Adobe's installer installed. None for an app's folder when no
+    manifest of that app is there. A manifest names a file by a variable and the rest of its path
+    ("[INSTALLDIR]\\Plug-ins\\Tools\\Pen.aip", "[AdobeCommon]\\CEP\\extensions\\..."), so an entry counts when what
+    follows the variable is an end of the folder's own path."""
+    import html
+    drive = os.path.join(prefix, "drive_c")
+    out, wanted = {}, []
+    for place, (root, code) in places.items():
+        parts = os.path.relpath(root, drive).split(os.sep)
+        # Two parts at least for a shared folder; an app's folder is only looked for in that app's own manifests.
+        ends = [b"\\\\".join(re.escape(p.encode()) for p in parts[i:])
+                for i in range(len(parts) if code else len(parts) - 1)]
+        wanted.append((place, code, re.compile(rb'target="\[[^\]"]*\]\\(?:' + b"|".join(ends) + rb')\\([^"\\]+)', re.I)))
+        out[place] = None if code else set()
+    for man in sorted(glob.glob(os.path.join(glob.escape(os.path.join(drive, *PLUGIN_ADOBE_MANIFESTS)), "*.pimx"))):
+        try:
+            with open(man, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        for place, code, rx in wanted:
+            if code and not os.path.basename(man).upper().startswith(code + "_"):
+                continue
+            names = {html.unescape(n.decode("utf-8", "replace")).lower() for n in rx.findall(data)}
+            out[place] = (out[place] or set()) | names
+    return out
+
+
+def plugin_items(prefix, inv=None):
+    """The third-party plugins and programs of a prefix one by one, as `plugins remove` takes them: [{id, kind, name,
+    version, path, app}]. `id` is "<folder>:<name in it>" (the folder as `plugins folder` calls it) or
+    "program:<hive>\\<key>"; it names one item. `path` is None for a program, `app` is there for one app's own plugins."""
+    inv = inv or plugins_inventory(prefix)
+    drive = os.path.join(prefix, "drive_c")
+    places = {"extensions": (plugin_dir(prefix, "cep"), None), "uxp": (os.path.join(drive, *PLUGIN_UXP_DIR), None),
+              "shared": (plugin_dir(prefix, "shared"), None), "vst3": (plugin_dir(prefix, "vst3"), None)}
+    for app, dirs in inv["apps"].items():
+        for k, d in dirs.items():
+            if d and app in PLUGIN_APP_CODES:
+                places["%s-%s" % (app, k)] = (d, PLUGIN_APP_CODES[app])
+    adobes = _adobe_installed_names(prefix, places)
+    items = []
+
+    def add(place, kind, path, name=None, version=None, **more):
+        base = os.path.basename(path)
+        if base.lower() in (adobes[place] or ()) or _NOT_A_PLUGIN.match(base):
+            return
+        # Two folders (all users, this user) hold panels and UXP plugins; the id says which.
+        scope = "" if os.path.dirname(path) == places[place][0] else "-user"
+        items.append({"id": "%s%s:%s" % (place, scope, base), "kind": kind, "name": name or base, "version": version,
+                      "path": path, **more})
+
+    for e in inv["extensions"]:
+        add("extensions", "extension", e["path"], e["name"], e["version"])
+    for e in inv["uxp"]:
+        if not str(e["id"] or "").startswith("com.adobe."):
+            add("uxp", "uxp", e["path"], e["name"], e["version"], plugin_id=e["id"])
+    for place in ("shared", "vst3"):
+        for n in inv[place]:
+            add(place, place, os.path.join(places[place][0], n))
+    for place, (root, code) in places.items():
+        if code and adobes[place] is not None:
+            app, k = place.split("-", 1)
+            for n in sorted(_listdir(root)):
+                add(place, "app-plugin" if k == "plugins" else "app-script", os.path.join(root, n), app=app)
+    bundled = adobe_bundled_dirs(prefix)
+    for e in _vendor_entries(prefix):
+        v = e["values"]
+        loc = (v.get("InstallLocation") or "").strip().strip('"').replace("\\", "/").rstrip("/") + "/"
+        if v.get("SystemComponent") == 1 or _in_dirs(loc, bundled) or _in_dirs(
+                _uninstall_exe(v.get("UninstallString")), bundled):
+            continue            # Windows hides it, or an Adobe app brought it along
+        items.append({"id": "program:%s\\%s" % (e["hive"], e["key"]), "kind": "program", "name": v["DisplayName"],
+                      "version": v.get("DisplayVersion"), "path": None})
+    return items
+
+
+def _find_plugin_items(prefix, name, items):
+    """The items a name or a path given to `plugins remove` means, the closest kind of match only: its id, its path, the
+    name `plugins list` shows (or the plugin's own id), then its file name without the extension."""
+    want = name.lower()
+    hits = [i for i in items if i["id"] == name] or [i for i in items if i["id"].lower() == want]
+    if hits or not name:
+        return hits
+    if "/" in name:
+        def place(p):               # the folder resolved, the last part as it is: a plugin may be a link itself
+            p = os.path.abspath(os.path.expanduser(p))
+            return os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+        return [i for i in items if i["path"] and place(i["path"]) == place(name)]
+    base = lambda i: os.path.basename(i["path"]).lower() if i["path"] else ""  # noqa: E731
+    return ([i for i in items if want in (i["name"].lower(), base(i), str(i.get("plugin_id") or "").lower())]
+            or [i for i in items if want == os.path.splitext(base(i))[0]])
+
+
+def _linked_plugin_folder(prefix, folder):
+    """(link, where it leads) when a part of the way from drive_c to a plugin folder is a link, else None. Such a folder's
+    files are kept somewhere else, where another prefix or program may use them, so nothing is removed through it.
+    A link above drive_c (the prefix itself on another disk) is fine."""
+    drive = os.path.join(prefix, "drive_c")
+    at = drive
+    for part in os.path.relpath(folder, drive).split(os.sep):
+        at = os.path.join(at, part)
+        if part == ".." or os.path.islink(at):
+            return at, os.path.realpath(at)
+    return None
+
+
+def _inno_log_names(dat, win_path):
+    """Whether an Inno Setup uninstall log (unins000.dat) names this file, or a file in this folder. The log is a 448-byte
+    header, then blocks behind 12 bytes each (the block's size, its complement, a checksum) that hold every path the
+    installer wrote, as UTF-16 text, or ANSI from an old Inno Setup."""
+    import struct
+    try:
+        with open(dat, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    if not raw.startswith(b"Inno Setup Uninstall Log (b)"):
+        return False
+    data, at = [], 448
+    while at + 12 <= len(raw):
+        size, inverse = struct.unpack_from("<II", raw, at)
+        if not size or size ^ inverse != 0xFFFFFFFF:
+            break
+        data.append(raw[at + 12:at + 12 + size])
+        at += 12 + size
+    data = b"".join(data)
+    # What follows is a "\" or the next field (its first byte is 0xFD to 0xFF), never more of a longer name.
+    return bool(re.search(re.escape(win_path.encode("utf-16-le", "replace")) + rb"(?![^\\\xfd-\xff]\x00)", data, re.I)
+                or re.search(re.escape(win_path.encode("latin-1", "replace")) + rb"(?![^\\\x80-\xff])", data, re.I))
+
+
+def _plugin_installers(prefix, path):
+    """The Uninstall entries of the products whose installer put this plugin there, by what the installers recorded: a
+    Windows Installer component in it, an install folder, uninstaller or icon in it, or Inno Setup's log of the files it
+    wrote. Only products that can still be uninstalled. An entry Windows hides is part of another product: the shown
+    entry of the same name stands for it, if there is one."""
+    win = _win_path(prefix, path)
+    if not win:
+        return []
+    mine = win.replace("\\", "/").lower()
+    holds = lambda p: p == mine or p.startswith(mine + "/")  # noqa: E731
+    try:
+        with open(os.path.join(prefix, "system.reg"), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    codes = {_msi_unpack_guid(name).upper() for m in _MSI_COMPONENT_SECTION.finditer(text)
+             for name, val in _reg_body_values(m.group(1)).items()
+             if isinstance(val, str) and re.fullmatch(r"[0-9A-Fa-f]{32}", name) and holds(val.replace("\\", "/").lower())}
+    entries, hits = _uninstall_registry(prefix), []
+    for e in entries:
+        v = e["values"]
+        un = _uninstall_exe(v.get("UninstallString"))
+        named = [str(x or "").strip().strip('"').replace("\\", "/").rstrip("/").lower() for x in (
+            v.get("InstallLocation"), un, re.sub(r",\s*-?\d+\s*$", "", str(v.get("DisplayIcon") or "")))]
+        dat = _shortcut_target_path(prefix, re.sub(r"(?i)\.exe$", ".dat", un)) if re.search(r"(?i)\.exe$", un) else None
+        if (e["key"].upper() in codes or any(holds(p) for p in named if p)
+                or (named[1] and os.path.splitext(named[1])[0] == os.path.splitext(mine)[0])   # unins000.dat itself
+                or (dat and _inno_log_names(dat, win))):
+            if _uninstall_command(prefix, e)[0]:
+                hits.append(e)
+    out = {}
+    for e in hits:
+        if e["values"].get("SystemComponent") == 1:
+            e = next((x for x in entries if x["values"].get("SystemComponent") != 1 and x["values"].get("DisplayName")
+                      and x["values"]["DisplayName"] == e["values"].get("DisplayName")), e)
+        out.setdefault((e["hive"], e["key"]), e)
+    return list(out.values())
+
+
+def _uxp_registry_edits(prefix, item):
+    """What Adobe's UXP registries of this plugin's scope (PluginsInfo\\v1\\<app>.json) say about it, taken out: [(file,
+    the text without it, the entries taken out)]. An entry is the plugin's when it has its id and its folder, so another
+    version of it stays listed. Raises ValueError for a file that names the plugin and cannot be read as JSON."""
+    folder, edits = os.path.basename(item["path"]), []
+    reg_dir = os.path.join(os.path.dirname(item["path"]), "..", "..", "PluginsInfo", "v1")
+    for reg in sorted(glob.glob(os.path.join(glob.escape(os.path.normpath(reg_dir)), "*.json"))):
+        try:
+            with open(reg, encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if item["plugin_id"] not in text:
+            continue
+        try:
+            data = json.loads(text)
+            plugins = data["plugins"]
+            mine = [p for p in plugins if isinstance(p, dict) and p.get("pluginId") == item["plugin_id"]
+                    and re.split(r"[\\/]", str(p.get("path") or "").rstrip("\\/"))[-1].lower() == folder.lower()]
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(reg)
+        if mine:
+            data["plugins"] = [p for p in plugins if p not in mine]
+            edits.append((reg, json.dumps(data, ensure_ascii=False, separators=(",", ":")), mine))
+    return edits
+
+
+def cmd_plugins_remove(args):
+    """`neutron plugins remove PLUGIN`: take a plugin `plugins list` shows out of a prefix (see the section comment).
+    --dry-run: the same checks and the same refusals, and nothing changes."""
+    prefix = _command_prefix(args)
+    dry = getattr(args, "dry_run", False)
+    out = {"ok": False, "prefix": prefix, **({"dry_run": True} if dry else {})}
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        die(dict(out, reason=_mudhut_busy_sentence(busy)), EX_RUNNING, args.json)
+    inv = plugins_inventory(prefix)
+    items = plugin_items(prefix, inv)
+    hits = _find_plugin_items(prefix, args.name, items)
+    if len(hits) > 1:
+        die(dict(out, matches=hits, reason="%d plugins here match %r: %s. Say which one by its id." % (
+            len(hits), args.name, ", ".join("%s (%s)" % (i["id"], i["path"] or "a program") for i in hits))),
+            EX_FAIL, args.json)
+    if not hits:
+        die(dict(out, reason="%r is not a third-party plugin or program Neutron can remove from this prefix (`neutron "
+                 "plugins list` shows them). It never removes what Adobe installed with its apps. Nothing was changed."
+                 % args.name), EX_FAIL, args.json)
+    item = hits[0]
+    out["item"] = item
+    running = _running_app_ids(prefix)
+    if running:
+        die(dict(out, running=running, reason="close %s first: an open app may be using it"
+                 % ", ".join(APP_PROFILES[a]["name"] for a in running)), EX_RUNNING, args.json)
+    if item["kind"] == "program":
+        return _remove_plugin_program(args, prefix, out, item, dry)
+
+    path = item["path"]
+    linked = _linked_plugin_folder(prefix, os.path.dirname(path))
+    if linked:
+        die(dict(out, reason="%s is a link to %s, so this plugin's files are kept outside the prefix's own folder, where "
+                 "something else may use them too. Remove it there yourself. Nothing was changed." % linked),
+            EX_FAIL, args.json)
+    owners = _plugin_installers(prefix, path)
+    if owners:
+        by_id = {i["id"]: i for i in items}
+        named = [{"id": "program:%s\\%s" % (e["hive"], e["key"]), "name": e["values"].get("DisplayName") or e["key"]}
+                 for e in owners]
+        out["installed_by"] = [dict(n, removable=n["id"] in by_id) for n in named]
+        names = " and ".join(n["name"] for n in named)
+        only = named[0]["id"] if len(named) == 1 and named[0]["id"] in by_id else None
+        call = only and (named[0]["name"] if _find_plugin_items(prefix, named[0]["name"], items) == [by_id[only]] else only)
+        how = ": neutron plugins remove %s --prefix %s" % (_sh(call), _sh(prefix)) if call else ""
+        die(dict(out, reason="%s belongs to %s, which has its own uninstaller. Uninstall that instead, so nothing of it "
+                 "is left behind%s" % (item["name"], names, how or ".")), EX_FAIL, args.json)
+    try:
+        edits = _uxp_registry_edits(prefix, item) if item["kind"] == "uxp" else []
+    except ValueError as e:
+        die(dict(out, reason="Adobe's plugin list %s names this plugin and cannot be read, so it cannot be kept right. "
+                 "Nothing was changed." % e), EX_FAIL, args.json)
+    problem = trash_problem(path)
+    if problem:
+        die(dict(out, reason="%s cannot go to the trash: %s. Neutron deletes nothing for good, so nothing was changed."
+                 % (item["name"], problem)), EX_FAIL, args.json)
+    out.update(action="trash", link=os.path.islink(path))
+    if out["link"]:
+        out["note"] = "It is a link: only the link goes to the trash. What it points to (%s) stays." % os.path.realpath(path)
+    elif edits:
+        out["note"] = ("It is also taken out of Adobe's list of plugins, which the trash does not put back: to have the "
+                       "plugin again, install it again.")
+    # Not every uninstaller keeps a readable list of its files (NSIS does not). A program with the plugin's name in its
+    # own is no proof, so it is only pointed out.
+    plain = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())  # noqa: E731
+    stem = plain(os.path.splitext(os.path.basename(path))[0])
+    maybe = [i for i in items if i["kind"] == "program" and len(stem) > 3 and stem in plain(i["name"])]
+    if maybe:
+        out["maybe_installed_by"] = [{"id": i["id"], "name": i["name"]} for i in maybe]
+        out["note"] = " ".join(filter(None, (out.get("note"), "%s is installed in this prefix too. If it put this plugin "
+                                             "there, uninstall it instead: that takes all of it out." % " and ".join(
+                                                 i["name"] for i in maybe))))
+    if edits:
+        out["registry"] = [{"file": f, "entries": gone} for f, _text, gone in edits]
+    if dry:
+        out["ok"] = True
+        if args.json:
+            emit(out, True)
+        else:
+            print("[neutron] Would move %s to the trash (%s). Nothing was changed." % (item["name"], path))
+            if out.get("note"):
+                print("[neutron] " + out["note"])
+        return EX_OK
+    if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
+        ans = input("[neutron] Move %s (%s) to the trash? You can restore it from the trash until you empty it. [y/N] "
+                    % (item["name"], path)).strip().lower()
+        if ans not in ("y", "yes"):
+            print("[neutron] Nothing changed.")
+            return EX_OK
+    # Adobe's lists are written beside the old ones first and take their place once the plugin is in the trash, so a
+    # full disk or a read-only file leaves both as they were.
+    parts = []
+    try:
+        for reg, text, _gone in edits:
+            parts.append((reg + ".neutron-new", reg))
+            with open(parts[-1][0], "w", encoding="utf-8") as f:
+                f.write(text)
+            shutil.copymode(reg, parts[-1][0])
+        out["trash"] = trash_path(path)
+        for new, reg in parts:
+            os.replace(new, reg)
+    except OSError as e:
+        for new, _reg in parts:
+            if os.path.exists(new):
+                os.remove(new)
+        if "trash" not in out:
+            die(dict(out, reason="could not move %s to the trash (%s). Nothing was changed." % (path, e)),
+                EX_FAIL, args.json)
+        out["note"] = "Adobe's list of plugins still names it (%s)." % e
+    out.update(ok=True, result="trashed")
+    if args.json:
+        emit(out, True)
+    else:
+        print("[neutron] Moved %s to the trash (%s)." % (item["name"], out["trash"]))
+        if out.get("note"):
+            print("[neutron] " + out["note"])
+    return EX_OK
+
+
+def _remove_plugin_program(args, prefix, out, item, dry):
+    """`plugins remove` for a program a vendor's installer registered: its own uninstaller, as `programs remove`."""
+    entry = next(e for e in _uninstall_registry(prefix) if "program:%s\\%s" % (e["hive"], e["key"]) == item["id"])
+    group = _program_group(prefix, entry, [_program_now(prefix, p) for p in _load_programs(prefix)])
+    out["action"] = "uninstall"
+    also = sorted({p["name"] for p in group} - {item["name"]})
+    if also:
+        out["programs"] = also
+    if dry:
+        command, _path, why = _uninstall_command(prefix, entry)
+        if not command:
+            die(dict(out, reason="%s cannot be uninstalled: %s. Nothing was changed." % (item["name"], why)),
+                EX_FAIL, args.json)
+        out["ok"] = True
+        if args.json:
+            emit(out, True)
+        else:
+            print("[neutron] Would run %s's own uninstaller. Nothing was changed." % item["name"])
+        return EX_OK
+    done = _uninstall_product(args, prefix, out, item["name"], entry, "registry", group)
+    if done is None:
+        return EX_OK
+    gone, left = done
+    if gone or left:
+        register_program_desktop_entries(prefix, _program_entry_pin(prefix, (gone + left)[0]["id"]))
+    out.update(ok=True, result="uninstalled")
+    if left:
+        out["note"] = "The uninstaller left files of %s in place; Neutron does not delete them." % " and ".join(
+            p["name"] for p in left)
+    if args.json:
+        emit(out, True)
+    else:
+        print("[neutron] Uninstalled %s." % item["name"])
+        if out.get("note"):
+            print("[neutron] " + out["note"])
     return EX_OK
 
 
@@ -16506,6 +16903,68 @@ def _resolve_program_for_removal(prefix, name, as_json):
          "reason": "no program %r in this prefix (`neutron programs list` shows them)" % name}, EX_FAIL, as_json)
 
 
+def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
+    """Run the uninstaller of the product an Uninstall entry (_uninstall_registry) describes, as Windows' Apps settings
+    does, and drop the records of the programs it took away. `name`: what the user asked for; `how`: what linked the
+    entry to it; `group`: the recorded programs the product holds; `hint`: a sentence for a failure. Returns (records
+    of the programs that are gone, those whose files it left), or None when the user said no. Dies with `out` and the
+    reason when it cannot run or nothing was uninstalled. `programs remove` and `plugins remove` both use it."""
+    command, unpath, why = _uninstall_command(prefix, entry, getattr(args, "quiet", False))
+    disp = entry["values"].get("DisplayName") or entry["key"]
+    out["uninstaller"] = {"key": entry["key"], "hive": entry["hive"], "display_name": disp, "found_by": how,
+                          "command": command and [_win_path(prefix, c) or c if os.path.isabs(c) else c
+                                                  for c in command]}
+    if not command:
+        die(dict(out, reason="%s cannot be uninstalled: %s. Nothing was changed.%s" % (name, why, hint)),
+            EX_FAIL, args.json)
+    pids = _program_pids(prefix)
+    # The programs by name; else what runs from their folders (a helper, an updater) by its exe.
+    open_ = (sorted({p["name"] for p in group if p["id"] in pids})
+             or sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for p in group for pid, c in _program_procs(prefix, p)}))
+    if open_:
+        die(dict(out, running=open_, reason="close %s first: it is open in this prefix" % ", ".join(open_)),
+            EX_RUNNING, args.json)
+    wine, _is_neutron = resolve_wine()
+    if not wine:
+        die(dict(out, reason=NO_RUNTIME_MSG), EX_DEP, args.json)
+    if stamp_mismatch(prefix, wine):
+        die(dict(out, reason="this runtime would re-stamp the prefix; run `neutron prefix provision %s` first"
+                 % _sh(prefix)), EX_FAIL, args.json)
+    if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
+        others = sorted({p["name"] for p in group} - {name})
+        ans = input("[neutron] Uninstall %s%s%s with its own uninstaller? [y/N] " % (
+            name, " (%s)" % disp if disp != name else "", (", with " + ", ".join(others)) if others else "")).strip().lower()
+        if ans not in ("y", "yes"):
+            print("[neutron] Nothing changed.")
+            return None
+    # The stages' folder: the uninstaller's own (an NSIS uninstaller copies itself to %TEMP%, which the wait follows
+    # too); msiexec is followed by name, so a folder nothing runs from.
+    stage_path = unpath or os.path.join(NEUTRON_LOGS_DIR, "msiexec-" + re.sub(r"[^A-Za-z0-9]+", "", entry["key"]))
+    os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
+    since = time.time()
+    r = _run_installer(args, prefix, stage_path, wine, kind="program",
+                       command=[_win_path(prefix, c) if c == unpath else c for c in command], verb="uninstall")
+    out["uninstaller"].update(exit_code=r.get("exit_code"), log=r.get("log"),
+                              **({"msi_log": r["msi_log"]} if r.get("msi_log") else {}))
+    if r.get("exit_code") is None:
+        die(dict(out, reason=r.get("reason") or "the uninstaller did not run"), EX_FAIL, args.json)
+    # What changed decides, as Windows' list does: the entry gone, or the program's files.
+    registry_to_disk(wine, prefix, since=time.time())
+    still_listed = any(e["key"].lower() == entry["key"].lower() for e in _uninstall_registry(prefix))
+    after = {p["id"]: _program_now(prefix, p) for p in _load_programs(prefix)}
+    gone = [p for p in group if p["id"] in after and not after[p["id"]]["path"]]
+    if not gone and still_listed:
+        die(dict(out, reason="the uninstaller exited with code %s and %s is still installed (was it cancelled?). "
+                 "Nothing of Neutron's was changed. Log: %s.%s" % (r.get("exit_code"), name,
+                                                                  r.get("msi_log") or r.get("log"), hint)),
+            EX_FAIL, args.json)
+    left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
+    dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
+    dropped += _forget_programs(prefix, {p["id"] for p in left})
+    out["uninstall_entry_removed"] = not still_listed
+    return dropped, left
+
+
 def cmd_programs_remove(args):
     """`neutron programs remove PROGRAM`: run the program's own uninstaller, as Windows' Apps settings does, then
     remove Neutron's record, menu entry and icon of every program it uninstalled. --forget: only Neutron's part, for a
@@ -16555,64 +17014,12 @@ def cmd_programs_remove(args):
     if not entry:
         die(dict(out, reason="%s has no uninstaller Neutron can find (no Uninstall entry in the prefix names it). "
                  "Nothing was changed.%s" % (now["name"], forget_hint)), EX_FAIL, args.json)
-    command, unpath, why = _uninstall_command(prefix, entry, getattr(args, "quiet", False))
-    disp = entry["values"].get("DisplayName") or entry["key"]
-    out["uninstaller"] = {"key": entry["key"], "hive": entry["hive"], "display_name": disp, "found_by": how,
-                          "command": command and [_win_path(prefix, c) or c if os.path.isabs(c) else c
-                                                  for c in command]}
-    if not command:
-        die(dict(out, reason="%s cannot be uninstalled: %s. Nothing was changed.%s" % (now["name"], why, forget_hint)),
-            EX_FAIL, args.json)
     progs = [_program_now(prefix, p) for p in _load_programs(prefix)]
     group = _program_group(prefix, entry, progs) or [now]
     if now["id"] not in {p["id"] for p in group}:
         group.append(now)
-    pids = _program_pids(prefix)
-    # The programs by name; else what runs from their folders (a helper, an updater) by its exe.
-    open_ = (sorted({p["name"] for p in group if p["id"] in pids})
-             or sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for p in group for pid, c in _program_procs(prefix, p)}))
-    if open_:
-        die(dict(out, running=open_, reason="close %s first: it is open in this prefix" % ", ".join(open_)),
-            EX_RUNNING, args.json)
-    wine, _is_neutron = resolve_wine()
-    if not wine:
-        die(dict(out, reason=NO_RUNTIME_MSG), EX_DEP, args.json)
-    if stamp_mismatch(prefix, wine):
-        die(dict(out, reason="this runtime would re-stamp the prefix; run `neutron prefix provision %s` first"
-                 % _sh(prefix)), EX_FAIL, args.json)
-    if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
-        others = sorted({p["name"] for p in group} - {now["name"]})
-        ans = input("[neutron] Uninstall %s (%s)%s with its own uninstaller? [y/N] " % (
-            now["name"], disp, (", with " + ", ".join(others)) if others else "")).strip().lower()
-        if ans not in ("y", "yes"):
-            print("[neutron] Nothing changed.")
-            return EX_OK
-    # The stages' folder: the uninstaller's own (an NSIS uninstaller copies itself to %TEMP%, which the wait follows
-    # too); msiexec is followed by name, so a folder nothing runs from.
-    stage_path = unpath or os.path.join(NEUTRON_LOGS_DIR, "msiexec-" + re.sub(r"[^A-Za-z0-9]+", "", entry["key"]))
-    os.makedirs(NEUTRON_LOGS_DIR, exist_ok=True)
-    since = time.time()
-    r = _run_installer(args, prefix, stage_path, wine, kind="program",
-                       command=[_win_path(prefix, c) if c == unpath else c for c in command], verb="uninstall")
-    out["uninstaller"].update(exit_code=r.get("exit_code"), log=r.get("log"),
-                              **({"msi_log": r["msi_log"]} if r.get("msi_log") else {}))
-    if r.get("exit_code") is None:
-        die(dict(out, reason=r.get("reason") or "the uninstaller did not run"), EX_FAIL, args.json)
-    # What changed decides, as Windows' list does: the entry gone, or the program's files.
-    registry_to_disk(wine, prefix, since=time.time())
-    still_listed = any(e["key"].lower() == entry["key"].lower() for e in _uninstall_registry(prefix))
-    after = {p["id"]: _program_now(prefix, p) for p in _load_programs(prefix)}
-    gone = [p for p in group if p["id"] in after and not after[p["id"]]["path"]]
-    if not gone and still_listed:
-        die(dict(out, reason="the uninstaller exited with code %s and %s is still installed (was it cancelled?). "
-                 "Nothing of Neutron's was changed. Log: %s.%s" % (r.get("exit_code"), now["name"],
-                                                                  r.get("msi_log") or r.get("log"), forget_hint)),
-            EX_FAIL, args.json)
-    left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
-    dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
-    dropped += _forget_programs(prefix, {p["id"] for p in left})
-    out["uninstall_entry_removed"] = not still_listed
-    return finish(dropped, left, how="uninstalled")
+    done = _uninstall_product(args, prefix, out, now["name"], entry, how, group, forget_hint)
+    return EX_OK if done is None else finish(*done, how="uninstalled")
 
 
 def _program_launch_profile(args, prefix, name):
@@ -19020,7 +19427,7 @@ def build_parser():
     pd.add_argument("--prefix", default=None)
     pd.set_defaults(func=cmd_doctor)
 
-    ppl = sub.add_parser("plugins", help="install third-party plugins into a prefix, and list them")
+    ppl = sub.add_parser("plugins", help="install third-party plugins into a prefix, list them and remove them")
     plsub = ppl.add_subparsers(dest="subcmd", required=True)
     pli = plsub.add_parser("install", help="install plugins: a vendor installer (.exe, .msi), an extension "
                                            "panel (.zxp), a UXP plugin (.ccx), or plugin files (.aex, .prm, "
@@ -19032,6 +19439,14 @@ def build_parser():
     pll = plsub.add_parser("list", help="the third-party plugins, panels and programs in a prefix")
     pll.add_argument("--prefix", default=None)
     pll.set_defaults(func=cmd_plugins_list)
+    plr = plsub.add_parser("remove", help="remove a plugin: its files go to the trash, or, for a program a vendor's "
+                                          "installer put in the prefix, its own uninstaller runs")
+    plr.add_argument("name", metavar="PLUGIN", help="its name as `plugins list` shows it, its path, or its id from "
+                                                    "`--json plugins list`")
+    plr.add_argument("--prefix", default=None)
+    plr.add_argument("--dry-run", action="store_true", help="only say what would happen")
+    plr.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    plr.set_defaults(func=cmd_plugins_remove)
     plf = plsub.add_parser("folder", help="the folders to drop plugin files into")
     plf.add_argument("--prefix", default=None)
     plf.add_argument("--app", default=None)

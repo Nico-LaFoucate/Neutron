@@ -45,6 +45,7 @@ COMMANDS = {
     ("fonts", "repair"): (["fonts", "repair", "--prefix", P], "ok"),
     ("plugins", "install"): (["plugins", "install", FILE, "--prefix", P], "ok"),
     ("plugins", "list"): (["plugins", "list", "--prefix", P], "ok"),
+    ("plugins", "remove"): (["plugins", "remove", "x.aex", "--prefix", P], "ok"),
     ("plugins", "folder"): (["plugins", "folder", "--prefix", P], "ok"),
     ("programs", "install"): (["programs", "install", FILE, "--prefix", P], "ok"),
     ("programs", "list"): (["programs", "list", "--prefix", P], "ok"),
