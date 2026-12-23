@@ -2292,9 +2292,17 @@ def bad_prefix_reason(given):
 
     A tester following our own documented command hit exactly that message, with no indication
     that a prefix even had to be chosen, and produced no diagnostics for two rounds. If we cannot
-    resolve one, the error must carry the candidates."""
-    if given:
-        return {"reason": "invalid prefix (no drive_c): %s" % given}
+    resolve one, the error must carry the candidates. `given`: what the caller named, None when they named none."""
+    if given is not None:
+        if not given:
+            why = "the prefix given is empty (an unset variable in the command?)"
+        else:
+            p = os.path.abspath(os.path.expanduser(given))
+            shown = given if p == given.rstrip("/") else "%s (%s)" % (given, p)
+            why = ("%s is not a wine prefix: it has no drive_c" % shown if os.path.isdir(p) else
+                   "%s is not a folder" % shown if os.path.lexists(p) else "there is no folder %s" % shown)
+        return {"reason": "invalid prefix: %s. Nothing was started or changed." % why,
+                "hint": "a prefix is the folder that holds drive_c; `neutron prefix list` shows yours"}
     found = discover_prefixes()
     if not found:
         return {"reason": "no wine prefix found",
@@ -2307,10 +2315,15 @@ def bad_prefix_reason(given):
 
 
 def resolve_prefix(path):
-    """Validate a prefix path; return the absolute, real path or None.
+    """Validate a prefix path; return the absolute path or None.
 
-    With no path, falls back to default_prefix() — never to a hardcoded name."""
-    if not path:
+    With no path (None), falls back to default_prefix() — never to a hardcoded name.
+
+    ⛔ A path the caller GAVE is used or refused, never replaced: callers die with bad_prefix_reason() on None, and no
+    caller may try another prefix after it. `launch --prefix X`, `plugins`, `programs` and their like went on to the
+    prefix selected in Collider when X did not exist (2026-12-22: a typo opened an app in the user's real prefix). An
+    empty string is a given path too: `teardown --prefix "$UNSET"` used to close the default prefix's apps."""
+    if path is None:
         path = default_prefix()
     if not path:
         return None
@@ -2318,6 +2331,18 @@ def resolve_prefix(path):
     if not os.path.isdir(os.path.join(p, "drive_c")):
         return None
     return p
+
+
+def _command_prefix(args, key="ok"):
+    """The prefix a command acts on: the `--prefix` it was given, used or refused, or else default_prefix()'s. Dies
+    with {key: false, reason} and EX_BADPREFIX when there is none."""
+    prefix = resolve_prefix(args.prefix)
+    if prefix:
+        return prefix
+    if args.prefix is not None:
+        die({key: False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
+    die({key: False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
+        EX_BADPREFIX, args.json)
 
 
 def prefix_user(prefix):
@@ -6304,8 +6329,7 @@ def cmd_teardown(args, _emitted=False):
     by literal pid -> clear stale server dirs. NEVER -k9 first: that orphans children mid-wait."""
     prefix = resolve_prefix(args.prefix)
     if not prefix:
-        die({"ok": False, **bad_prefix_reason(getattr(args, "prefix", None) or getattr(args, "path", None))},
-            EX_BADPREFIX, args.json)
+        die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
     wine, _ = resolve_wine()
     env = dict(os.environ, WINEPREFIX=prefix)
     import time as _t
@@ -6571,8 +6595,7 @@ def cmd_apply_display_fix(args):
     """Write DS.DisableDirectXDisplay=true into Debug Database.txt. Idempotent."""
     prefix = resolve_prefix(args.path)
     if not prefix:
-        die({"changed": False, **bad_prefix_reason(getattr(args, "prefix", None) or getattr(args, "path", None))},
-            EX_BADPREFIX, args.json)
+        die({"changed": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
 
     # Which of the apps whose prefs this edits are live IN THIS PREFIX. Adobe rewrites its Debug
     # Database on exit, so a write under a running app is lost at best and races Adobe's own
@@ -8120,8 +8143,7 @@ def cmd_prefix_provision(args):
     the VC++ runtimes. Licensing/activation is never ours (it happens inside the Adobe app)."""
     prefix = resolve_prefix(args.path)
     if not prefix:
-        die({"ok": False, **bad_prefix_reason(getattr(args, "prefix", None) or getattr(args, "path", None))},
-            EX_BADPREFIX, args.json)
+        die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
 
     wine, is_neutron = resolve_wine()
     if not wine:
@@ -8709,6 +8731,9 @@ def cmd_prefix_create(args):
     it; provision's Adobe steps find no Adobe app and do nothing. PATH must not exist yet, or be an empty folder.
     A folder holding a drive_c that Wine never finished setting up (a create that stopped) is set up again."""
     given = args.path
+    if given == "":
+        # abspath("") is the current folder; no PATH at all is the default place.
+        die({"ok": False, **bad_prefix_reason(given)}, EX_BADPREFIX, args.json)
     path = os.path.abspath(os.path.expanduser(given)) if given else _default_programs_prefix()
     if os.path.isfile(os.path.join(path, "system.reg")):
         die({"ok": False, "prefix": path,
@@ -8893,7 +8918,7 @@ def cmd_prefix_remove(args):
     `prefix list`. Refuses while anything in it is open, or while Mud Hut is working in it."""
     raw = os.path.abspath(os.path.expanduser(args.path))
     prefix = os.path.realpath(raw)
-    if not os.path.isdir(os.path.join(prefix, "drive_c")):
+    if not args.path or not os.path.isdir(os.path.join(prefix, "drive_c")):   # abspath("") is the current folder
         die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
     if prefix not in neutron_prefixes():
         die({"ok": False, "prefix": prefix,
@@ -9534,17 +9559,16 @@ def cmd_runtime_which(args):
         root = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(wine))))
         if root.startswith("neutron-wine-"):
             out["version"] = root[len("neutron-wine-"):]
-    if getattr(args, "prefix", None):
+    if getattr(args, "prefix", None) is not None:
         prefix = resolve_prefix(args.prefix)
         if not prefix:
-            out.update(bad_prefix_reason(args.prefix))
-        else:
-            mm = stamp_mismatch(prefix, wine)
-            out["prefix"] = prefix
-            out["prefix_stamp"] = _prefix_stamp(prefix)
-            out["would_restamp"] = mm is not None
-            if mm:
-                out["prefix_is_stamped_for"] = mm["prefix_runtimes"]
+            die({**out, "ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
+        mm = stamp_mismatch(prefix, wine)
+        out["prefix"] = prefix
+        out["prefix_stamp"] = _prefix_stamp(prefix)
+        out["would_restamp"] = mm is not None
+        if mm:
+            out["prefix_is_stamped_for"] = mm["prefix_runtimes"]
     if not wine:
         die({**out, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
     emit(out, args.json)
@@ -10274,21 +10298,22 @@ def cmd_launch(args):
     whole suite launches through this ONE path (Premiere stays byte-identical).
     A program (`neutron programs launch`) arrives with its profile in args.program_profile: its exe, an absolute path
     that no year is resolved in, its shortcut's arguments and its working folder."""
+    prefix = resolve_prefix(args.prefix)
+    if not prefix and args.prefix is not None:
+        die({"launched": False, "app": args.app, "tried": [args.prefix], **bad_prefix_reason(args.prefix)},
+            EX_BADPREFIX, args.json)
     program = getattr(args, "program_profile", None)
-    if program is None and str(args.app).startswith("program-"):
+    if program is None and prefix and str(args.app).startswith("program-"):
         # `neutron launch program-<id>`: Collider's card for a program launches it the way it launches an app.
-        _pp = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-        if _pp:
-            program = args.program_profile = _program_launch_profile(args, _pp, args.app)
+        program = args.program_profile = _program_launch_profile(args, prefix, args.app)
     profile = program or APP_PROFILES.get(args.app)
     if not profile:
         die({"launched": False,
              "reason": f"unknown app '{args.app}' (known: {', '.join(sorted(APP_PROFILES))})"},
             EX_FAIL, args.json)
 
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
     if not prefix:
-        _tried = [t for t in (args.prefix, collider_selected_prefix()) if t]
+        _tried = [t for t in (collider_selected_prefix(),) if t]
         die({"launched": False, "tried": _tried,
              "reason": "no usable prefix (no drive_c). Tried: "
                        + (", ".join(_tried) or "<none>")
@@ -11890,14 +11915,18 @@ def cmd_apps(args):
     """List the Adobe apps Neutron can launch + their install status in a prefix.
     Powers Collider's app catalog (one tinted widget per installed app). Never
     launches anything — pure detection (scan the prefix for each profile's exe)."""
-    prefix = resolve_prefix(args.prefix) or args.prefix
+    prefix = resolve_prefix(args.prefix)
+    if not prefix and args.prefix is not None:
+        # A prefix that was named and is not one is refused like everywhere else. It used to list every app as not
+        # installed, with ok true and no reason. (Collider asks `prefix info` first, which refuses it too.)
+        die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
     # 🚨 SAY WHY WHEN THERE IS NO PREFIX. With none resolvable this used to answer
     # {"ok": true} with all seven apps `installed: false` -- indistinguishable from "you have
     # nothing installed", which is exactly how the build tester read it on 2026-08-25 while all
     # seven WERE installed one `--prefix` away. `ok` stays true and the list stays populated
     # (Collider blanks its whole Apps view on a command failure), but the answer now carries the
     # reason and the candidate paths.
-    why = None if prefix else bad_prefix_reason(getattr(args, "prefix", None))
+    why = None if prefix else bad_prefix_reason(None)
     apps = []
     for app_id, p in APP_PROFILES.items():
         exe = _resolve_app_exe(prefix, p["exe"]) if prefix else ""
@@ -13092,10 +13121,10 @@ def doctor_checks(prefix_arg=None):
         check("gpu", True, "could not read the GPUs: %s" % e)
         checks[-1]["warning"] = True
 
-    if prefix_arg:
+    if prefix_arg is not None:
         prefix = resolve_prefix(prefix_arg)
         if not prefix:
-            check("prefix", False, "drive_c not found")
+            check("prefix", False, bad_prefix_reason(prefix_arg)["reason"])
         else:
             user = prefix_user(prefix)
             check("prefix", True, prefix)
@@ -13956,10 +13985,7 @@ def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="
 
 def cmd_plugins_install(args):
     """`neutron plugins install FILE...`: install plugins into a prefix (see the section comment)."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"ok": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
+    prefix = _command_prefix(args)
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
@@ -14122,10 +14148,7 @@ def plugins_inventory(prefix):
 
 def cmd_plugins_list(args):
     """`neutron plugins list`: the third-party plugins and programs in a prefix."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"ok": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
+    prefix = _command_prefix(args)
     inv = plugins_inventory(prefix)
     if args.json:
         emit({"ok": True, "prefix": prefix, **inv}, True)
@@ -14146,10 +14169,7 @@ def cmd_plugins_list(args):
 
 def cmd_plugins_folder(args):
     """`neutron plugins folder`: the Linux paths to drop plugin files into."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"ok": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
+    prefix = _command_prefix(args)
     folders = {"shared": plugin_dir(prefix, "shared"), "extensions": plugin_dir(prefix, "cep"),
                "uxp": plugin_dir(prefix, "uxp"), "vst3": plugin_dir(prefix, "vst3")}
     for app_id in ("aftereffects", "photoshop", "illustrator"):
@@ -16046,7 +16066,7 @@ def install_dotnet48(wine, prefix, args):
 
 def cmd_programs_dotnet(args):
     """`neutron programs dotnet`: add Microsoft's .NET Framework 4.8 to the prefix, for the programs that need it."""
-    prefix = _program_prefix(args)
+    prefix = _command_prefix(args)
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
@@ -16076,20 +16096,11 @@ def cmd_programs_dotnet(args):
     return EX_OK if r["ok"] else EX_FAIL
 
 
-def _program_prefix(args):
-    """The prefix a `programs` command acts on: --prefix, else the one selected in Collider."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"ok": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
-    return prefix
-
-
 def cmd_programs_install(args):
     """`neutron programs install FILE`: run a program's installer in the prefix, then give each program it put in the
     Start menu a menu entry (see the section comment). Unlike `plugins install` it does not ask for the Adobe apps to be
     closed: a program's installer does not touch them, and the wait for it ignores them (_wait_installer_stages)."""
-    prefix = _program_prefix(args)
+    prefix = _command_prefix(args)
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
@@ -16156,7 +16167,7 @@ def cmd_programs_install(args):
 
 def cmd_programs_list(args):
     """`neutron programs list`: the programs `programs install` added to a prefix."""
-    prefix = _program_prefix(args)
+    prefix = _command_prefix(args)
     progs, pids = [], _program_pids(prefix)
     for p in _load_programs(prefix):
         now = _program_now(prefix, p)
@@ -16396,7 +16407,7 @@ def cmd_programs_remove(args):
     """`neutron programs remove PROGRAM`: run the program's own uninstaller, as Windows' Apps settings does, then
     remove Neutron's record, menu entry and icon of every program it uninstalled. --forget: only Neutron's part, for a
     program whose uninstaller is missing or fails; its files stay. See the section comment."""
-    prefix = _program_prefix(args)
+    prefix = _command_prefix(args)
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
@@ -16586,10 +16597,7 @@ def cmd_programs_launch(args):
     launches an app, from the profile built here. `neutron launch program-<id>` (what Collider runs) is the same.
     A link in one of its URL schemes (its menu entry's %u) is passed on as Windows' registered command passes it
     (`"...\\Cavalry.exe" "%1"`): the program, already running, takes it over from the new copy."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"launched": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
+    prefix = _command_prefix(args, "launched")
     scheme = _url_scheme(getattr(args, "project_file", None))
     if scheme:
         prefix, args.name = _link_prefix(prefix, args.name, scheme)
@@ -16658,10 +16666,7 @@ def cmd_programs_open_link(args):
     """`neutron programs open-link LINK`: what the prefix's link entry (_LINK_ENTRY) runs for a link in a scheme
     registered in the prefix. A scheme a recorded program's exe owns goes to `programs launch` (the program's entry
     path); any other runs its registered open command in the prefix, as ShellExecute runs it on Windows."""
-    prefix = resolve_prefix(args.prefix) or resolve_prefix(collider_selected_prefix())
-    if not prefix:
-        die({"launched": False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
-            EX_BADPREFIX, args.json)
+    prefix = _command_prefix(args, "launched")
     link = args.link
     scheme = _url_scheme(link)
     classes = _reg_classes(prefix)
@@ -17055,11 +17060,10 @@ def cmd_report(args):
     """`neutron report`: everything a bug report needs, ready to paste, with personal details
     replaced."""
     ident = _report_identity()
-    if args.prefix:
+    if args.prefix is not None:
         prefix = resolve_prefix(args.prefix)
         if not prefix:
-            die({"ok": False, "reason": "no prefix at %s (it has no drive_c)" % args.prefix},
-                EX_BADPREFIX, args.json)
+            die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
         prefixes = [prefix]
     else:
         prefixes = neutron_prefixes()
