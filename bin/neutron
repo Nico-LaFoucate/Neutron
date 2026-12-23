@@ -14051,8 +14051,13 @@ def _run_installer(args, prefix, path, wine, kind="plugin", command=None, verb="
         msi_log = log_path[:-len(".log")] + "-msi.log"
         cmd += ["/l*v", "Z:" + msi_log.replace("/", "\\")]
     if not args.json:
-        print("[neutron] Running %s. Follow the %s's window; this waits until it finishes."
-              % (os.path.basename(path), "uninstaller" if verb == "uninstall" else "installer"), file=sys.stderr)
+        if verb == "uninstall" and msi_log:             # /qb or /qn: no window to follow
+            print("[neutron] Windows Installer is uninstalling it; this waits until it finishes.", file=sys.stderr)
+        elif verb == "uninstall" and getattr(args, "quiet", False):
+            print("[neutron] Running %s; this waits until it finishes." % os.path.basename(path), file=sys.stderr)
+        else:
+            print("[neutron] Running %s. Follow the %s's window; this waits until it finishes."
+                  % (os.path.basename(path), "uninstaller" if verb == "uninstall" else "installer"), file=sys.stderr)
     before = {pid for pid, _comm, _is_app in _prefix_procs(prefix)}
     with open(log_path, "wb") as logf:
         rc = subprocess.run(cmd, env=env, cwd=_program_dir(path), stdout=logf, stderr=subprocess.STDOUT,
@@ -16708,7 +16713,7 @@ def cmd_programs_list(args):
 # --- programs remove (Discussion #70, 2026-12-10: "Seems neither Neutron CLI nor Collider offer a way to uninstall
 # installed programs, whether Creative Apps or extra Apps.") -------------------------------------------------------------
 # As Windows' Settings > Apps does it: the program's own uninstaller, from the Uninstall entry its installer wrote
-# (UninstallString; a Windows Installer product: `msiexec /x {ProductCode}`). The uninstaller decides which files go;
+# (UninstallString; a Windows Installer product: `msiexec /x {ProductCode} /qb`). The uninstaller decides which files go;
 # Neutron deletes none. Then Neutron's own part goes: the records of the programs that are gone, their menu entries,
 # icons and URL-scheme defaults (register_program_desktop_entries). Shared components (Visual C++ runtimes, Wine Mono,
 # .NET, WebView2) have Uninstall entries of their own and are never chosen. An Adobe app is Mud Hut's to remove
@@ -16848,14 +16853,19 @@ def _uninstall_command(prefix, entry, quiet=False):
     """(command, Linux path of the uninstaller or None, why-not) to run an Uninstall entry the way Windows' Apps
     settings does: a Windows Installer product (WindowsInstaller=1, or an `MsiExec /I|/X{code}` command) through
     `msiexec /x {ProductCode}`; any other its UninstallString, as CreateProcess reads it. quiet: the vendor's
-    QuietUninstallString (msiexec: /qn), never a guessed switch."""
+    QuietUninstallString (msiexec: /qn), never a guessed switch.
+
+    /qb is Neutron's addition: Windows Installer's basic level, no wizard and no question. Wine runs a plain /x through
+    the product's own setup wizard, where the button that uninstalls plugdata says "Install" (2026-12-23), and by then
+    Neutron or Collider has already asked. At this level Wine has no progress window and so no Cancel, but it still
+    shows the installer's error messages, which /qn hides."""
     v = entry["values"]
     s = (v.get("QuietUninstallString") if quiet else v.get("UninstallString")) or ""
     m = re.match(r'(?i)^\s*"?msiexec(?:\.exe)?"?\s+/[ix]\s*(\{[0-9a-f-]{36}\})', v.get("UninstallString") or "")
     code = entry["key"] if v.get("WindowsInstaller") == 1 and _MSI_PRODUCT_CODE.match(entry["key"]) else (
         m.group(1) if m else None)
     if code:
-        return ["msiexec", "/x", code] + (["/qn"] if quiet else []), None, None
+        return ["msiexec", "/x", code] + ["/qn" if quiet else "/qb"], None, None
     if not s:
         return None, None, ("its installer wrote no quiet uninstall command (QuietUninstallString); run it without "
                             "--quiet and follow the uninstaller's window") if quiet else "its Uninstall entry has no command"

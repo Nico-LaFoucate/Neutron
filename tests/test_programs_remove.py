@@ -3,7 +3,7 @@
 uninstall installed programs, whether Creative Apps or extra Apps.").
 
 As Windows' Apps settings does: the program's own uninstaller from the Uninstall entry its installer wrote (a Windows
-Installer product: `msiexec /x {ProductCode}`), then Neutron's records, menu entries and icons of what it uninstalled.
+Installer product: `msiexec /x {ProductCode} /qb`), then Neutron's records, menu entries and icons of what it uninstalled.
 The uninstaller itself runs in Wine (the lab covers that); here it is replaced by a stand-in that does what a real one
 does to the prefix. Also: provision removes the menu entry of an Adobe app no longer installed in the prefix (what
 `mudhut remove` relies on).
@@ -133,7 +133,7 @@ class ProgramsRemove(unittest.TestCase):
         self.fl_registry(extra=self.cavalry_sections())
         e, how = self.cli._program_uninstall_entry(self.prefix, self.prog("cavalry"))
         self.assertEqual((e["key"], how), (CAVALRY_CODE, "windows-installer"))
-        self.assertEqual(self.cli._uninstall_command(self.prefix, e), (["msiexec", "/x", CAVALRY_CODE], None, None))
+        self.assertEqual(self.cli._uninstall_command(self.prefix, e), (["msiexec", "/x", CAVALRY_CODE, "/qb"], None, None))
         self.assertEqual(self.cli._uninstall_command(self.prefix, e, quiet=True)[0],
                          ["msiexec", "/x", CAVALRY_CODE, "/qn"])
 
@@ -227,7 +227,7 @@ class ProgramsRemove(unittest.TestCase):
             self.fl_registry()
         rc, out, runs = self.remove("cavalry", uninstaller=msiexec)
         self.assertEqual(rc, self.cli.EX_OK, out)
-        self.assertEqual(runs, [["msiexec", "/x", CAVALRY_CODE]])
+        self.assertEqual(runs, [["msiexec", "/x", CAVALRY_CODE, "/qb"]])
         self.assertEqual(out["removed"], ["cavalry"])
 
     def test_a_cancelled_uninstall_changes_nothing_and_offers_forget(self):
