@@ -310,6 +310,15 @@ class LastAppAlreadyGone(Case):
         self.run_exe(OTHER_PROGRAM)
         self.assertKept("Sketchbook.exe")
 
+    def test_not_while_creative_cloud_desktop_is_open(self):
+        self.run_exe(ADOBE + "Adobe Creative Cloud\\ACC\\Creative Cloud.exe")
+        self.assertKept("Creative Cloud.exe")
+
+    def test_a_service_nobody_can_close_does_not_keep_it(self):
+        service = self.run_exe("C:\\users\\x\\AppData\\Local\\Wondershare\\Wondershare NativePush\\WsToastNotification.exe")
+        self.assertTrue(self.teardown("photoshop")[1]["swept_prefix"])
+        self.assertClosed(service)
+
     def test_not_while_a_program_started_by_its_linux_path_is_open(self):
         self.run_exe("C:\\x\\setup.exe", argv0="/home/artist/Downloads/setup.exe")      # `wine ~/Downloads/setup.exe`
         self.assertKept("setup.exe")

@@ -24,6 +24,12 @@ import test_runtime_prune_and_uninstall as base
 PHOTOSHOP = "C:\\Program Files\\Adobe\\Adobe Photoshop 2026\\Photoshop.exe"
 IPCBROKER = "C:\\Program Files (x86)\\Common Files\\Adobe\\Adobe Desktop Common\\IPCBox\\AdobeIPCBroker.exe"
 
+HELPERS = (IPCBROKER, "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe",
+           "C:\\Program Files (x86)\\Adobe\\Adobe Sync\\CoreSync\\CoreSync.exe",
+           "C:\\Program Files\\Adobe\\Adobe Photoshop 2026\\Required\\CEPHtmlEngine.exe",
+           "C:\\users\\artist\\AppData\\Local\\Wondershare\\Wondershare NativePush\\WsNativePushService.exe",
+           "C:\\users\\artist\\AppData\\Local\\Wondershare\\Wondershare NativePush\\WsToastNotification.exe")
+
 
 class Case(base.FakeHome):
     def setUp(self):
@@ -67,6 +73,39 @@ class OpenApps(Case):
         self.assertIsNotNone(helper.wait(timeout=5))
         self.assertFalse(os.path.exists(self.rt))
         self.assertTrue(os.path.isdir(self.adobe))
+
+    def helpers_do_not_refuse(self, *argv):
+        """Collider's uninstall moves each prefix to the trash with `prefix remove` first. Nobody can close these."""
+        helpers = [self.run_from_runtime(e) for e in HELPERS]
+        rc, text = self.call("--json", *argv)
+        self.assertEqual(rc, 0, text)
+        for h in helpers:
+            self.assertIsNotNone(h.wait(timeout=5))
+
+    def test_helpers_without_a_window_do_not_refuse_the_removal(self):
+        self.helpers_do_not_refuse("prefix", "remove", self.adobe, "--yes")
+        self.assertFalse(os.path.isdir(self.adobe))
+
+    def test_helpers_without_a_window_do_not_refuse_the_uninstall(self):
+        self.helpers_do_not_refuse("uninstall", "--yes")
+        self.assertTrue(os.path.isdir(self.adobe))
+
+    def test_what_the_user_can_have_open_refuses_the_removal(self):
+        for exe in (PHOTOSHOP, "C:\\Program Files\\Adobe\\Adobe Creative Cloud\\ACC\\Creative Cloud.exe",
+                    "C:\\Program Files (x86)\\Adobe\\Acrobat Reader DC\\Reader\\AcroRd32.exe", "C:\\Tool\\tool.exe",
+                    "C:\\windows\\system32\\winecfg.exe"):
+            app = self.run_from_runtime(exe)
+            out = self.refused("prefix", "remove", self.adobe, "--yes")
+            self.assertEqual(out["running"], [exe.rsplit("\\", 1)[-1]])
+            self.assertIn("neutron teardown --prefix " + self.adobe, out["reason"])
+            self.assertIsNone(app.poll())
+            app.kill()
+            app.wait()
+
+    def test_a_refusal_says_how_to_close_what_has_no_window(self):
+        self.run_from_runtime("C:\\Program Files\\Maker\\Service\\MakerService.exe")
+        self.assertIn("If it has no window, `neutron teardown --prefix " + self.adobe,
+                      self.refused("uninstall", "--yes")["reason"])
 
     def test_refused_while_another_prefix_runs_on_the_runtime(self):
         """A prefix Neutron did not record: nothing in it is closed, and its Wine is not deleted."""

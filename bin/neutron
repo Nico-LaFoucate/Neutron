@@ -6512,7 +6512,7 @@ def _third_party_procs(prefix):
     teardown swept the prefix (wineserver -k) and took the Product Manager down with it, mid-install.
     Adobe's daemons (Common Files/Adobe), Wine's programs (C:/windows) and Microsoft runtimes such as
     EdgeWebView (Program Files (x86)/Microsoft) are not counted: those are exactly the leftovers the
-    sweep exists to reap. An Adobe app Neutron has no profile for (Dreamweaver) is counted: the user has it
+    sweep exists to reap; nor is a background service of another program (_is_background_service). An Adobe app Neutron has no profile for (Dreamweaver) is counted: the user has it
     open, and _running_app_ids does not know it."""
     out = []
     known = _ADOBE_SHARED_DIRS | {t.lower() for a in APP_PROFILES for t in _app_dir_tokens(a, prefix)}
@@ -6531,10 +6531,48 @@ def _third_party_procs(prefix):
             out.append((pid, exe))
             continue
         if "/adobe/" in low or "/microsoft/" in low or low.startswith("c:/windows/") \
-                or re.match(_WINE_PROGRAM_DIRS, low):
+                or re.match(_WINE_PROGRAM_DIRS, low) or _is_background_service(low):
             continue
         out.append((pid, exe))
     return out
+
+
+def _is_background_service(low):
+    """Whether this Windows path (lower case, forward slashes) is a service another program installed that starts with
+    the Wine session, never exits and has no window, so nobody can be asked to close it: Edge Update (WebView2) and
+    Wondershare's push service (Filmora). Mud Hut's busy.rs has the same list; by folder or exact name only."""
+    return ("/microsoft/edgeupdate/" in low or "/wondershare nativepush/" in low
+            or low.rsplit("/", 1)[-1] in ("microsoftedgeupdate.exe", "wstoastnotification.exe",
+                                          "wsnativepushservice.exe"))
+
+
+# Creative Cloud desktop and Adobe's installers, by exe name (Mud Hut's busy.rs INSTALLERS, without the hidden helper).
+_ADOBE_TOOLS = {"creative cloud.exe", "set-up.exe", "setup.exe", "uninstaller.exe", "adobe update helper.exe",
+                "remoteupdatemanager.exe"}
+
+
+def _adobe_tools_open(prefix):
+    """The exe names of what the user can have open from Adobe that is no app of Neutron's: Creative Cloud desktop, an
+    installer, or an app under Program Files (x86)/Adobe. Not Adobe's background helpers."""
+    names = set()
+    for pid, _comm, is_app in _prefix_procs(prefix):
+        exe = _proc_program(pid) if is_app else ""
+        low = _c_path(exe)
+        x86 = re.match(r"program files \(x86\)/adobe/([^/]+)/", low)
+        if ("/adobe/" in "/" + low and low.rsplit("/", 1)[-1] in _ADOBE_TOOLS) or \
+                (x86 and x86.group(1) not in _ADOBE_SHARED_DIRS | {"adobe sync"}):
+            names.add(exe.rsplit("/", 1)[-1])
+    return sorted(names)
+
+
+# Wine's own programs with a window of their own, which somebody opened (`prefix winecfg`, `prefix regedit`, an .msi).
+_WINE_WINDOWS = {"winecfg.exe", "regedit.exe", "msiexec.exe", "uninstaller.exe", "control.exe", "taskmgr.exe",
+                 "notepad.exe", "winefile.exe", "cmd.exe"}
+
+
+def _no_window_hint(*prefixes):
+    """The sentence for a refusal that names something the user may have no window of."""
+    return " If it has no window, `%s` closes it." % "; ".join("neutron teardown --prefix %s" % _sh(p) for p in prefixes)
 
 
 # Folders of Program Files/Adobe that hold what the apps share, not an app (Mud Hut's busy.rs has the same list).
@@ -6689,7 +6727,7 @@ def _sweep_if_last(args, prefix, app_id, others):
     prefix. It waits for the next teardown, exactly as it waits while another Adobe app is open."""
     if others or not _prefix_procs(prefix):
         return False, []
-    kept = _third_party_names(prefix)
+    kept = sorted({*_third_party_names(prefix), *_adobe_tools_open(prefix)})
     if mudhut_busy(prefix) is not None:
         kept.append("Mud Hut")
     elif _neutron_at_work(prefix) or _locked_elsewhere(prefix):
@@ -8819,8 +8857,11 @@ def cmd_prefix_provision(args):
                if running[0].startswith("Mud Hut ") else
                "close %s first: this replaces files that everything open in the prefix uses."
                % ", ".join(_busy_names(running, prefix)))
-        if set(running) <= set(_third_party_names(prefix)):      # nothing with a document in it: maybe no window at all
-            why += " If it has no window, `neutron teardown --prefix %s` closes it." % _sh(prefix)
+        # Nothing with a document in it (a third-party program, or only a helper an app left): maybe no window at all.
+        apps = {_c_path(e) for p in APP_PROFILES.values() for e in _app_exe_variants(prefix, p["exe"])}
+        if not running[0].startswith("Mud Hut ") and \
+                not any(_c_path(_proc_program(pid)) in apps for pid, _c in _open_work_procs(prefix)):
+            why += _no_window_hint(prefix)
         die({"ok": False, "prefix": prefix, "running": running, "reason": why + " Nothing was changed."},
             EX_RUNNING, args.json)
     remember_prefix(prefix)
@@ -9651,10 +9692,20 @@ def cmd_prefix_remove(args):
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy, "remove the prefix")}, EX_RUNNING,
             args.json)
     _refuse_while_set_up(prefix, args.json)
-    open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
+    # What the user can have open. The helpers Adobe's and other programs leave running have no window to close: the
+    # teardown below ends them. 2026-12-23: they refused the removal, and with it Collider's uninstall.
+    open_ = sorted({_proc_program(pid).rsplit("/", 1)[-1] or c for pid, c in _open_work_procs(prefix)}
+                   | set(_adobe_tools_open(prefix))
+                   | {n for n in (_proc_program(pid).rsplit("/", 1)[-1] or c
+                                  for pid, c, is_app in _prefix_procs(prefix) if is_app) if n.lower() in _WINE_WINDOWS})
     if open_:
         die({"ok": False, "prefix": prefix, "running": open_,
-             "reason": "close what is open in this prefix first: %s" % ", ".join(open_)}, EX_RUNNING, args.json)
+             "reason": "close what is open in this prefix first: %s.%s" % (", ".join(open_), _no_window_hint(prefix))},
+            EX_RUNNING, args.json)
+    if _neutron_at_work(prefix):
+        die({"ok": False, "prefix": prefix, "running": [],
+             "reason": "another Neutron command is working in this prefix. Wait for it to finish, then try again."},
+            EX_RUNNING, args.json)
     if not args.json and not getattr(args, "yes", False) and sys.stdin.isatty():
         ans = input("[neutron] Move %s to the trash? You can restore it from the trash until you empty it. [y/N] "
                     % prefix).strip().lower()
@@ -9662,7 +9713,7 @@ def cmd_prefix_remove(args):
             print("[neutron] Nothing changed.")
             return EX_OK
     if _prefix_procs(prefix):
-        # Only Wine's own processes are left (the wineserver lingers a few seconds after the last program).
+        # Helpers without a window, and Wine's own processes (the wineserver lingers a few seconds after the last program).
         cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None, own_runtime=True),
                      _emitted=True)
         left = sorted({c for _p, c, _a in _prefix_procs(prefix)})
@@ -20525,11 +20576,14 @@ def cmd_uninstall(args):
                 print("    " + p)
             del_prefixes = input("[neutron] Delete them too? [y/N] ").strip().lower() in ("y", "yes")
     # Whether the prefixes stay or go: an open app runs from the runtime that is about to be deleted.
-    busy = {p: _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p) for p in prefixes}
+    # Only a helper an app left running is no open app: the teardown below ends it.
+    busy = {p: (_running_app_ids(p) + _running_program_ids(p) + _third_party_names(p) if _open_work_procs(p) else [])
+            + _adobe_tools_open(p) for p in prefixes}
     busy = {p: names or (["another Neutron command"] if _neutron_at_work(p) else []) for p, names in busy.items()}
     if any(busy.values()):
         die({"ok": False, "reason": "close what is running first: %s" % "; ".join(
-            "%s in %s" % (", ".join(sorted(set(_busy_names(busy[p], p)))), p) for p in prefixes if busy[p]),
+            "%s in %s" % (", ".join(sorted(set(_busy_names(busy[p], p)))), p) for p in prefixes if busy[p])
+             + "." + _no_window_hint(*(p for p in prefixes if busy[p])),
              "running": sorted({n for ns in busy.values() for n in ns})}, EX_RUNNING, args.json)
     for p in prefixes:
         if _prefix_procs(p):                    # Adobe's helpers, which outlive the apps, and Wine's own processes
