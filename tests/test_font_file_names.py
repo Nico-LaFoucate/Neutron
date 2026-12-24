@@ -111,6 +111,30 @@ class FontNames(unittest.TestCase):
         self.assertIn("caf\\xe9.ttf", reg["detail"])
         self.assertIn("register 1 font file with Wine", v["repair"])
 
+    # --- names with accents or CJK characters
+    def test_names_are_registered_exactly(self):
+        self.prefix_font("Café.ttf".encode())
+        self.prefix_font("日本.ttf".encode())
+        self.assertEqual(self.run_with(N.register_prefix_fonts, "/x/wine", self.p.root), 2)
+        raw = self.reg_file()
+        self.assertEqual(raw[:2], b"\xff\xfe")          # what Wine's reg.exe reads as Unicode
+        lines = raw.decode("utf-16").split("\r\n")
+        self.assertEqual(lines[0], "Windows Registry Editor Version 5.00")
+        self.assertIn(FONTS_KEY, lines)
+        self.assertIn('"Café (TrueType)"="Café.ttf"', lines)
+        self.assertIn('"日本 (TrueType)"="日本.ttf"', lines)
+
+    def test_registered_names_are_recognized(self):
+        """system.reg as wineserver writes it: \\x and the hex digits (server/unicode.c dump_strW)."""
+        for name in ("Café.ttf", "日本.ttf", "éa.ttf"):
+            self.prefix_font(name.encode())
+        self.p.registered = ["Caf\\xe9.ttf", "\\x65e5\\x672c.ttf"]
+        self.p.write_reg()
+        self.assertEqual(N._unregistered_prefix_fonts(self.p.root), ["éa.ttf"])
+        self.p.registered.append("\\x00e9a.ttf")
+        self.p.write_reg()
+        self.assertEqual(N._unregistered_prefix_fonts(self.p.root), [])
+
 
 if __name__ == "__main__":
     unittest.main()
