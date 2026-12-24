@@ -115,6 +115,43 @@ class Uninstall(Base):
         self.assertFalse(os.path.exists(self.cli.MICROSOFT_DIR))
         self.assertFalse(os.path.exists(self.cli.NEUTRON_PREFIXES_JSON))
 
+    def test_a_prefix_whose_drive_is_away_keeps_its_pieces(self):
+        # N10: the drive is not connected during the uninstall.
+        for delete in ([], ["--delete-prefixes"]):
+            with self.subTest(delete=delete):
+                self.setUp()
+                shared = self.shared_webview2()
+                p = self.prefix("Adobe", link_to=shared)
+                here = self.prefix("Here")
+                away = os.path.join(self.home, "a", "b", "away")
+                shutil.move(p, away)
+                rc, text = self.call("--json", "uninstall", *delete)
+                plan = json.loads(text)
+                self.assertEqual(plan["prefixes_not_there"], [p])
+                self.assertIn(os.path.dirname(shared), plan["kept_for_your_prefixes"])
+                self.assertNotIn(self.cli.MICROSOFT_DIR, plan["remove"])
+                rc, text = self.call("--json", "uninstall", "--yes", *delete)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(json.loads(text)["prefixes_not_there"], [p])
+                self.assertTrue(os.path.isdir(shared))
+                self.assertFalse(os.path.exists(os.path.join(self.cli.MICROSOFT_DIR, "files")))
+                self.assertEqual(os.path.exists(here), not delete)
+                self.assertEqual(self.cli._recorded_prefixes(), [p] if delete else [p, here])
+                shutil.move(away, p)                                   # connected again: whole, and still Neutron's
+                self.assertEqual(self.webview2_of(p), WV)
+                self.assertIn(p, self.cli.neutron_prefixes())
+
+    def test_a_prefix_only_its_menu_entry_names_is_recorded_when_its_drive_is_away(self):
+        os.makedirs(self.cli.APPS_DIR)
+        gone = os.path.join(self.home, "disk", "Adobe")
+        entry = os.path.join(self.cli.APPS_DIR, "neutron-photoshop-adobe.desktop")
+        with open(entry, "w") as f:
+            f.write("[Desktop Entry]\nExec=neutron launch photoshop --prefix %s\n" % gone)
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(entry))
+        self.assertEqual(self.cli._recorded_prefixes(), [gone])
+
     def test_no_prefix_no_leftovers(self):
         self.shared_webview2()
         rc, text = self.call("--json", "uninstall", "--yes")

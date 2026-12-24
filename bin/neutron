@@ -2170,6 +2170,25 @@ def _exec_prefixes(entry_path):
     return out
 
 
+def _named_prefixes():
+    """Every prefix the record or a Neutron menu entry names, there or not."""
+    out = []
+    cands = list(_recorded_prefixes())
+    for entry in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
+        cands += _exec_prefixes(entry)
+    for p in cands:
+        r = os.path.realpath(p)
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def _prefixes_not_there():
+    """Neutron's prefixes that are not there now: their drive is not connected, or they were deleted by hand. The two
+    look the same, so what such a prefix needs is kept."""
+    return [p for p in _named_prefixes() if not os.path.isdir(os.path.join(p, "drive_c"))]
+
+
 def neutron_prefixes():
     """Neutron's own prefixes: the ones `prefix provision` recorded, plus any prefix a Neutron menu
     entry launches (prefixes provisioned before the record existed).
@@ -2178,16 +2197,7 @@ def neutron_prefixes():
     discovery returns every directory holding a `drive_c`, which on a real machine includes
     `~/.wine`, Proton/umu and Lutris prefixes, and copies kept as backups. `update` once
     re-provisioned all of them with neutron-wine, and uninstall would have deleted them."""
-    out, seen = [], set()
-    cands = list(_recorded_prefixes())
-    for entry in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
-        cands += _exec_prefixes(entry)
-    for p in cands:
-        r = os.path.realpath(p)
-        if r not in seen and os.path.isdir(os.path.join(r, "drive_c")):
-            seen.add(r)
-            out.append(r)
-    return out
+    return [p for p in _named_prefixes() if os.path.isdir(os.path.join(p, "drive_c"))]
 
 
 def mudhut_busy(prefix):
@@ -9635,7 +9645,8 @@ def runtime_usage():
     """Every installed runtime and what still needs it: {version, path, bytes, used_by, running}.
 
     A runtime is kept when it is the newest installed (what a launch uses when nothing pins one),
-    when $NEUTRON_WINE_VERSION names it, when a Neutron menu entry pins it, when it is the newest
+    when $NEUTRON_WINE_VERSION names it, when a Neutron menu entry pins it (for a prefix whose drive is not
+    connected too), when it is the newest
     runtime a prefix's stamp matches (what Mud Hut and `prefix provision` pick for that prefix), or
     while anything runs from it. Folders that are not a released build are listed and never removed: a
     lab or test build's name (11.10-239sd, 11.10-gpufix; see RUNTIME_RELEASE_RE), or a release-shaped
@@ -9646,7 +9657,8 @@ def runtime_usage():
     versions = _installed_runtime_versions()
     menu, stamped = {}, {}
     seen = set()
-    for p in neutron_prefixes() + discover_prefixes():
+    away = _prefixes_not_there()
+    for p in neutron_prefixes() + discover_prefixes() + away:
         p = os.path.realpath(p)
         if p in seen:
             continue
@@ -9665,7 +9677,8 @@ def runtime_usage():
     if env:
         keep.setdefault(env, []).append("$NEUTRON_WINE_VERSION")
     for v, ps in menu.items():
-        keep.setdefault(v, []).append("menu entries for " + ", ".join(map(home, ps)))
+        keep.setdefault(v, []).append("menu entries for " + ", ".join(
+            home(p) + (" (not there now)" if p in away else "") for p in ps))
     for v, ps in stamped.items():
         keep.setdefault(v, []).append("prefix%s %s" % ("es" if len(ps) > 1 else "", ", ".join(map(home, ps))))
     out = []
@@ -9731,7 +9744,12 @@ def cmd_runtime_prune(args):
     unused = [r for r in rs if not r["used_by"]]
     plan = {"remove": [r["path"] for r in unused], "bytes": sum(r["bytes"] for r in unused),
             "kept": [{"version": r["version"] or r["name"], "used_by": r["used_by"]}
-                     for r in rs if r["used_by"]]}
+                     for r in rs if r["used_by"]],
+            "prefixes_not_there": _prefixes_not_there()}
+    unseen = [p for p in plan["prefixes_not_there"] if not _menu_pins(p)] if unused else []
+    if unseen and not args.json:
+        print("[neutron] Not there now, so the runtime it uses is not known: %s. If it is on a drive that is not "
+              "connected, `neutron update` moves it to the newest runtime once it is." % ", ".join(unseen))
     if not unused:
         emit({"ok": True, "removed": [], "freed_bytes": 0, **plan}, args.json) if args.json else \
             print("[neutron] Every installed runtime is in use; nothing to remove." if rs else
@@ -9764,7 +9782,7 @@ def cmd_runtime_prune(args):
         except OSError as e:
             failed.append("%s: %s" % (doomed, e))
     out = {"ok": not failed, "removed": removed, "failed": failed, "freed_bytes": freed,
-           "kept": plan["kept"]}
+           "kept": plan["kept"], "prefixes_not_there": plan["prefixes_not_there"]}
     if args.json:
         emit(out, True)
     else:
@@ -19500,16 +19518,25 @@ def cmd_uninstall(args):
     # 11-29). The record that the prefix is Neutron's (prefixes.json) stays with it, so the next setup finds it
     # and brings back its menu entries (_restore_kept_prefixes). Both go when the prefixes go.
     linked = sorted({t for p in prefixes for _l, t in _prefix_shared_links(p) if os.path.exists(t)})
+    # The same for a prefix that is not there now (its drive is not connected), whatever happens to the others. What it
+    # links to cannot be read, so the shared WebView2 copies all stay.
+    away = _prefixes_not_there()
+    webview2 = os.path.realpath(os.path.join(MICROSOFT_DIR, "webview2"))
+    for_away = [webview2] if away and os.path.isdir(webview2) else []
 
     def removal(keeping_prefixes):
         out = []
         for d in owned:
             if d in keep or not os.path.lexists(d):
                 continue
-            if keeping_prefixes and prefixes and d == NEUTRON_PREFIXES_JSON:
+            if (away or keeping_prefixes and prefixes) and d == NEUTRON_PREFIXES_JSON:
                 continue
-            out += _paths_outside(d, linked if keeping_prefixes else [])
+            out += _paths_outside(d, for_away + (linked if keeping_prefixes else []))
         return out
+
+    def kept_for(keeping_prefixes):
+        record = [NEUTRON_PREFIXES_JSON] if away or (prefixes and os.path.exists(NEUTRON_PREFIXES_JSON)) else []
+        return (sorted({*linked, *for_away}) + record) if keeping_prefixes else for_away + (record if away else [])
     del_prefixes = bool(getattr(args, "delete_prefixes", False))
     remove = removal(not del_prefixes)
     links = [os.path.join(LOCAL_BIN, n) for n in ("neutron", "mudhut")
@@ -19523,8 +19550,7 @@ def cmd_uninstall(args):
                         for n in ("neutron-adobe.xml", "neutron-file-icons.xml")) if os.path.exists(m)]
     plan = {"remove": remove + links + entries + icons + mime,
             "kept_because_a_prefix_is_inside": keep,
-            "kept_for_your_prefixes": [] if del_prefixes else
-            linked + ([NEUTRON_PREFIXES_JSON] if prefixes and os.path.exists(NEUTRON_PREFIXES_JSON) else [])}
+            "kept_for_your_prefixes": kept_for(not del_prefixes), "prefixes_not_there": away}
     if not getattr(args, "yes", False):
         if args.json or not sys.stdin.isatty():
             die({"ok": False, "reason": "pass --yes to uninstall", **plan,
@@ -19532,6 +19558,8 @@ def cmd_uninstall(args):
         print("[neutron] This removes:")
         for p in plan["remove"]:
             print("    " + p)
+        if away:
+            print("[neutron] Not there now (is the drive connected?), so what they need is kept: " + ", ".join(away))
         if input("[neutron] Uninstall Neutron? [y/N] ").strip().lower() not in ("y", "yes"):
             return EX_FAIL
         if prefixes and not del_prefixes:
@@ -19545,7 +19573,9 @@ def cmd_uninstall(args):
             die({"ok": False, "reason": "close the Adobe apps first; they are running in "
                  + ", ".join(busy)}, EX_RUNNING, args.json)
         plan["remove"] = removal(False) + links + entries + icons + mime + prefixes
-        plan["kept_for_your_prefixes"] = []
+        plan["kept_for_your_prefixes"] = kept_for(False)
+    for p in away:
+        remember_prefix(p)                       # one that only a menu entry names: the entry goes
     # The KWin rule lives in kwinrulesrc next to the user's own rules: removed key by key.
     try:
         _kwin_home_rule_remove()
@@ -19570,8 +19600,13 @@ def cmd_uninstall(args):
         subprocess.run(["update-mime-database", os.path.join(DATA_HOME, "mime")],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     kept = [] if del_prefixes else prefixes
+    if del_prefixes and away:                    # the record stays, for the ones that are not there
+        for p in prefixes:
+            if not os.path.isdir(p):
+                forget_prefix(p)
     out = {"ok": not failed, "removed": len(plan["remove"]) - len(failed), "failed": failed,
            "prefixes_not_removed": kept, "kept_for_your_prefixes": plan["kept_for_your_prefixes"],
+           "prefixes_not_there": away,
            "note": "ntsync stays enabled (it is a system setting other Wine programs use too)"}
     if PACKAGED:
         # The package's own files (the CLI, Mud Hut, Collider in /usr or the Nix store) are the package manager's.
@@ -19584,7 +19619,9 @@ def cmd_uninstall(args):
         print(f"[neutron] Removed {out['removed']} items." + (f" Failed: {failed}" if failed else ""))
         for p in kept:
             print(f"[neutron] Kept prefix {p}.")
-        if kept and plan["kept_for_your_prefixes"]:
+        for p in away:
+            print(f"[neutron] {p} is not there now (is its drive connected?), so it and what it needs were kept.")
+        if (kept or away) and plan["kept_for_your_prefixes"]:
             print("[neutron] Kept what your prefixes need: " + ", ".join(plan["kept_for_your_prefixes"])
                   + ". `neutron setup` brings the rest back.")
         print("[neutron] " + out["note"] + ".")
