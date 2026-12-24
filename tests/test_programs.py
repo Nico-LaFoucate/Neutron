@@ -299,6 +299,62 @@ class Programs(unittest.TestCase):
         # the prefix's menu entries name it, so `update` and `uninstall` find it as they find the apps'
         self.assertIn(os.path.realpath(self.prefix), self.cli.neutron_prefixes())
 
+    def studio(self, version, args=""):
+        """A program whose folder carries its version, as its installer of `version` leaves it: the same shortcut."""
+        old = os.path.join(self.dc, "Program Files", "Foo")
+        shutil.rmtree(old, ignore_errors=True)
+        self.file(r"Program Files\Foo\%s\Foo.exe" % version)
+        return self.shortcut(os.path.join(self.start, "Foo"), "Foo Studio", r"C:\Program Files\Foo\%s\Foo.exe" % version,
+                             args=args)
+
+    def records(self):
+        with open(os.path.join(self.prefix, "neutron-programs.json")) as f:
+            return [(p["id"], p["exe"]) for p in json.load(f)["programs"]]
+
+    def program_entries(self):
+        return sorted(n for n in os.listdir(self.cli.APPS_DIR) if n.startswith("neutron-program-"))
+
+    def test_an_update_that_moves_the_exe_keeps_one_record(self):
+        self.install(writes=lambda: self.studio("1.0"))
+        rc, out = self.install(writes=lambda: self.studio("2.0.10", args="--v=2.0.10"))
+        self.assertEqual(rc, self.cli.EX_OK)
+        self.assertEqual([p["id"] for p in out["programs"]], ["foo-studio"])
+        self.assertEqual(self.records(), [("foo-studio", r"C:\Program Files\Foo\2.0.10\Foo.exe")])
+        self.assertEqual(self.program_entries(), ["neutron-program-foo-studio-adobe2026.desktop"])
+        self.assertIn("Name=Foo Studio\n", self.entry("foo-studio"))
+
+    def test_a_program_that_updates_itself_keeps_one_record_and_its_origin(self):
+        self.install(writes=lambda: self.studio("1.0"))
+        added = self.cli._record_programs(self.prefix, [self.studio("2.0")], adobe=False)      # the launch watch's call
+        self.assertEqual([p["id"] for p in added], ["foo-studio"])
+        self.assertEqual(self.records(), [("foo-studio", r"C:\Program Files\Foo\2.0\Foo.exe")])
+        self.assertEqual(self.cli._load_programs(self.prefix)[0]["origin"], self.cli.PROGRAM_ORIGIN_INSTALL)
+
+    def test_two_programs_that_trade_places_stay_two(self):
+        """An update that points the known shortcut at a new exe and gives the old exe a shortcut of its own."""
+        self.install(writes=lambda: self.studio("1.0"))
+
+        def update():
+            self.file(r"Program Files\Foo\2.0\Foo.exe")
+            self.shortcut(os.path.join(self.start, "Foo"), "Foo Studio", r"C:\Program Files\Foo\2.0\Foo.exe")
+            self.shortcut(os.path.join(self.start, "Foo"), "Foo Studio Classic", r"C:\Program Files\Foo\1.0\Foo.exe")
+        self.install(writes=update)
+        self.assertEqual(sorted(self.records()), [("foo-studio", r"C:\Program Files\Foo\2.0\Foo.exe"),
+                                                  ("foo-studio-classic", r"C:\Program Files\Foo\1.0\Foo.exe")])
+
+    def test_records_an_earlier_update_doubled_become_one(self):
+        self.install(writes=lambda: self.studio("1.0"))
+        first = self.cli._load_programs(self.prefix)[0]
+        self.studio("3.0")
+        self.cli._save_programs(self.prefix, [first] + [
+            dict(first, id="foo-studio-%d" % n, exe=r"C:\Program Files\Foo\%d.0\Foo.exe" % n) for n in (2, 3)])
+        with mock.patch.object(self.cli, "refresh_desktop_caches", return_value={}):
+            with open(os.path.join(self.cli.APPS_DIR, "neutron-program-foo-studio-3-adobe2026.desktop"), "w") as f:
+                f.write(self.entry("foo-studio").replace("launch foo-studio", "launch foo-studio-3"))
+            self.cli.register_program_desktop_entries(self.prefix, "11.10-172")
+        self.assertEqual(self.records(), [("foo-studio", r"C:\Program Files\Foo\3.0\Foo.exe")])
+        self.assertEqual(self.program_entries(), ["neutron-program-foo-studio-adobe2026.desktop"])
+
     def test_menu_entries_have_one_main_category(self):
         """Windows' Start menu has no categories; a Linux menu files an entry without one under "Other". Each program
         gets one main category by what it does, as the apps' entries do (11-04)."""

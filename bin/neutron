@@ -15131,16 +15131,35 @@ def _programs_from_shortcuts(prefix, paths, taken=(), skipped=None):
     return out
 
 
+def _merge_program_records(progs):
+    """`progs` with one record per shortcut: a shortcut is one program, and an update that moved its exe to a new folder
+    used to add a second record for it (and a third, ...). The first record's id stays, so its menu entry and dock pin
+    do; the rest is the newest record's."""
+    out, at = [], {}
+    for p in progs:
+        sc = (p.get("shortcut") or "").lower()
+        if sc and sc in at:
+            first = out[at[sc]]
+            out[at[sc]] = {**({"origin": first["origin"]} if first.get("origin") else {}), **p, "id": first["id"]}
+            continue
+        if sc:
+            at[sc] = len(out)
+        out.append(p)
+    return out
+
+
 def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None, origin=None):
     """Record the programs these shortcuts start (_programs_from_shortcuts) in neutron-programs.json and return them.
-    A reinstall or an update keeps the program's id, so its menu entry and dock pin stay. adobe=False leaves out
+    A reinstall or an update keeps the program's id, so its menu entry and dock pin stay: a program found is the one
+    recorded from the same shortcut (an update may move its exe to a folder named after the new version), else the one
+    with its exe and arguments, as recorded or as its shortcut says now. adobe=False leaves out
     shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program) and to the
     programs an Adobe app brought along (adobe_bundled_dirs). `origin` goes in each record found (`programs install`
     marks its own: hide_adobe_bundled_programs leaves those).
     new_only=True records only programs that have no record yet and leaves every record as it is: a shortcut already
     recorded, an exe and arguments already recorded (as recorded, or as its shortcut says now), and a desktop shortcut
     to an exe a record starts are that program. `skipped`: as for _programs_from_shortcuts."""
-    progs = _load_programs(prefix)
+    progs = _merge_program_records(_load_programs(prefix))
     if new_only:
         have_sc = {(p.get("shortcut") or "").lower() for p in progs}
         shortcuts = [s for s in shortcuts if (_win_path(prefix, s) or "").lower() not in have_sc]
@@ -15176,12 +15195,24 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
         exes = {k[0] for k in keys}
         found = [f for f in found if (f["exe"].lower(), f["args"]) not in keys
                  and ("\\start menu\\" in f["shortcut"].lower() or f["exe"].lower() not in exes)]
-    for f in found:
-        i = by_key.get((f["exe"].lower(), f["args"]))
+    by_shortcut = {(p.get("shortcut") or "").lower(): i for i, p in enumerate(progs) if p.get("shortcut")}
+    by_now = {}
+    for i, p in enumerate(progs):
+        now = _program_now(prefix, p)
+        by_now.setdefault((now["exe"].lower(), now.get("args", "")), i)
+    used = set()
+    # The shortcuts first: another program found may have the exe a record had before its shortcut moved on.
+    for f in sorted(found, key=lambda f: f["shortcut"].lower() not in by_shortcut):
+        key = (f["exe"].lower(), f["args"])
+        i = next((i for i in (by_shortcut.get(f["shortcut"].lower()), by_key.get(key), by_now.get(key))
+                  if i is not None and i not in used), None)
         if i is None:
             progs.append(f)
         else:
+            used.add(i)
             f["id"] = progs[i]["id"]
+            if progs[i].get("origin"):
+                f.setdefault("origin", progs[i]["origin"])
             progs[i] = f
     if found or (forget_left is not None and len(forget_left) != len(forgotten)):
         _save_programs(prefix, progs, forget_left)
@@ -15422,7 +15453,8 @@ def _record_start_menu_programs_everywhere():
         hidden += [(pfx, h) for h in gone]
         new, missing = record_start_menu_programs(pfx)
         added += [(pfx, f, None) for f in new] + [(pfx, None, m) for m in missing]
-        if new or gone:
+        recorded = _load_programs(pfx)
+        if new or gone or len(_merge_program_records(recorded)) != len(recorded):
             for e in register_program_desktop_entries(pfx, pin):
                 entries[(pfx, e["program"])] = e["file"]
     step = _programs_added_step(added, entries, hidden)
@@ -15978,7 +16010,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     recorded = _load_programs(prefix)
     keep, written, changed = [], [], False
     classes, schemes_taken = _reg_classes(prefix), set()
-    for prog in recorded:
+    for prog in _merge_program_records(recorded):
         now = _program_now(prefix, prog)
         if not now["path"]:
             continue
