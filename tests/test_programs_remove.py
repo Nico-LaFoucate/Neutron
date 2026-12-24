@@ -231,6 +231,16 @@ class ProgramsRemove(unittest.TestCase):
         self.assertEqual([p["id"] for p in self.cli._load_programs(self.prefix)], ["foo-b"])
         self.assertEqual(self.cli._forgotten_programs(self.prefix), [])
 
+    def test_files_a_products_own_uninstaller_leaves_are_not_its_vendors_other_product(self):
+        """Foo B's uninstaller takes its entry and leaves b.exe. Foo A's folder holds b.exe as well, but Foo B is gone: its
+        menu entry goes and the answer names the file left."""
+        self.vendor()
+        rc, out, _runs = self.remove("foo-b", uninstaller=lambda _c: self.write_reg([self.a_section]))
+        self.assertEqual(rc, self.cli.EX_OK, out)
+        self.assertEqual((out["removed"], [p["program"] for p in out["left_in_place"]]), (["foo-b"], ["foo-b"]))
+        self.assertEqual([p["id"] for p in self.cli._load_programs(self.prefix)], ["foo-a"])
+        self.assertEqual([p["name"] for p in self.cli._forgotten_programs(self.prefix)], ["Foo B"])
+
     # --- the command ---------------------------------------------------------------------------------------------
 
     def remove(self, *extra, uninstaller=None, procs=None, win_exe=""):

@@ -17357,6 +17357,10 @@ def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
         if ans not in ("y", "yes"):
             print("[neutron] Nothing changed.")
             return None
+    # Those whose own entry is this one, read while it is still there: whatever the uninstaller leaves of them was this
+    # product's, even when another product's folder holds it as well.
+    mine = {p["id"] for p in group
+            if (_program_uninstall_entry(prefix, p)[0] or {}).get("key", "").lower() == entry["key"].lower()}
     # The stages' folder: the uninstaller's own (an NSIS uninstaller copies itself to %TEMP%, which the wait follows
     # too); msiexec is followed by name, so a folder nothing runs from.
     stage_path = unpath or os.path.join(NEUTRON_LOGS_DIR, "msiexec-" + re.sub(r"[^A-Za-z0-9]+", "", entry["key"]))
@@ -17379,8 +17383,8 @@ def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
                                                                   r.get("msi_log") or r.get("log"), hint)),
             EX_FAIL, args.json)
     left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
-    # One that another product's entry still claims was not this product's: it is still installed.
-    left = [p for p in left if _program_uninstall_entry(prefix, p) == (None, None)]
+    # One of the others that another product's entry still claims was not this product's: it is still installed.
+    left = [p for p in left if p["id"] in mine or _program_uninstall_entry(prefix, p) == (None, None)]
     dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
     dropped += _forget_programs(prefix, {p["id"] for p in left})
     out["uninstall_entry_removed"] = not still_listed
