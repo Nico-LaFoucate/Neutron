@@ -745,6 +745,13 @@ DISPLAY_FIX_DEFAULT = "false"
 # while Premiere 2025, After Effects and Media Encoder keep `true`. Both halves apply only when the
 # prefix's dxgi.dll has the fix (_prefix_dxgi_presents_directx_display): on an older runtime -- a
 # launcher can pin one -- Premiere 2026 stays on the OpenGL display with blit-to-window on, as before.
+#
+# 2026-12-24 (Neutron#83) -- WITHOUT CUDA, OLDER PREMIERE NEEDS THE DIRECTX DISPLAY TOO. On Intel graphics Premiere
+# 2020 showed black Program and Source Monitors with GPU rendering and a picture with Software Only. Lab, Premiere
+# 2025 rendering through OpenCL (Mesa's Rusticl on the CPU), runtime 270, crossed copies: `true` both monitors black
+# 2/2, `false` with blit-to-window off the picture 2/2, paused and playing. The same as After Effects 2026 in
+# Neutron#45: Adobe's OpenGL display shows nothing on the OpenCL path. So a machine without a GPU on NVIDIA's own
+# driver gets the DirectX display for every Premiere version; with CUDA, Premiere 2025 and older keep `true`.
 PREMIERE_DIRECTX_DISPLAY_FROM = 26   # Premiere major version: prefs dir "26.0", install "Adobe Premiere Pro 2026"
 
 
@@ -773,8 +780,10 @@ def _prefix_dxgi_presents_directx_display(prefix):
 
 
 def _premiere_directx_display(prefix, path):
-    """Premiere 2026+ in a prefix whose dxgi can show its DirectX display (see PREMIERE_DIRECTX_DISPLAY_FROM)."""
-    return (_premiere_major(path) >= PREMIERE_DIRECTX_DISPLAY_FROM
+    """Premiere 2026+, or any Premiere on a machine without CUDA, in a prefix whose dxgi can show its DirectX display
+    (see PREMIERE_DIRECTX_DISPLAY_FROM). A path that names no version keeps the OpenGL display."""
+    major = _premiere_major(path)
+    return (major > 0 and (major >= PREMIERE_DIRECTX_DISPLAY_FROM or not _nvidia_cuda_gpu())
             and _prefix_dxgi_presents_directx_display(prefix))
 
 
@@ -821,8 +830,8 @@ def _aftereffects_directx_display(prefix, path):
 
 def _display_fix_wanted(label, path, prefix):
     """The DS.DisableDirectXDisplay value Neutron wants for this app's Debug Database (or prefs dir):
-    "true" (Adobe's OpenGL display) everywhere except Premiere 2026+, and After Effects 2026+ without CUDA, on a
-    runtime that can show their DirectX display, which keep Adobe's default "false". See
+    "true" (Adobe's OpenGL display) everywhere except Premiere 2026+, and without CUDA any Premiere and After Effects
+    2026+, on a runtime that can show their DirectX display, which keep Adobe's default "false". See
     PREMIERE_DIRECTX_DISPLAY_FROM and AFTEREFFECTS_DIRECTX_DISPLAY_FROM."""
     if label == "premiere" and _premiere_directx_display(prefix, path):
         return DISPLAY_FIX_DEFAULT
@@ -1439,7 +1448,7 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         if k in CUDA_ONLY_ENV and not cuda:
             continue
         env.setdefault(k, v)
-    # Premiere 2026+ runs on Adobe's DirectX display (PREMIERE_DIRECTX_DISPLAY_FROM). Its Program Monitor
+    # Premiere 2026+, and without CUDA any Premiere, runs on Adobe's DirectX display (PREMIERE_DIRECTX_DISPLAY_FROM). Its Program Monitor
     # presents through vkd3d-proton straight to its own surface; blit-to-window would ALSO read every
     # frame back and repaint it through GDI, which held playback at 6-7 fps (30 fps without it).
     # setdefault, so NEUTRON_DISABLE_BTW=0 from the caller still turns it back on for an A/B.
@@ -2402,7 +2411,8 @@ def find_debug_database(prefix, user):
 
 def _premiere_display_fix_needed(prefix, user, dbg=None):
     """False for Premiere 2026+ on a runtime that shows its DirectX display: it runs on Adobe's default display and
-    there is no fix to apply (see PREMIERE_DIRECTX_DISPLAY_FROM). True for Premiere 2025, or 2026 on an older runtime.
+    there is no fix to apply (see PREMIERE_DIRECTX_DISPLAY_FROM). The same for any Premiere without CUDA. True for
+    Premiere 2025 with CUDA, or any version on an older runtime.
     `dbg` is Premiere's Debug Database when it has one; a never-run Premiere is judged by its prefs dir or install.
     Collider showed "Display fix pending" on every Premiere 2026 card because nothing reported this."""
     where = dbg or _display_fix_pref_dir(prefix, user, "premiere")
