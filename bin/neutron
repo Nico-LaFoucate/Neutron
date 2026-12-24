@@ -19329,11 +19329,21 @@ def cmd_uninstall(args):
             for p in prefixes:
                 print("    " + p)
             del_prefixes = input("[neutron] Delete them too? [y/N] ").strip().lower() in ("y", "yes")
+    # Whether the prefixes stay or go: an open app runs from the runtime that is about to be deleted.
+    busy = {p: _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p) for p in prefixes}
+    busy = {p: names or (["another Neutron command"] if _neutron_at_work(p) else []) for p, names in busy.items()}
+    if any(busy.values()):
+        die({"ok": False, "reason": "close the Adobe apps first; they are running in "
+             + ", ".join(p for p in prefixes if busy[p]), "running": sorted({n for ns in busy.values() for n in ns})},
+            EX_RUNNING, args.json)
+    for p in prefixes:
+        if _prefix_procs(p):                    # Adobe's helpers, which outlive the apps, and Wine's own processes
+            cmd_teardown(argparse.Namespace(prefix=p, json=True, force=False, grace=25, app=None), _emitted=True)
+    using = sorted({_proc_image(pid) or str(pid) for pid in _processes_under(NEUTRON_RUNTIMES_DIR)})
+    if using:                                   # a prefix that is not one of Neutron's, or one just opened
+        die({"ok": False, "reason": "something is still running on Neutron's Wine (%s). Close it, then uninstall."
+             % ", ".join(using), "running": using}, EX_RUNNING, args.json)
     if del_prefixes:
-        busy = [p for p in prefixes if _running_app_ids(p) or _running_program_ids(p) or _third_party_names(p)]
-        if busy:
-            die({"ok": False, "reason": "close the Adobe apps first; they are running in "
-                 + ", ".join(busy)}, EX_RUNNING, args.json)
         plan["remove"] = removal(False) + links + entries + icons + mime + prefixes
         plan["kept_for_your_prefixes"] = []
     # The KWin rule lives in kwinrulesrc next to the user's own rules: removed key by key.
