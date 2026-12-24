@@ -174,6 +174,99 @@ class Plugins(unittest.TestCase):
         with open(os.path.join(mc, "Effect.aex")) as f:
             self.assertEqual(f.read(), "new")
 
+    def tree(self, root, files):
+        """Write {relative path: text} under `root`."""
+        for rel, text in files.items():
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        return root
+
+    def read_tree(self, root):
+        out = {}
+        for d, _dirs, files in os.walk(root):
+            for n in files:
+                with open(os.path.join(d, n)) as f:
+                    out[os.path.relpath(os.path.join(d, n), root)] = f.read()
+        return out
+
+    def test_a_folder_is_added_to_the_one_already_there(self):
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"A.aex": "a", "a.license": "key", "B.aex": "old", "Presets/mine.ffx": "m"})
+        held = open(os.path.join(mc, "Vendor", "B.aex"))      # an app with the plugin loaded
+        self.addCleanup(held.close)
+        src = self.tree(os.path.join(self.files, "Vendor"), {"B.aex": "new", "Presets/theirs.ffx": "t"})
+        rc, out = self.install(src)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(os.path.join(mc, "Vendor")),
+                         {"A.aex": "a", "a.license": "key", "B.aex": "new", "Presets/mine.ffx": "m",
+                          "Presets/theirs.ffx": "t"})
+        self.assertEqual(held.read(), "old")
+        self.assertEqual((out["installed"][0]["merged"], out["installed"][0]["replaced"]), (True, True))
+        self.assertEqual(os.listdir(mc), ["Vendor"])          # nothing of Neutron's left beside it
+
+    def test_a_folder_named_like_one_of_adobes_keeps_adobes_plugins(self):
+        self.app("illustrator")
+        plugs = self.cli.plugin_dir(self.prefix, "illustrator")
+        self.tree(os.path.join(plugs, "Tools"), {"Pen.aip": "adobe"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "Tools"), {"Vendor.aip": "v"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(os.path.join(plugs, "Tools")), {"Pen.aip": "adobe", "Vendor.aip": "v"})
+
+    def test_a_file_and_a_folder_with_one_name_change_nothing(self):
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"Presets": "a file", "A.aex": "a"})
+        src = self.tree(os.path.join(self.files, "Vendor"), {"A.aex": "new", "Presets/x.ffx": "x"})
+        rc, out = self.install(src)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("nothing was changed", out["installed"][0]["reason"])
+        self.assertEqual(self.read_tree(os.path.join(mc, "Vendor")), {"Presets": "a file", "A.aex": "a"})
+        self.assertEqual(os.listdir(mc), ["Vendor"])
+
+    def test_a_vst3_bundle_is_replaced_whole(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        self.tree(os.path.join(vst3, "Eq.vst3"), {"Contents/old.dll": "old"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "Eq.vst3"), {"Contents/new.dll": "new"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(vst3), {"Eq.vst3/Contents/new.dll": "new"})
+
+    def test_names_that_differ_in_case_are_one_name(self):
+        """As on Windows: a new version whose files are spelled in another case replaces the old one, instead of leaving
+        two copies of the plugin for the app to load."""
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"Effect.aex": "old", "a.license": "key", "Presets/Mine.ffx": "m"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "vendor"), {"effect.AEX": "new", "presets/x.ffx": "x"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(mc), {"Vendor/Effect.aex": "new", "Vendor/a.license": "key",
+                                              "Vendor/Presets/Mine.ffx": "m", "Vendor/Presets/x.ffx": "x"})
+
+    def test_a_vst3_bundle_is_back_when_the_new_one_cannot_take_its_place(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        self.tree(os.path.join(vst3, "Eq.vst3"), {"Contents/eq.dll": "old"})
+        src = self.tree(os.path.join(self.files, "Eq.vst3"), {"Contents/eq.dll": "new"})
+        real = os.rename
+
+        def rename(a, b):
+            if os.path.basename(a).startswith(".neutron-new-"):
+                raise OSError(5, "Input/output error")
+            return real(a, b)
+        with mock.patch.object(self.cli.os, "rename", rename):
+            rc, _out = self.install(src)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.read_tree(vst3), {"Eq.vst3/Contents/eq.dll": "old"})
+
+    def test_a_vst3_file_and_a_vst3_folder_replace_each_other(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        folder = self.tree(os.path.join(self.files, "a", "Eq.vst3"), {"Contents/eq.dll": "folder"})
+        self.tree(os.path.join(self.files, "b"), {"Eq.vst3": "file"})
+        for src, want in ((os.path.join(self.files, "b", "Eq.vst3"), {"Eq.vst3": "file"}),
+                          (folder, {"Eq.vst3/Contents/eq.dll": "folder"}),
+                          (os.path.join(self.files, "b", "Eq.vst3"), {"Eq.vst3": "file"})):
+            rc, out = self.install(src)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.read_tree(vst3), want)
+
     def test_photoshop_plugin_needs_photoshop(self):
         f8 = self.file("Filter.8bf")
         rc, out = self.install(f8)
@@ -210,6 +303,83 @@ class Plugins(unittest.TestCase):
         ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
         self.assertEqual(self.cli.cep_signature_status(os.path.join(ext, "com.example.panel")), ([], []))
         self.assertEqual([n for n in os.listdir(ext) if n.startswith(".")], [])
+
+    def damage(self, path, compress=False):
+        """Spoil the packed data of the last file in a zip (its list of files stays right)."""
+        if compress:
+            names = {}
+            with zipfile.ZipFile(path) as z:
+                names = {i.filename: z.read(i) for i in z.infolist()}
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                for n, data in names.items():
+                    z.writestr(n, data)
+        with zipfile.ZipFile(path) as z:
+            last = max(z.infolist(), key=lambda i: i.header_offset)
+        with open(path, "r+b") as f:
+            at = last.header_offset + 30 + len(last.filename.encode())
+            f.seek(at)
+            byte = f.read(1)[0]
+            f.seek(at)
+            f.write(b"\xff" if compress else bytes([byte ^ 0xff]))      # 0xff: no kind of deflate block
+        return path
+
+    def test_a_package_that_does_not_unpack_fails_alone(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        for compress in (False, True):
+            zxp = self.damage(self.zxp("bad%d.zxp" % compress), compress)
+            ccx = self.damage(self.ccx("bad%d.ccx" % compress), compress)
+            rc, out = self.install(zxp, ccx, self.file("Effect.aex"))
+            self.assertNotEqual(rc, 0)
+            self.assertEqual([r["ok"] for r in out["installed"]], [False, False, True], out)
+            for r in out["installed"][:2]:
+                self.assertIn("damaged", r["reason"])
+                self.assertIn("Download it again", r["reason"])
+            self.assertEqual(os.listdir(ext), ["com.example.panel"])
+            self.assertEqual(os.listdir(self.uxp_dir()), [])
+
+    def test_a_full_disk_while_unpacking_leaves_nothing_behind(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        self.assertEqual(self.install(self.ccx("good.ccx"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        real = zipfile.ZipFile.extractall
+
+        def full(zf, path, *a):
+            real(zf, path, *a)
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(zipfile.ZipFile, "extractall", full):
+            rc, out = self.install(self.zxp("new.zxp"), self.ccx("new.ccx", version="2.0.0"))
+        self.assertNotEqual(rc, 0)
+        for r in out["installed"]:
+            self.assertIn("No space left", r["reason"])
+            self.assertNotIn("damaged", r["reason"])
+        self.assertEqual(os.listdir(ext), ["com.example.panel"])
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.uxp_1.0.0"])
+
+    def test_the_old_version_is_back_when_the_new_one_cannot_take_its_place(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        self.assertEqual(self.install(self.ccx("good.ccx"))[0], 0)
+        real = os.rename
+
+        def rename(a, b):
+            if os.path.basename(a).startswith(".neutron-new-"):
+                raise OSError(5, "Input/output error")
+            return real(a, b)
+        with mock.patch.object(self.cli.os, "rename", rename):
+            rc, out = self.install(self.zxp("new.zxp"), self.ccx("new.ccx", version="2.0.0"))
+        self.assertEqual([r["ok"] for r in out["installed"]], [False, False], out)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        self.assertEqual(os.listdir(ext), ["com.example.panel"])
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.uxp_1.0.0"])
+
+    def test_neutrons_half_unpacked_folder_is_not_an_extension(self):
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        shutil.copytree(os.path.join(ext, "com.example.panel"), os.path.join(ext, ".neutron-new-com.example.panel"))
+        self.assertEqual([i for i, _m in self.cli._cep_manifests(self.prefix)], ["com.example.panel"])
 
     def test_unsigned_zxp_installs_with_a_note(self):
         rc, out = self.install(self.zxp("unsigned.zxp", unsigned=True))

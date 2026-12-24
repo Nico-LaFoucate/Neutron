@@ -130,6 +130,15 @@ class ProgramsRescan(unittest.TestCase):
         with open(os.path.join(self.prefix, "neutron-programs.json")) as f:
             self.assertEqual(f.read(), before)
 
+    def test_update_makes_one_of_a_record_an_earlier_update_doubled(self):
+        self.hub_installed_vegas_before_beta44()
+        self.update()
+        progs = self.cli._load_programs(self.prefix)
+        self.cli._save_programs(self.prefix, progs + [dict(progs[0], id=progs[0]["id"] + "-2")])
+        step = self.update()
+        self.assertEqual(step["programs"], [])
+        self.assertEqual(self.ids(), [p["id"] for p in progs])
+
     def test_recorded_programs_stay_as_they_are(self):
         """A record the user or an earlier version made keeps its id, name and arguments, even when its shortcut was
         written again since (a rescan is not an install: it never replaces a record)."""

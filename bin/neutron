@@ -19,6 +19,7 @@
 # stdout only. In --json mode, stdout carries exactly one JSON object.
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -1306,7 +1307,7 @@ def _vkd3d_cache_dir(prefix):
     import hashlib
     try:
         real = os.path.realpath(prefix)
-        tag = "%s-%s" % (_prefix_slug(real), hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
+        tag = "%s-%s" % (_prefix_name_slug(real), hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
         d = os.path.join(CACHE_HOME, VKD3D_CACHE_SUBDIR, tag)
         os.makedirs(d, exist_ok=True)
         return d
@@ -4192,6 +4193,8 @@ def _cep_manifests(prefix, x64=True):
         except OSError:
             continue
         for name in entries:
+            if name.startswith(".neutron-"):            # a copy `plugins install` was unpacking or replacing
+                continue
             man = os.path.join(root, name, "CSXS", "manifest.xml")
             if os.path.isfile(man):
                 out.append((name, man))
@@ -8901,6 +8904,15 @@ def cmd_prefix_provision(args):
     reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", _gfx)
     steps.append({"step": "graphics", "ok": True, "driver": _gfx})
 
+    # What a killed `programs dotnet` left: Windows XP or 7 as the prefix's version, and no Wine Mono. Before Mud Hut's
+    # `--microsoft-only` ends, too: Adobe's installer runs next, and needs Windows 10.
+    try:
+        undone = finish_interrupted_dotnet(wine, prefix)
+        if undone:
+            steps.append({"step": "dotnet_interrupted", "ok": True, "put_back": undone})
+    except Exception as e:
+        steps.append({"step": "dotnet_interrupted", "ok": False, "error": str(e)})
+
     # Microsoft's components BEFORE our DLLs: the ucrtbase shim forwards to ucrtbase_orig.dll.
     event(args, event="progress", stage="microsoft", pct=40,
           msg="installing Microsoft's VC++ runtimes, UCRT, d3dcompiler, GDI+ and core fonts")
@@ -11276,6 +11288,14 @@ def cmd_launch(args):
     project = args.project or getattr(args, "project_file", None)
     project = _project_arg(project)
 
+    # A `programs dotnet` that was killed left the prefix as Windows XP or 7 and without Wine Mono. Best-effort; never
+    # blocks.
+    try:
+        if finish_interrupted_dotnet(wine, prefix):
+            log("an interrupted `programs dotnet` was undone: Windows version and Wine Mono put back")
+    except Exception as e:
+        log("an interrupted `programs dotnet` could not be undone (%s)" % e)
+
     # The display fix (DS.DisableDirectXDisplay) for Premiere, After Effects and Media Encoder,
     # applied before every launch exactly as Collider does. Best-effort; never blocks.
     _display_fix_before_launch(prefix)
@@ -12241,6 +12261,30 @@ def retire_superseded_entries(apps_dir, app_ids, prefix):
 
 
 
+def _prefix_name_slug(prefix):
+    """The prefix's folder name in lowercase letters, digits and dashes; "prefix" when nothing of it is left (a name in
+    Chinese or Cyrillic). Two prefixes can share it: _prefix_slug is the id."""
+    base = os.path.basename(os.path.normpath(prefix or "")) or "prefix"
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", base).strip("-").lower()
+    return slug or "prefix"
+
+
+def _prefix_moved_away(path):
+    """True when a prefix a menu entry names is gone from a place that is there: moved or deleted. False for one that may
+    be on a drive that is not mounted (its parent folder missing, or an empty folder outside the home folder)."""
+    if os.path.isdir(os.path.join(path, "drive_c")):
+        return False
+    parent = os.path.dirname(os.path.realpath(path))
+    try:
+        return bool(os.listdir(parent)) or _in_home(parent)
+    except OSError:
+        return False
+
+
+def _in_home(path):
+    return (os.path.realpath(path) + "/").startswith(os.path.realpath(HOME).rstrip("/") + "/")
+
+
 def _prefix_slug(prefix):
     """A stable, filename-safe id for a prefix, for desktop-entry naming.
 
@@ -12250,10 +12294,37 @@ def _prefix_slug(prefix):
     2025 entry from the dock and the app menu, with no error anywhere. Side-by-side
     versions are a supported layout -- Collider even defaults new prefixes to a
     sibling directory -- so the launcher identity has to say WHICH prefix it opens.
+
+    The folder name alone does not say it either: ~/Neutron-Prefixes/Adobe and /mnt/ssd/Adobe are both `adobe`, and two
+    names in Chinese both `prefix`. So a name whose menu entries open ANOTHER prefix is taken, and this prefix's id gets
+    a short hash of its real path (`adobe_1a2b3c4d`). The first prefix of a name keeps it, so its entries, dock pins and
+    logs stay as they are; a prefix whose entries have the hash keeps that. The underscore is on purpose: no name has
+    one, so no log or entry of `adobe` can be taken for one of `adobe_1a2b3c4d`. Everything that needs the id (entries,
+    icons, app ids, links, logs) asks here.
     """
-    base = os.path.basename(os.path.normpath(prefix or "")) or "prefix"
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", base).strip("-").lower()
-    return slug or "prefix"
+    import hashlib
+    slug = _prefix_name_slug(prefix)
+    if not prefix:
+        return slug
+    real = os.path.realpath(prefix)
+    hashed = "%s_%s" % (slug, hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
+    if glob.glob(os.path.join(glob.escape(APPS_DIR), "neutron-*-%s.desktop" % hashed)):
+        return hashed
+    for entry in glob.glob(os.path.join(glob.escape(APPS_DIR), "neutron-*-%s.desktop" % slug)):
+        for p in _exec_prefixes(entry):
+            # `neutron-photoshop-my-adobe` ends in "-adobe" too, and is my-adobe's.
+            if _prefix_name_slug(p) == slug and os.path.realpath(p) != real and not _prefix_moved_away(p):
+                return hashed
+    return slug
+
+
+def _prefix_label(prefix):
+    """What tells a prefix's menu entries from another prefix's: its folder name, with the folder it is in when another
+    prefix has that name."""
+    p = os.path.normpath(prefix)
+    name = os.path.basename(p)
+    return os.path.join(os.path.basename(os.path.dirname(p)), name) if "_" in _prefix_slug(prefix) else name
+
 
 def repair_mime_defaults(apps_dir, written):
     """Point each Adobe type at our entry -- but ONLY where nothing live already claims it.
@@ -12261,7 +12332,10 @@ def repair_mime_defaults(apps_dir, written):
     The rule matters. A user who set their own handler for .psd keeps it; what gets repaired is
     the DANGLING case, where `mimeapps.list` names a .desktop file that no longer exists (which
     is exactly what removing the mudhut generation leaves behind, and what the build tester had
-    to fix by hand on 2026-08-25).
+    to fix by hand on 2026-08-25). Dangling is only ever said of an entry of ours (`neutron-*`,
+    `mudhut-*`), whose folder is known. Any other name is the user's choice even when its file is
+    not found here: a Flatpak's, a Snap's and /usr/local's entries are in other folders, and a
+    desktop passes over a default whose app is gone.
     """
     path = os.path.join(CONFIG_HOME, "mimeapps.list")
     want = {}
@@ -12289,6 +12363,8 @@ def repair_mime_defaults(apps_dir, written):
             name = name.strip()
             if not name:
                 continue
+            if not name.startswith(("neutron-", "mudhut-")):
+                return True
             for root in (apps_dir, "/usr/share/applications", APPS_DIR):
                 if os.path.isfile(os.path.join(root, name)):
                     return True
@@ -12526,7 +12602,7 @@ def register_app_desktop_entries(prefix):
                     log("desktop entry: retiring legacy %s failed: %s" % (legacy, e))
             else:
                 siblings.append(legacy)
-        disp_name = ("%s (%s)" % (p["name"], os.path.basename(os.path.normpath(prefix)))
+        disp_name = ("%s (%s)" % (p["name"], _prefix_label(prefix))
                      if siblings else p["name"])
         # The file types this app OWNS, and therefore `%f`. Without both, a double-clicked .psd
         # opens Photoshop and then ignores the file -- reported from the build tester's machine
@@ -12608,10 +12684,12 @@ def _remove_gone_app_entries(prefix, apps_dir, icon_dir, written):
     file-type defaults naming them. Returns [{app, file}]."""
     if not prefix or os.environ.get("NEUTRON_APP_ENTRY_CLEANUP") == "0":
         return []
-    slug, want, live = _prefix_slug(prefix), os.path.realpath(prefix), {w["file"] for w in written}
+    want, live = os.path.realpath(prefix), {w["file"] for w in written}
     stamp_dir = os.path.join(NEUTRON_DATA_DIR, "icon-stamps")
     out = []
-    for app_id in APP_PROFILES:
+    # Its name's entries too when its id has the hash: from before Neutron told two prefixes of one name apart.
+    slugs = sorted({_prefix_slug(prefix), _prefix_name_slug(prefix)})
+    for app_id, slug in ((a, s) for a in APP_PROFILES for s in slugs):
         name = "neutron-%s-%s.desktop" % (app_id, slug)
         entry = os.path.join(apps_dir, name)
         if name in live or not os.path.isfile(entry):
@@ -14405,29 +14483,82 @@ def _plugin_kind(path):
     return (suffix, None, None)
 
 
+def _place_named(folder, name):
+    """Where `name` is, or goes, in `folder`: names that differ only in case are one name, as on Windows. (Linux would
+    keep `effect.aex` beside an older `Effect.aex`, and the app would find the plugin twice.)"""
+    at = os.path.join(folder, name)
+    if not os.path.lexists(at) and os.path.isdir(folder):
+        at = os.path.join(folder, next((n for n in sorted(os.listdir(folder)) if n.lower() == name.lower()), name))
+    return at
+
+
+def _merge_conflict(src, dst):
+    """The first path under `dst` that a merge of the folder `src` cannot keep: a file where `src` has a folder, or a
+    folder where it has a file. None when there is none."""
+    if not os.path.isdir(dst):
+        return dst if os.path.lexists(dst) else None
+    for e in os.scandir(src):
+        at = _place_named(dst, e.name)
+        if e.is_dir(follow_symlinks=False):
+            hit = _merge_conflict(e.path, at)
+            if hit:
+                return hit
+        elif os.path.isdir(at) and not os.path.islink(at):
+            return at
+    return None
+
+
+def _merge_folder(src, dst):
+    """Move everything in the folder `src` into the folder `dst`, each file by RENAME; what only `dst` has stays.
+    Returns True when a file of `dst` was replaced."""
+    replaced = False
+    for e in list(os.scandir(src)):
+        at = _place_named(dst, e.name)
+        if e.is_dir(follow_symlinks=False) and os.path.isdir(at):
+            replaced = _merge_folder(e.path, at) or replaced
+        else:
+            replaced = os.path.lexists(at) or replaced
+            os.replace(e.path, at)
+    return replaced
+
+
 def _copy_into(src, dest_dir):
     """Copy a file or folder into dest_dir, replacing what is there by RENAME, so an app that has the
-    old plugin loaded keeps its own copy (the old inode) and never reads a half-written one."""
+    old plugin loaded keeps its own copy (the old inode) and never reads a half-written one. Returns
+    (where it is, whether something was replaced, whether it was added to a folder already there).
+
+    A folder that is already there is added to, as Windows' Explorer does when a folder is copied over
+    one of the same name: a vendor's folder also holds its other plugins, licenses and presets, and an
+    app's own Plug-ins folder has Adobe's folders in it. Only a .vst3 folder, which is one plugin, is
+    replaced whole. Everything is copied beside the folder first, so a full disk changes nothing."""
     os.makedirs(dest_dir, exist_ok=True)
     name = os.path.basename(src.rstrip("/"))
-    final = os.path.join(dest_dir, name)
+    final = _place_named(dest_dir, name)
     tmp = os.path.join(dest_dir, ".neutron-new-" + name)
-    if os.path.isdir(src):
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(src, tmp, symlinks=True)
-        old = os.path.join(dest_dir, ".neutron-old-" + name)
-        replaced = os.path.lexists(final)
-        if replaced:
-            shutil.rmtree(old, ignore_errors=True)
-            os.rename(final, old)
-        os.rename(tmp, final)
-        if replaced:
-            shutil.rmtree(old, ignore_errors=True)
-    else:
-        replaced = os.path.lexists(final)
-        shutil.copy2(src, tmp)
-        os.replace(tmp, final)
-    return final, replaced
+    merged, vst3 = False, name.lower().endswith(".vst3")
+    try:
+        if os.path.isdir(src):
+            _remove_path(tmp)
+            shutil.copytree(src, tmp, symlinks=True)
+            replaced = os.path.lexists(final)
+            if replaced and not vst3:
+                clash = _merge_conflict(tmp, final)
+                if clash:
+                    raise OSError("%s is already there and is not the same kind of item (a file and a folder with one "
+                                  "name), so nothing was changed" % clash)
+                merged, replaced = True, _merge_folder(tmp, final)
+            else:
+                _swap_in(tmp, final, [final] if replaced else [])
+        else:
+            replaced = os.path.lexists(final)
+            shutil.copy2(src, tmp)
+            if vst3 and os.path.isdir(final):               # a VST3 is one file or a folder, by its vendor's choice
+                _swap_in(tmp, final, [final])
+            else:
+                os.replace(tmp, final)
+    finally:
+        _remove_path(tmp)
+    return final, replaced, merged
 
 
 def _zxp_bundle_id(zf):
@@ -14441,6 +14572,62 @@ def _zxp_bundle_id(zf):
     name = re.search(r'ExtensionBundleName\s*=\s*"([^"]+)"', text)
     return (bid.group(1) if bid else None, ver.group(1) if ver else None,
             name.group(1) if name else None)
+
+
+def _install_package(install, prefix, path):
+    """Run _install_zxp or _install_ccx (`install`) on one package: a file that is damaged inside, or a full disk, is
+    that package's result, not the end of the command."""
+    import lzma
+    import zipfile
+    import zlib
+    try:
+        return install(prefix, path)
+    except OSError as e:
+        return {"ok": False, "reason": "could not unpack the package (%s), so nothing was changed" % e}
+    except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, RuntimeError, ValueError) as e:
+        # RuntimeError: an entry marked as encrypted, or (NotImplementedError) packed in a way zipfile does not know.
+        return {"ok": False, "reason": "the package is damaged (%s), so nothing was changed. Download it again." % e}
+
+
+def _unpack_package(zf, tmp):
+    """Unpack the open package into the folder `tmp`, or leave no folder and raise."""
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        zf.extractall(tmp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _remove_path(path):
+    """Remove a file, a link or a whole folder, if it is there; best-effort."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    elif os.path.lexists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _swap_in(tmp, final, olds):
+    """Put `tmp`, a new copy made beside `final`, in place as `final` and take `olds` away, all by rename. When that
+    fails, `olds` are back where they were, `tmp` is gone, and it raises."""
+    moved = []
+    try:
+        for old in olds:
+            gone = os.path.join(os.path.dirname(old), ".neutron-old-" + os.path.basename(old))
+            _remove_path(gone)
+            os.rename(old, gone)
+            moved.append((old, gone))
+        os.rename(tmp, final)
+    except BaseException:
+        for old, gone in moved:
+            os.rename(gone, old)
+        _remove_path(tmp)
+        raise
+    for _old, gone in moved:
+        _remove_path(gone)
 
 
 def _install_zxp(prefix, path):
@@ -14461,8 +14648,7 @@ def _install_zxp(prefix, path):
         dest_root = plugin_dir(prefix, "cep")
         os.makedirs(dest_root, exist_ok=True)
         tmp = os.path.join(dest_root, ".neutron-new-" + bid)
-        shutil.rmtree(tmp, ignore_errors=True)
-        zf.extractall(tmp)
+        _unpack_package(zf, tmp)
     # Checked BEFORE it replaces anything: a damaged package must leave an installed version alone.
     st = cep_signature_status(tmp)
     final = os.path.join(dest_root, bid)
@@ -14473,14 +14659,7 @@ def _install_zxp(prefix, path):
                 "reason": "the package is damaged (%d of its signed files missing, %d changed), so nothing "
                           "was changed. Download it again." % (len(st[0]), len(st[1]))}
     out["replaced"] = os.path.lexists(final)
-    if out["replaced"]:
-        old = os.path.join(dest_root, ".neutron-old-" + bid)
-        shutil.rmtree(old, ignore_errors=True)
-        os.rename(final, old)
-        os.rename(tmp, final)
-        shutil.rmtree(old, ignore_errors=True)
-    else:
-        os.rename(tmp, final)
+    _swap_in(tmp, final, [final] if out["replaced"] else [])
     if st is None:
         out["signature"] = "unsigned"
         out["note"] = ("This extension is not signed, so the Adobe apps refuse to load it unless "
@@ -14580,20 +14759,14 @@ def _install_ccx(prefix, path):
         os.makedirs(dest_root, exist_ok=True)
         folder = "%s_%s" % (pid, ver)
         tmp = os.path.join(dest_root, ".neutron-new-" + folder)
-        shutil.rmtree(tmp, ignore_errors=True)
-        zf.extractall(tmp)
+        _unpack_package(zf, tmp)
     final = os.path.join(dest_root, folder)
     # Two versions side by side would both load: the new one replaces every other version, by rename, so an app
     # that has the old one open keeps its files.
-    replaced = False
-    for old in sorted(glob.glob(os.path.join(glob.escape(dest_root), glob.escape(pid) + "_*"))):
-        if _uxp_manifest(old) and _uxp_manifest(old).get("id") == pid:
-            gone = os.path.join(dest_root, ".neutron-old-" + os.path.basename(old))
-            shutil.rmtree(gone, ignore_errors=True)
-            os.rename(old, gone)
-            shutil.rmtree(gone, ignore_errors=True)
-            replaced = True
-    os.rename(tmp, final)
+    olds = [old for old in sorted(glob.glob(os.path.join(glob.escape(dest_root), glob.escape(pid) + "_*")))
+            if old == final or (_uxp_manifest(old) or {}).get("id") == pid]
+    replaced = bool(olds)
+    _swap_in(tmp, final, olds)
     out = {"ok": True, "to": final, "id": pid, "version": ver, "name": m.get("name"), "apps": installed,
            "replaced": replaced,
            "note": "Restart %s; the plugin is in the Plugins menu." % " and ".join(
@@ -14847,7 +15020,7 @@ def cmd_plugins_install(args):
                          suffix or "no extension",
                          " ".join(sorted(PLUGIN_TYPES))))
         elif kind == "uxp":
-            r.update(_install_ccx(prefix, path))
+            r.update(_install_package(_install_ccx, prefix, path))
         elif kind == "run":
             running = _running_app_ids(prefix)
             if running:
@@ -14880,7 +15053,7 @@ def cmd_plugins_install(args):
                             "`neutron programs install`, so run that with this installer."
                             % " and ".join(r["programs"]))
         elif kind == "cep":
-            r.update(_install_zxp(prefix, path))
+            r.update(_install_package(_install_zxp, prefix, path))
         else:
             if kind == "script":
                 if args.app not in ("aftereffects", "photoshop", "illustrator"):
@@ -14897,8 +15070,8 @@ def cmd_plugins_install(args):
                 r.update(ok=False, reason="%s is not installed in this prefix" % need)
             else:
                 try:
-                    final, replaced = _copy_into(path, dest)
-                    r.update(ok=True, to=final, replaced=replaced)
+                    final, replaced, merged = _copy_into(path, dest)
+                    r.update(ok=True, to=final, replaced=replaced, **({"merged": True} if merged else {}))
                     if kind == "vst3":
                         r["note"] = VST_SCAN_NOTE
                 except OSError as e:
@@ -14918,6 +15091,7 @@ def cmd_plugins_install(args):
                 print("[neutron] %s %s (%s)%s%s." % (
                     "Installed" if r.get("confirmed", True) else "Not confirmed:", name, r["type"],
                     (" into " + where) if where else "",
+                    ", added to the folder already there" if r.get("merged") else
                     ", replacing the one there" if r.get("replaced") else ""))
                 if r.get("note"):
                     print("[neutron] " + r["note"])
@@ -15748,16 +15922,35 @@ def _programs_from_shortcuts(prefix, paths, taken=(), skipped=None):
     return out
 
 
+def _merge_program_records(progs):
+    """`progs` with one record per shortcut: a shortcut is one program, and an update that moved its exe to a new folder
+    used to add a second record for it (and a third, ...). The first record's id stays, so its menu entry and dock pin
+    do; the rest is the newest record's."""
+    out, at = [], {}
+    for p in progs:
+        sc = (p.get("shortcut") or "").lower()
+        if sc and sc in at:
+            first = out[at[sc]]
+            out[at[sc]] = {**({"origin": first["origin"]} if first.get("origin") else {}), **p, "id": first["id"]}
+            continue
+        if sc:
+            at[sc] = len(out)
+        out.append(p)
+    return out
+
+
 def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None, origin=None):
     """Record the programs these shortcuts start (_programs_from_shortcuts) in neutron-programs.json and return them.
-    A reinstall or an update keeps the program's id, so its menu entry and dock pin stay. adobe=False leaves out
+    A reinstall or an update keeps the program's id, so its menu entry and dock pin stay: a program found is the one
+    recorded from the same shortcut (an update may move its exe to a folder named after the new version), else the one
+    with its exe and arguments, as recorded or as its shortcut says now. adobe=False leaves out
     shortcuts to Adobe's own folders (an Adobe app is an app, with its own menu entry, never a program) and to the
     programs an Adobe app brought along (adobe_bundled_dirs). `origin` goes in each record found (`programs install`
     marks its own: hide_adobe_bundled_programs leaves those).
     new_only=True records only programs that have no record yet and leaves every record as it is: a shortcut already
     recorded, an exe and arguments already recorded (as recorded, or as its shortcut says now), and a desktop shortcut
     to an exe a record starts are that program. `skipped`: as for _programs_from_shortcuts."""
-    progs = _load_programs(prefix)
+    progs = _merge_program_records(_load_programs(prefix))
     if new_only:
         have_sc = {(p.get("shortcut") or "").lower() for p in progs}
         shortcuts = [s for s in shortcuts if (_win_path(prefix, s) or "").lower() not in have_sc]
@@ -15793,12 +15986,24 @@ def _record_programs(prefix, shortcuts, adobe=True, new_only=False, skipped=None
         exes = {k[0] for k in keys}
         found = [f for f in found if (f["exe"].lower(), f["args"]) not in keys
                  and ("\\start menu\\" in f["shortcut"].lower() or f["exe"].lower() not in exes)]
-    for f in found:
-        i = by_key.get((f["exe"].lower(), f["args"]))
+    by_shortcut = {(p.get("shortcut") or "").lower(): i for i, p in enumerate(progs) if p.get("shortcut")}
+    by_now = {}
+    for i, p in enumerate(progs):
+        now = _program_now(prefix, p)
+        by_now.setdefault((now["exe"].lower(), now.get("args", "")), i)
+    used = set()
+    # The shortcuts first: another program found may have the exe a record had before its shortcut moved on.
+    for f in sorted(found, key=lambda f: f["shortcut"].lower() not in by_shortcut):
+        key = (f["exe"].lower(), f["args"])
+        i = next((i for i in (by_shortcut.get(f["shortcut"].lower()), by_key.get(key), by_now.get(key))
+                  if i is not None and i not in used), None)
         if i is None:
             progs.append(f)
         else:
+            used.add(i)
             f["id"] = progs[i]["id"]
+            if progs[i].get("origin"):
+                f.setdefault("origin", progs[i]["origin"])
             progs[i] = f
     if found or (forget_left is not None and len(forget_left) != len(forgotten)):
         _save_programs(prefix, progs, forget_left)
@@ -16039,7 +16244,8 @@ def _record_start_menu_programs_everywhere():
         hidden += [(pfx, h) for h in gone]
         new, missing = record_start_menu_programs(pfx)
         added += [(pfx, f, None) for f in new] + [(pfx, None, m) for m in missing]
-        if new or gone:
+        recorded = _load_programs(pfx)
+        if new or gone or len(_merge_program_records(recorded)) != len(recorded):
             for e in register_program_desktop_entries(pfx, pin):
                 entries[(pfx, e["program"])] = e["file"]
     step = _programs_added_step(added, entries, hidden)
@@ -16538,6 +16744,13 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
     default handler where no live one is. Returns (schemes, changed)."""
     schemes = _prefix_link_entry_schemes_wanted(prefix, classes, taken)
     path = _link_entry_path(prefix)
+    # Its entry from before its id got the hash (_prefix_slug).
+    old = os.path.join(APPS_DIR, _LINK_ENTRY % _prefix_name_slug(prefix))
+    if old != path and os.path.realpath(prefix) in (os.path.realpath(p) for p in _exec_prefixes(old)):
+        try:
+            os.remove(old)
+        except OSError as e:
+            log("link entry: removing %s failed: %s" % (old, e))
     if not schemes:
         if os.path.isfile(path):
             try:
@@ -16557,7 +16770,7 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
             "NoDisplay=true\n"
             "MimeType=%s\n"
             "StartupNotify=false\n"
-            % (os.path.basename(os.path.normpath(prefix)),
+            % (_prefix_label(prefix),
                desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)),
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % (pinned_version or _menu_runtime_version())),
                desktop_exec_arg(prefix), COLLIDER_ICON, "".join(m + ";" for m in mimes)))
@@ -16595,7 +16808,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
     recorded = _load_programs(prefix)
     keep, written, changed = [], [], False
     classes, schemes_taken = _reg_classes(prefix), set()
-    for prog in recorded:
+    for prog in _merge_program_records(recorded):
         now = _program_now(prefix, prog)
         if not now["path"]:
             continue
@@ -16628,7 +16841,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
         # Another prefix has this program too: name both apart, as the apps' entries do.
         siblings = [f for f in glob.glob(os.path.join(APPS_DIR, "neutron-program-%s-*.desktop" % prog["id"]))
                     if os.path.basename(f) != entry_file]
-        disp_name = ("%s (%s)" % (prog["name"], os.path.basename(os.path.normpath(prefix)))
+        disp_name = ("%s (%s)" % (prog["name"], _prefix_label(prefix))
                      if siblings else prog["name"])
         body = ("[Desktop Entry]\n"
                 "Type=Application\n"
@@ -16663,11 +16876,6 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                             "mime": mimes})
         except OSError as e:
             log("desktop entry: %s failed: %s" % (prog["name"], e))
-    # The default handler of each URL scheme, where no live entry is the default already (a user's own choice, or the
-    # same program in another prefix, stays). The rule of the apps' file types: repair_mime_defaults.
-    if any(w["mime"] for w in written):
-        repair_mime_defaults(APPS_DIR, [{"app": "program-" + w["program"], "file": w["file"], "mime": w["mime"]}
-                                        for w in written if w["mime"]])
     # Entries for this prefix's programs that are no longer recorded (uninstalled) are ours to remove.
     want = os.path.realpath(prefix)
     live = {w["file"] for w in written}
@@ -16683,6 +16891,13 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
             log("desktop entry: removing %s failed: %s" % (entry, e))
     if gone_entries:
         _drop_mime_defaults(gone_entries)
+    # The default handler of each URL scheme, where no live entry is the default already (a user's own choice, or the
+    # same program in another prefix, stays). The rule of the apps' file types: repair_mime_defaults.
+    # After the entries that go: a scheme whose default was one of them (a program under its old entry name) gets the
+    # new entry.
+    if any(w["mime"] for w in written):
+        repair_mime_defaults(APPS_DIR, [{"app": "program-" + w["program"], "file": w["file"], "mime": w["mime"]}
+                                        for w in written if w["mime"]])
     if len(keep) != len(recorded):
         _save_programs(prefix, keep)
     # Every other scheme registered in the prefix: its link entry (_LINK_ENTRY).
@@ -16787,8 +17002,14 @@ def _program_entry_schemes(prefix, prog_id):
 
 def _program_entry_pin(prefix, prog_id):
     """The runtime a program's menu entry pins (NEUTRON_WINE_VERSION in its Exec line), or None."""
+    path = _program_entry_path(prefix, prog_id)
+    if not os.path.isfile(path):
+        # Its entry from before the prefix's id got the hash (_prefix_slug), if it is this prefix's.
+        old = os.path.join(APPS_DIR, "neutron-program-%s-%s.desktop" % (prog_id, _prefix_name_slug(prefix)))
+        if os.path.realpath(prefix) in (os.path.realpath(p) for p in _exec_prefixes(old)):
+            path = old
     try:
-        with open(_program_entry_path(prefix, prog_id)) as f:
+        with open(path) as f:
             m = re.search(r"NEUTRON_WINE_VERSION=([^\s'\"]+)", f.read())
     except OSError:
         return None
@@ -16903,6 +17124,14 @@ def _start_program_scheme_watch(prefix, prog_id, pid):
         null = os.open(os.devnull, os.O_RDWR)
         for i in (0, 1, 2):
             os.dup2(null, i)
+        # Nothing else the launch had open. `launch --console` holds the reading end of the program's output pipe: kept
+        # here, it stays open with nobody reading after Ctrl+C, and the program hangs at its next write into a full pipe.
+        for n in [int(n) for n in os.listdir("/proc/self/fd")]:
+            if n > 2 and n != fd:
+                try:
+                    os.close(n)
+                except OSError:                             # the listing's own, closed by now
+                    pass
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         watch_program_schemes(prefix, prog_id, pid)
     except BaseException:
@@ -17031,16 +17260,44 @@ def _fetch_dotnet(as_json=True):
     return None
 
 
+# In the environment of a command _wine_run starts, and so of every program that one starts.
+WINE_RUN_MARK = "NEUTRON_WINE_RUN"
+
+
+def _stop_wine_run(prefix, mark):
+    """End what a _wine_run command left running. Only the command itself ends with subprocess.run: Microsoft's .NET
+    packages unpack and start a Setup.exe of their own, which would go on installing while Wine Mono is put back. By the
+    mark, so an app the user opened meanwhile, and Wine's own processes, stay."""
+    want = ("%s=%s" % (WINE_RUN_MARK, mark)).encode()
+    for _ in range(20):                                     # one may start another while the list is read
+        left = [pid for pid, _comm, is_app in _prefix_procs(prefix)
+                if is_app and want in _proc_read(pid, "environ").split(b"\0")]
+        if not left:
+            return
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.1)
+
+
 def _wine_run(wine, prefix, argv, timeout=120, overrides=None):
-    """Run one wine command in the prefix, output discarded. Returns its exit code, or None when it timed out."""
-    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    """Run one wine command in the prefix, output discarded. Returns its exit code, or None when it timed out. Cut
+    short (by the timeout, Ctrl+C, a closed terminal), it takes the programs it started with it (_stop_wine_run)."""
+    mark = "%d-%d" % (os.getpid(), time.monotonic_ns())
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all", WINE_RUN_MARK: mark}
     env.setdefault("DISPLAY", ":0")
     env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d" + (";" + overrides if overrides else "")
     try:
         return subprocess.run([wine, *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=timeout, cwd=os.path.join(prefix, "drive_c", "windows", "temp")).returncode
     except subprocess.TimeoutExpired:
+        _stop_wine_run(prefix, mark)
         return None
+    except BaseException:
+        _stop_wine_run(prefix, mark)
+        raise
 
 
 def _wine_mono_entries(wine, prefix):
@@ -17081,14 +17338,39 @@ def _remove_wine_mono(wine, prefix):
 
 def _restore_wine_mono(wine, prefix):
     """Undo _remove_wine_mono after a .NET install that did not finish: Wine's own mscoree back where Microsoft's is
-    missing, then Wine Mono, as provision installs it."""
+    missing, the registry values that ask for Microsoft's out again (`mscoree=native` keeps Wine's, and with it Wine
+    Mono, from loading), then Wine Mono, as provision installs it. Returns install_mono_gecko's answer for Mono."""
     rt = os.path.dirname(os.path.dirname(os.path.realpath(wine)))
+    wines = False
     for scope, pedir in (("system32", "x86_64-windows"), ("syswow64", "i386-windows")):
         dst = os.path.join(prefix, "drive_c", "windows", scope, "mscoree.dll")
         src = os.path.join(rt, "lib", "wine", pedir, "mscoree.dll")
         if not os.path.isfile(dst) and os.path.isfile(src):
             shutil.copyfile(src, dst)
-    return install_mono_gecko(wine, prefix).get("mono")
+        wines = wines or _is_wine_builtin(dst)
+    if wines:
+        reg_import(wine, prefix, {key: dict.fromkeys(values) for key, values in DOTNET_REG.items()}, tag="neutron-dotnet")
+    # install_mono_gecko looks for Mono in system.reg, which may still list the one taken out a moment ago.
+    registry_to_disk(wine, prefix)
+    mono = install_mono_gecko(wine, prefix).get("mono")
+    if wines and not _mono_is_back(mono):
+        # Mono's own installer writes these; without it they claim a .NET Framework that is not there.
+        reg_import(wine, prefix, {"HKEY_LOCAL_MACHINE\\" + DOTNET_NDP_KEY: {"Install": None, "Version": None}},
+                   tag="neutron-dotnet")
+    return mono
+
+
+def _mono_back_text(prefix, mono):
+    """What to tell the user about Wine Mono after a .NET install that did not finish."""
+    if _mono_is_back(mono):
+        return "Wine Mono is back in the prefix"
+    return ("Wine Mono could not be put back, so .NET programs do not run in this prefix. `neutron prefix provision %s` "
+            "puts it back." % _sh(prefix))
+
+
+def _mono_is_back(mono):
+    """Whether _restore_wine_mono's answer says Wine Mono is in the prefix again."""
+    return (mono or {}).get("status") in ("installed", "present")
 
 
 def _cab_read_stored(path, members):
@@ -17214,9 +17496,118 @@ def add_dotnet48_winrt(wine, prefix, args):
         shutil.rmtree(unpacked, ignore_errors=True)
 
 
+# The .NET install takes minutes, and in between the prefix has no Wine Mono and says it is Windows XP or 7. A run that is
+# cut short puts both back; one that is killed (a power cut, a closed session) cannot. So the prefix's own Windows version
+# is written to this file first ({"windows_version": "win10" or null for Wine's default}), and while the file is there
+# the next `programs dotnet`, provision or launch puts things back (finish_interrupted_dotnet). The running install holds a
+# lock on it.
+DOTNET_PENDING = "neutron-dotnet-pending.json"
+# A disk with less than this cannot take the two installers (120 MB), what they unpack and the framework itself.
+DOTNET_FREE_SPACE = 1 << 30
+
+
+def _wine_windows_version(prefix):
+    """The Windows version set for the whole prefix (HKCU\\Software\\Wine "Version"), None for Wine's default."""
+    try:
+        with open(os.path.join(prefix, "user.reg"), encoding="utf-8", errors="replace") as f:
+            inside = False
+            for line in f:
+                if line.startswith("["):
+                    inside = line.startswith("[Software\\\\Wine]")
+                elif inside and line.startswith('"Version"='):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def _set_wine_windows_version(wine, prefix, version):
+    return reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": version}}, tag="neutron-dotnet")
+
+
+def _open_dotnet_pending(prefix, create=False):
+    """(the DOTNET_PENDING file, locked, and what is in it); (None, None) when there is none or a running install has
+    it."""
+    import fcntl
+    path = os.path.join(prefix, DOTNET_PENDING)
+    try:
+        f = os.fdopen(os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), 0o644), "r+")
+    except FileNotFoundError:
+        return None, None
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise
+        except OSError:                         # a file system without locks (some network folders): go on without
+            pass
+        if not os.path.exists(path) or not os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+            raise OSError("another run just finished")
+    except OSError:
+        f.close()
+        return None, None
+    try:
+        d = json.load(f)
+    except ValueError:                          # empty: just made, or cut off before anything was changed
+        d = {}
+    return f, d if isinstance(d, dict) else {}
+
+
+def _close_dotnet_pending(prefix, f, done):
+    """Let go of the file; `done`: everything it stands for is back, so it goes."""
+    if done:
+        os.remove(os.path.join(prefix, DOTNET_PENDING))
+    f.close()
+
+
+def finish_interrupted_dotnet(wine, prefix):
+    """Put back what a `programs dotnet` that was killed left behind: the prefix's Windows version, and Wine Mono unless
+    the framework got in. Returns {"windows_version", "mono"}, or None when there is nothing to do."""
+    f, d = _open_dotnet_pending(prefix)
+    if not f:
+        return None
+    done = False
+    try:
+        out = None
+        if "windows_version" in d:
+            back = _set_wine_windows_version(wine, prefix, d["windows_version"])
+            out = {"windows_version": d["windows_version"],
+                   "mono": None if dotnet48_installed(prefix) else _restore_wine_mono(wine, prefix)}
+            done = bool(back)
+        else:
+            done = True
+        return out
+    finally:
+        _close_dotnet_pending(prefix, f, done)
+
+
+@contextlib.contextmanager
+def _signals_as_exit():
+    """SIGTERM and SIGHUP (the terminal closed, the session ending) as SystemExit inside the block, once, so that what it
+    changed is put back."""
+    saved = {}
+
+    def stop(num, _frame):
+        for s in saved:
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(128 + num)
+    try:
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(s) != signal.SIG_IGN:           # nohup stays nohup
+                saved[s] = signal.signal(s, stop)
+    except ValueError:                                          # not the main thread
+        pass
+    try:
+        yield
+    finally:
+        for s, was in saved.items():
+            signal.signal(s, was)
+
+
 def install_dotnet48(wine, prefix, args):
     """Add Microsoft's .NET Framework 4.8 to a prefix (see DOTNET_DOWNLOADS). Idempotent. Returns a result dict."""
     if dotnet48_installed(prefix):
+        finish_interrupted_dotnet(wine, prefix)
         # A prefix that got .NET 4.8 before Neutron added its Windows 10 parts gets them now (re-running the command).
         winrt = add_dotnet48_winrt(wine, prefix, args)
         out = {"ok": winrt["ok"], "status": "present" if winrt["status"] == "present" else
@@ -17229,34 +17620,85 @@ def install_dotnet48(wine, prefix, args):
     why = _fetch_dotnet(args.json)
     if why:
         return {"ok": False, "status": "download-failed", "reason": why}
+    free = shutil.disk_usage(prefix).free
+    if free < DOTNET_FREE_SPACE:
+        return {"ok": False, "status": "failed", "reason": "there is not enough free disk space for .NET Framework 4.8: "
+                "it needs about %.0f GB and %.1f GB is free. Nothing was changed."
+                % (DOTNET_FREE_SPACE / (1 << 30), free / (1 << 30))}
+    pending, left = _open_dotnet_pending(prefix, create=True)
+    if not pending:
+        return {"ok": False, "status": "failed", "reason": ".NET Framework is already being added to this prefix. Wait "
+                                                           "for that to finish."}
+    done = False
+    try:
+        # What an interrupted run wrote down is the prefix's own version; the registry may still say Windows XP or 7.
+        version = left["windows_version"] if "windows_version" in left else _wine_windows_version(prefix)
+        pending.seek(0)
+        json.dump({"windows_version": version}, pending)
+        pending.truncate()
+        pending.flush()
+        os.fsync(pending.fileno())
+        with _signals_as_exit():
+            try:
+                out = _replace_mono_with_dotnet48(wine, prefix, args, version)
+            except BaseException:
+                # Ctrl+C, a closed terminal, a full disk: the prefix is not left without either .NET, or as Windows XP.
+                done = _undo_cut_short_dotnet(wine, prefix, version)
+                raise
+        done = out.pop("_version_back", True)
+        return out
+    finally:
+        _close_dotnet_pending(prefix, pending, done)
+
+
+def _undo_cut_short_dotnet(wine, prefix, version):
+    """The Windows version and Wine Mono back after a .NET install that was cut short, each whether or not the other
+    works. True when both are; else DOTNET_PENDING stays, and the next launch or provision tries again (a session that is
+    ending may have no display left for Mono's installer)."""
+    back, mono, why = False, None, None
+    try:
+        back = _set_wine_windows_version(wine, prefix, version)
+    except Exception as e:
+        why = e
+    try:
+        if not dotnet48_installed(prefix, wine):
+            mono = _restore_wine_mono(wine, prefix) or {"status": "error"}
+    except Exception as e:
+        mono, why = {"status": "error"}, why or e
+    done = bool(back) and (mono is None or _mono_is_back(mono))
+    try:
+        if not done:
+            log(".NET Framework 4.8 was not added, and not everything could be put back%s. The next launch or `neutron "
+                "prefix provision %s` tries again." % (" (%s)" % why if why else "", _sh(prefix)))
+        elif mono:
+            log(".NET Framework 4.8 was not added; %s" % _mono_back_text(prefix, mono))
+    except OSError:                                         # the terminal is gone
+        pass
+    return done
+
+
+def _replace_mono_with_dotnet48(wine, prefix, args, old_version):
+    """install_dotnet48's work: Wine Mono out, Microsoft's installers in. `old_version`: the prefix's own Windows version,
+    set again at the end."""
     event(args, event="progress", stage="mono", pct=10, msg="taking Wine Mono out of the prefix")
     mono = _remove_wine_mono(wine, prefix)
     if _wine_mono_entries(wine, prefix):
         # Microsoft's installers take Mono's NDP keys for an installed .NET and exit 0 having done nothing.
+        # The version too: a run that was killed before this one may have left Windows XP or 7.
         return {"ok": False, "status": "failed", "removed": mono, "restored": _restore_wine_mono(wine, prefix),
+                "_version_back": _set_wine_windows_version(wine, prefix, old_version),
                 "reason": "Wine Mono could not be taken out of the prefix, so .NET Framework was not installed"}
-    old_version = None
-    try:
-        with open(os.path.join(prefix, "user.reg"), encoding="utf-8", errors="replace") as f:
-            inside = False
-            for line in f:
-                if line.startswith("["):
-                    inside = line.startswith("[Software\\\\Wine]")
-                elif inside and line.startswith('"Version"='):
-                    old_version = line.split("=", 1)[1].strip().strip('"')
-    except OSError:
-        pass
     codes = {}
     tmp = os.path.join(prefix, "drive_c", "windows", "temp")
     os.makedirs(tmp, exist_ok=True)
     try:
         for n, (key, url, sha, _size, iargs, winver) in enumerate(DOTNET_DOWNLOADS):
-            reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": winver}}, tag="neutron-dotnet")
+            _set_wine_windows_version(wine, prefix, winver)
             event(args, event="progress", stage=key, pct=15 + 40 * n,
                   msg="installing Microsoft .NET Framework %s" % ("4.0" if key == "dotnet40" else "4.8"))
             exe = os.path.join(tmp, os.path.basename(url))
-            shutil.copyfile(_ms_cached(sha), exe)
-            try:
+            try:                                            # a copy a full disk cut off goes too: its space is needed
+                shutil.copyfile(_ms_cached(sha), exe)
                 codes[key] = _wine_run(wine, prefix, [exe, *iargs], timeout=3600, overrides="fusion=b")
             finally:
                 try:
@@ -17267,13 +17709,13 @@ def install_dotnet48(wine, prefix, args):
                 reg_import(wine, prefix, {**DOTNET_REG, "HKEY_LOCAL_MACHINE\\" + DOTNET_NDP_KEY:
                                           {"Install": 1, "Version": "4.0.30319"}}, tag="neutron-dotnet")
     finally:
-        reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": old_version}}, tag="neutron-dotnet")
+        back = _set_wine_windows_version(wine, prefix, old_version)
     reg_import(wine, prefix, DOTNET_REG, tag="neutron-dotnet")
     wineserver_wait(wine, prefix, timeout=60)
     regasm = [s for s in ("Framework", "Framework64")
               if os.path.isfile(os.path.join(prefix, "drive_c", "windows", "Microsoft.NET", s, "v4.0.30319", "RegAsm.exe"))]
     ok = dotnet48_installed(prefix, wine) and len(regasm) == 2      # live: system.reg lags the server
-    out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono,
+    out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono, "_version_back": back,
            "release": _reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release")}
     if ok:
         winrt = add_dotnet48_winrt(wine, prefix, args)
@@ -17285,8 +17727,8 @@ def install_dotnet48(wine, prefix, args):
         return out
     if not ok:
         out["restored"] = _restore_wine_mono(wine, prefix)
-        out["reason"] = ("Microsoft's .NET Framework installer did not finish (exit codes %s); Wine Mono is back in the "
-                         "prefix" % ", ".join("%s %s" % kv for kv in codes.items()))
+        out["reason"] = "Microsoft's .NET Framework installer did not finish (exit codes %s); %s" % (
+            ", ".join("%s %s" % kv for kv in codes.items()), _mono_back_text(prefix, out["restored"]))
     return out
 
 
@@ -17502,8 +17944,11 @@ def _uninstall_exe(cmdline):
 def _program_uninstall_entry(prefix, prog):
     """The Uninstall entry of the product a recorded program (as _program_now gives it) belongs to, by what its
     installer recorded, strongest link first: the exe is a Windows Installer component of the product; the entry's
-    InstallLocation holds the exe (deepest wins); its DisplayIcon is the exe; its uninstaller's folder holds the exe.
-    Returns (entry, how) or (None, None); (None, [names]) when two entries tie (ambiguous: nothing is run).
+    InstallLocation or its uninstaller's folder holds the exe (the deepest folder wins: one product may record the
+    folder its vendor's other products are in too; InstallLocation wins a tie), and before any other the one whose
+    DisplayIcon is the exe as well; its DisplayIcon is the exe.
+    Returns (entry, how) or (None, None); (None, [names]) when two entries tie, or the icon is one product's and the
+    folder another's (ambiguous: nothing is run).
     Never an entry Windows hides (SystemComponent=1) or one without an uninstall command."""
     exe = prog["exe"].replace("/", "\\")
     exe_l = exe.replace("\\", "/").lower()
@@ -17524,31 +17969,26 @@ def _program_uninstall_entry(prefix, prog):
     hits = [e for e in entries if e["key"].upper() in codes]
     if hits:
         return one(hits, "windows-installer")
-    best, hits = 0, []
-    for e in entries:
-        loc = _uninstall_folder(e["values"].get("InstallLocation"))
-        if loc and exe_l.startswith(loc):
-            if len(loc) > best:
-                best, hits = len(loc), [e]
-            elif len(loc) == best:
-                hits.append(e)
-    if hits:
-        return one(hits, "install-location")
-    hits = [e for e in entries if re.sub(r",\s*-?\d+\s*$", "", (e["values"].get("DisplayIcon") or "")).strip()
-            .strip('"').replace("\\", "/").lower() == exe_l]
-    if hits:
-        return one(hits, "display-icon")
-    best, hits = 0, []
+    icons = [e for e in entries if re.sub(r",\s*-?\d+\s*$", "", (e["values"].get("DisplayIcon") or "")).strip()
+             .strip('"').replace("\\", "/").lower() == exe_l]
+    held = []                                               # (folder depth, how, entry) of each folder that holds the exe
     for e in entries:
         un = _uninstall_exe(e["values"].get("UninstallString"))
-        loc = _uninstall_folder(un.rsplit("\\", 1)[0] if "\\" in un else "")
-        if loc and exe_l.startswith(loc):
-            if len(loc) > best:
-                best, hits = len(loc), [e]
-            elif len(loc) == best:
-                hits.append(e)
-    if hits:
-        return one(hits, "uninstaller-folder")
+        for how, folder in (("install-location", e["values"].get("InstallLocation")),
+                            ("uninstaller-folder", un.rsplit("\\", 1)[0] if "\\" in un else "")):
+            loc = _uninstall_folder(folder)
+            if loc and exe_l.startswith(loc):
+                held.append((len(loc), how, e))
+    both = [h for h in held if h[2] in icons]               # its icon and a folder around it: that product, not an add-on
+    if held and icons and not both:
+        return one([h[2] for h in held if h[0] == max(held, key=lambda h: h[0])[0]] + icons, "display-icon")
+    held = both or held
+    if held:
+        best = max(h[0] for h in held)
+        how = min(h[1] for h in held if h[0] == best)       # "install-location" before "uninstaller-folder"
+        return one([h[2] for h in held if h[:2] == (best, how)], how)
+    if icons:
+        return one(icons, "display-icon")
     return None, None
 
 
@@ -17583,7 +18023,8 @@ def _uninstall_command(prefix, entry, quiet=False):
 
 def _program_group(prefix, entry, progs):
     """The recorded programs (as _program_now gives them) an Uninstall entry's product holds: those under its
-    InstallLocation or its uninstaller's folder, else those whose exe a Windows Installer component of it is."""
+    InstallLocation or its uninstaller's folder, else those whose exe a Windows Installer component of it is. Not one
+    whose own Uninstall entry is another: a vendor's folder may hold several products."""
     v = entry["values"]
     un = _uninstall_exe(v.get("UninstallString"))
     folders = [f for f in (_uninstall_folder(v.get("InstallLocation")),
@@ -17593,7 +18034,9 @@ def _program_group(prefix, entry, progs):
         e = p["exe"].replace("\\", "/").lower()
         if any(e.startswith(f) for f in folders) or entry["key"].upper() in {
                 c.upper() for c in _msi_products_of_file(prefix, p["exe"])}:
-            out.append(p)
+            own, _how = _program_uninstall_entry(prefix, p)
+            if not own or own["key"].lower() == entry["key"].lower():
+                out.append(p)
     return out
 
 
@@ -17670,6 +18113,10 @@ def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
         if ans not in ("y", "yes"):
             print("[neutron] Nothing changed.")
             return None
+    # Those whose own entry is this one, read while it is still there: whatever the uninstaller leaves of them was this
+    # product's, even when another product's folder holds it as well.
+    mine = {p["id"] for p in group
+            if (_program_uninstall_entry(prefix, p)[0] or {}).get("key", "").lower() == entry["key"].lower()}
     # The stages' folder: the uninstaller's own (an NSIS uninstaller copies itself to %TEMP%, which the wait follows
     # too); msiexec is followed by name, so a folder nothing runs from.
     stage_path = unpath or os.path.join(NEUTRON_LOGS_DIR, "msiexec-" + re.sub(r"[^A-Za-z0-9]+", "", entry["key"]))
@@ -17692,6 +18139,8 @@ def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
                                                                   r.get("msi_log") or r.get("log"), hint)),
             EX_FAIL, args.json)
     left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
+    # One of the others that another product's entry still claims was not this product's: it is still installed.
+    left = [p for p in left if p["id"] in mine or _program_uninstall_entry(prefix, p) == (None, None)]
     dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
     dropped += _forget_programs(prefix, {p["id"] for p in left})
     out["uninstall_entry_removed"] = not still_listed

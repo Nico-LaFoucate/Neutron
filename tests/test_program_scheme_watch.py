@@ -18,7 +18,9 @@ Run (from tests/):  python3 test_program_scheme_watch.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import configparser
+import json
 import os
+import time
 from unittest import mock
 import unittest
 
@@ -164,6 +166,36 @@ class ProgramSchemeWatch(unittest.TestCase):
             rc, _, _ = self.launch_program()
         self.assertEqual(rc, self.cli.EX_OK)
         self.scheme_watch.assert_not_called()
+
+    def test_the_watch_holds_nothing_the_launch_had_open(self):
+        """`programs launch --console` reads the program through a pipe. The watch used to inherit its reading end, so
+        after Ctrl+C the pipe filled up with nobody reading and the program hung (N27)."""
+        out = os.path.join(self.home, "watch-fds")
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, wr)
+
+        def watch(*_a):
+            fds = {}
+            for n in os.listdir("/proc/self/fd"):
+                try:
+                    fds[int(n)] = os.readlink("/proc/self/fd/" + n)
+                except OSError:                              # the listing's own
+                    pass
+            with open(out + ".part", "w") as f:
+                json.dump(fds, f)
+            os.rename(out + ".part", out)
+        with mock.patch.object(self.cli, "watch_program_schemes", watch):
+            self.cli._start_program_scheme_watch(self.prefix, "fl-studio-2026", os.getpid())
+        os.close(rd)
+        for _ in range(200):
+            if os.path.exists(out):
+                break
+            time.sleep(0.05)
+        with open(out) as f:
+            fds = {int(k): v for k, v in json.load(f).items()}
+        self.assertEqual({fds.pop(i) for i in (0, 1, 2)}, {os.devnull})
+        self.assertEqual([v for v in fds.values() if "scheme-watch-" not in v], [], fds)
+        self.assertEqual(len(fds), 1, fds)                   # its lock
 
     def test_no_watch_without_a_live_program(self):
         with mock.patch.object(self.cli.os, "fork") as fork:
