@@ -13688,29 +13688,79 @@ def _plugin_kind(path):
     return (suffix, None, None)
 
 
+def _merge_conflict(src, dst):
+    """The first path under `dst` that a merge of the folder `src` cannot keep: a file where `src` has a folder, or a
+    folder where it has a file. None when there is none."""
+    if not os.path.isdir(dst):
+        return dst if os.path.lexists(dst) else None
+    for e in os.scandir(src):
+        at = os.path.join(dst, e.name)
+        if e.is_dir(follow_symlinks=False):
+            hit = _merge_conflict(e.path, at)
+            if hit:
+                return hit
+        elif os.path.isdir(at) and not os.path.islink(at):
+            return at
+    return None
+
+
+def _merge_folder(src, dst):
+    """Move everything in the folder `src` into the folder `dst`, each file by RENAME; what only `dst` has stays.
+    Returns True when a file of `dst` was replaced."""
+    replaced = False
+    for e in list(os.scandir(src)):
+        at = os.path.join(dst, e.name)
+        if e.is_dir(follow_symlinks=False) and os.path.isdir(at):
+            replaced = _merge_folder(e.path, at) or replaced
+        else:
+            replaced = os.path.lexists(at) or replaced
+            os.replace(e.path, at)
+    return replaced
+
+
 def _copy_into(src, dest_dir):
     """Copy a file or folder into dest_dir, replacing what is there by RENAME, so an app that has the
-    old plugin loaded keeps its own copy (the old inode) and never reads a half-written one."""
+    old plugin loaded keeps its own copy (the old inode) and never reads a half-written one. Returns
+    (where it is, whether something was replaced, whether it was added to a folder already there).
+
+    A folder that is already there is added to, as Windows' Explorer does when a folder is copied over
+    one of the same name: a vendor's folder also holds its other plugins, licenses and presets, and an
+    app's own Plug-ins folder has Adobe's folders in it. Only a .vst3 folder, which is one plugin, is
+    replaced whole. Everything is copied beside the folder first, so a full disk changes nothing."""
     os.makedirs(dest_dir, exist_ok=True)
     name = os.path.basename(src.rstrip("/"))
     final = os.path.join(dest_dir, name)
     tmp = os.path.join(dest_dir, ".neutron-new-" + name)
-    if os.path.isdir(src):
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(src, tmp, symlinks=True)
-        old = os.path.join(dest_dir, ".neutron-old-" + name)
-        replaced = os.path.lexists(final)
-        if replaced:
-            shutil.rmtree(old, ignore_errors=True)
-            os.rename(final, old)
-        os.rename(tmp, final)
-        if replaced:
-            shutil.rmtree(old, ignore_errors=True)
-    else:
-        replaced = os.path.lexists(final)
-        shutil.copy2(src, tmp)
-        os.replace(tmp, final)
-    return final, replaced
+    merged = False
+    try:
+        if os.path.isdir(src):
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(src, tmp, symlinks=True)
+            replaced = os.path.lexists(final)
+            if replaced and not name.lower().endswith(".vst3"):
+                clash = _merge_conflict(tmp, final)
+                if clash:
+                    raise OSError("%s is already there and is not the same kind of item (a file and a folder with one "
+                                  "name), so nothing was changed" % clash)
+                merged, replaced = True, _merge_folder(tmp, final)
+            else:
+                old = os.path.join(dest_dir, ".neutron-old-" + name)
+                if replaced:
+                    shutil.rmtree(old, ignore_errors=True)
+                    os.rename(final, old)
+                os.rename(tmp, final)
+                if replaced:
+                    shutil.rmtree(old, ignore_errors=True)
+        else:
+            replaced = os.path.lexists(final)
+            shutil.copy2(src, tmp)
+            os.replace(tmp, final)
+    finally:
+        if os.path.isdir(tmp) and not os.path.islink(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+        elif os.path.lexists(tmp):
+            os.remove(tmp)
+    return final, replaced, merged
 
 
 def _zxp_bundle_id(zf):
@@ -14196,8 +14246,8 @@ def cmd_plugins_install(args):
                 r.update(ok=False, reason="%s is not installed in this prefix" % need)
             else:
                 try:
-                    final, replaced = _copy_into(path, dest)
-                    r.update(ok=True, to=final, replaced=replaced)
+                    final, replaced, merged = _copy_into(path, dest)
+                    r.update(ok=True, to=final, replaced=replaced, **({"merged": True} if merged else {}))
                     if kind == "vst3":
                         r["note"] = VST_SCAN_NOTE
                 except OSError as e:
@@ -14217,6 +14267,7 @@ def cmd_plugins_install(args):
                 print("[neutron] %s %s (%s)%s%s." % (
                     "Installed" if r.get("confirmed", True) else "Not confirmed:", name, r["type"],
                     (" into " + where) if where else "",
+                    ", added to the folder already there" if r.get("merged") else
                     ", replacing the one there" if r.get("replaced") else ""))
                 if r.get("note"):
                     print("[neutron] " + r["note"])

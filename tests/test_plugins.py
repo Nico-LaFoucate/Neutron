@@ -174,6 +174,63 @@ class Plugins(unittest.TestCase):
         with open(os.path.join(mc, "Effect.aex")) as f:
             self.assertEqual(f.read(), "new")
 
+    def tree(self, root, files):
+        """Write {relative path: text} under `root`."""
+        for rel, text in files.items():
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        return root
+
+    def read_tree(self, root):
+        out = {}
+        for d, _dirs, files in os.walk(root):
+            for n in files:
+                with open(os.path.join(d, n)) as f:
+                    out[os.path.relpath(os.path.join(d, n), root)] = f.read()
+        return out
+
+    def test_a_folder_is_added_to_the_one_already_there(self):
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"A.aex": "a", "a.license": "key", "B.aex": "old", "Presets/mine.ffx": "m"})
+        held = open(os.path.join(mc, "Vendor", "B.aex"))      # an app with the plugin loaded
+        self.addCleanup(held.close)
+        src = self.tree(os.path.join(self.files, "Vendor"), {"B.aex": "new", "Presets/theirs.ffx": "t"})
+        rc, out = self.install(src)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(os.path.join(mc, "Vendor")),
+                         {"A.aex": "a", "a.license": "key", "B.aex": "new", "Presets/mine.ffx": "m",
+                          "Presets/theirs.ffx": "t"})
+        self.assertEqual(held.read(), "old")
+        self.assertEqual((out["installed"][0]["merged"], out["installed"][0]["replaced"]), (True, True))
+        self.assertEqual(os.listdir(mc), ["Vendor"])          # nothing of Neutron's left beside it
+
+    def test_a_folder_named_like_one_of_adobes_keeps_adobes_plugins(self):
+        self.app("illustrator")
+        plugs = self.cli.plugin_dir(self.prefix, "illustrator")
+        self.tree(os.path.join(plugs, "Tools"), {"Pen.aip": "adobe"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "Tools"), {"Vendor.aip": "v"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(os.path.join(plugs, "Tools")), {"Pen.aip": "adobe", "Vendor.aip": "v"})
+
+    def test_a_file_and_a_folder_with_one_name_change_nothing(self):
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"Presets": "a file", "A.aex": "a"})
+        src = self.tree(os.path.join(self.files, "Vendor"), {"A.aex": "new", "Presets/x.ffx": "x"})
+        rc, out = self.install(src)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("nothing was changed", out["installed"][0]["reason"])
+        self.assertEqual(self.read_tree(os.path.join(mc, "Vendor")), {"Presets": "a file", "A.aex": "a"})
+        self.assertEqual(os.listdir(mc), ["Vendor"])
+
+    def test_a_vst3_bundle_is_replaced_whole(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        self.tree(os.path.join(vst3, "Eq.vst3"), {"Contents/old.dll": "old"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "Eq.vst3"), {"Contents/new.dll": "new"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(vst3), {"Eq.vst3/Contents/new.dll": "new"})
+
     def test_photoshop_plugin_needs_photoshop(self):
         f8 = self.file("Filter.8bf")
         rc, out = self.install(f8)
