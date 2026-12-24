@@ -3982,6 +3982,8 @@ def _cep_manifests(prefix, x64=True):
         except OSError:
             continue
         for name in entries:
+            if name.startswith(".neutron-"):            # a copy `plugins install` was unpacking or replacing
+                continue
             man = os.path.join(root, name, "CSXS", "manifest.xml")
             if os.path.isfile(man):
                 out.append((name, man))
@@ -13776,6 +13778,51 @@ def _zxp_bundle_id(zf):
             name.group(1) if name else None)
 
 
+def _install_package(install, prefix, path):
+    """Run _install_zxp or _install_ccx (`install`) on one package: a file that is damaged inside, or a full disk, is
+    that package's result, not the end of the command."""
+    import lzma
+    import zipfile
+    import zlib
+    try:
+        return install(prefix, path)
+    except OSError as e:
+        return {"ok": False, "reason": "could not unpack the package (%s), so nothing was changed" % e}
+    except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, RuntimeError, ValueError) as e:
+        # RuntimeError: an entry marked as encrypted, or (NotImplementedError) packed in a way zipfile does not know.
+        return {"ok": False, "reason": "the package is damaged (%s), so nothing was changed. Download it again." % e}
+
+
+def _unpack_package(zf, tmp):
+    """Unpack the open package into the folder `tmp`, or leave no folder and raise."""
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        zf.extractall(tmp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _swap_in(tmp, final, olds):
+    """Put the unpacked folder `tmp` in place as `final`, in place of the folders `olds`, all by rename. When that
+    fails, `olds` are back where they were, `tmp` is gone, and it raises."""
+    moved = []
+    try:
+        for old in olds:
+            gone = os.path.join(os.path.dirname(old), ".neutron-old-" + os.path.basename(old))
+            shutil.rmtree(gone, ignore_errors=True)
+            os.rename(old, gone)
+            moved.append((old, gone))
+        os.rename(tmp, final)
+    except BaseException:
+        for old, gone in moved:
+            os.rename(gone, old)
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    for _old, gone in moved:
+        shutil.rmtree(gone, ignore_errors=True)
+
+
 def _install_zxp(prefix, path):
     """Unpack a .zxp into the CEP extensions folder under its bundle id, as Adobe's Extension Manager
     does, then check its signature the way CEP will."""
@@ -13794,8 +13841,7 @@ def _install_zxp(prefix, path):
         dest_root = plugin_dir(prefix, "cep")
         os.makedirs(dest_root, exist_ok=True)
         tmp = os.path.join(dest_root, ".neutron-new-" + bid)
-        shutil.rmtree(tmp, ignore_errors=True)
-        zf.extractall(tmp)
+        _unpack_package(zf, tmp)
     # Checked BEFORE it replaces anything: a damaged package must leave an installed version alone.
     st = cep_signature_status(tmp)
     final = os.path.join(dest_root, bid)
@@ -13806,14 +13852,7 @@ def _install_zxp(prefix, path):
                 "reason": "the package is damaged (%d of its signed files missing, %d changed), so nothing "
                           "was changed. Download it again." % (len(st[0]), len(st[1]))}
     out["replaced"] = os.path.lexists(final)
-    if out["replaced"]:
-        old = os.path.join(dest_root, ".neutron-old-" + bid)
-        shutil.rmtree(old, ignore_errors=True)
-        os.rename(final, old)
-        os.rename(tmp, final)
-        shutil.rmtree(old, ignore_errors=True)
-    else:
-        os.rename(tmp, final)
+    _swap_in(tmp, final, [final] if out["replaced"] else [])
     if st is None:
         out["signature"] = "unsigned"
         out["note"] = ("This extension is not signed, so the Adobe apps refuse to load it unless "
@@ -13913,20 +13952,14 @@ def _install_ccx(prefix, path):
         os.makedirs(dest_root, exist_ok=True)
         folder = "%s_%s" % (pid, ver)
         tmp = os.path.join(dest_root, ".neutron-new-" + folder)
-        shutil.rmtree(tmp, ignore_errors=True)
-        zf.extractall(tmp)
+        _unpack_package(zf, tmp)
     final = os.path.join(dest_root, folder)
     # Two versions side by side would both load: the new one replaces every other version, by rename, so an app
     # that has the old one open keeps its files.
-    replaced = False
-    for old in sorted(glob.glob(os.path.join(dest_root, glob.escape(pid) + "_*"))):
-        if _uxp_manifest(old) and _uxp_manifest(old).get("id") == pid:
-            gone = os.path.join(dest_root, ".neutron-old-" + os.path.basename(old))
-            shutil.rmtree(gone, ignore_errors=True)
-            os.rename(old, gone)
-            shutil.rmtree(gone, ignore_errors=True)
-            replaced = True
-    os.rename(tmp, final)
+    olds = [old for old in sorted(glob.glob(os.path.join(dest_root, glob.escape(pid) + "_*")))
+            if old == final or (_uxp_manifest(old) or {}).get("id") == pid]
+    replaced = bool(olds)
+    _swap_in(tmp, final, olds)
     out = {"ok": True, "to": final, "id": pid, "version": ver, "name": m.get("name"), "apps": installed,
            "replaced": replaced,
            "note": "Restart %s; the plugin is in the Plugins menu." % " and ".join(
@@ -14196,7 +14229,7 @@ def cmd_plugins_install(args):
                          suffix or "no extension",
                          " ".join(sorted(PLUGIN_TYPES))))
         elif kind == "uxp":
-            r.update(_install_ccx(prefix, path))
+            r.update(_install_package(_install_ccx, prefix, path))
         elif kind == "run":
             running = _running_app_ids(prefix)
             if running:
@@ -14229,7 +14262,7 @@ def cmd_plugins_install(args):
                             "`neutron programs install`, so run that with this installer."
                             % " and ".join(r["programs"]))
         elif kind == "cep":
-            r.update(_install_zxp(prefix, path))
+            r.update(_install_package(_install_zxp, prefix, path))
         else:
             if kind == "script":
                 if args.app not in ("aftereffects", "photoshop", "illustrator"):

@@ -268,6 +268,83 @@ class Plugins(unittest.TestCase):
         self.assertEqual(self.cli.cep_signature_status(os.path.join(ext, "com.example.panel")), ([], []))
         self.assertEqual([n for n in os.listdir(ext) if n.startswith(".")], [])
 
+    def damage(self, path, compress=False):
+        """Spoil the packed data of the last file in a zip (its list of files stays right)."""
+        if compress:
+            names = {}
+            with zipfile.ZipFile(path) as z:
+                names = {i.filename: z.read(i) for i in z.infolist()}
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                for n, data in names.items():
+                    z.writestr(n, data)
+        with zipfile.ZipFile(path) as z:
+            last = max(z.infolist(), key=lambda i: i.header_offset)
+        with open(path, "r+b") as f:
+            at = last.header_offset + 30 + len(last.filename.encode())
+            f.seek(at)
+            byte = f.read(1)[0]
+            f.seek(at)
+            f.write(b"\xff" if compress else bytes([byte ^ 0xff]))      # 0xff: no kind of deflate block
+        return path
+
+    def test_a_package_that_does_not_unpack_fails_alone(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        for compress in (False, True):
+            zxp = self.damage(self.zxp("bad%d.zxp" % compress), compress)
+            ccx = self.damage(self.ccx("bad%d.ccx" % compress), compress)
+            rc, out = self.install(zxp, ccx, self.file("Effect.aex"))
+            self.assertNotEqual(rc, 0)
+            self.assertEqual([r["ok"] for r in out["installed"]], [False, False, True], out)
+            for r in out["installed"][:2]:
+                self.assertIn("damaged", r["reason"])
+                self.assertIn("Download it again", r["reason"])
+            self.assertEqual(os.listdir(ext), ["com.example.panel"])
+            self.assertEqual(os.listdir(self.uxp_dir()), [])
+
+    def test_a_full_disk_while_unpacking_leaves_nothing_behind(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        self.assertEqual(self.install(self.ccx("good.ccx"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        real = zipfile.ZipFile.extractall
+
+        def full(zf, path, *a):
+            real(zf, path, *a)
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(zipfile.ZipFile, "extractall", full):
+            rc, out = self.install(self.zxp("new.zxp"), self.ccx("new.ccx", version="2.0.0"))
+        self.assertNotEqual(rc, 0)
+        for r in out["installed"]:
+            self.assertIn("No space left", r["reason"])
+            self.assertNotIn("damaged", r["reason"])
+        self.assertEqual(os.listdir(ext), ["com.example.panel"])
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.uxp_1.0.0"])
+
+    def test_the_old_version_is_back_when_the_new_one_cannot_take_its_place(self):
+        self.app("photoshop")
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        self.assertEqual(self.install(self.ccx("good.ccx"))[0], 0)
+        real = os.rename
+
+        def rename(a, b):
+            if os.path.basename(a).startswith(".neutron-new-"):
+                raise OSError(5, "Input/output error")
+            return real(a, b)
+        with mock.patch.object(self.cli.os, "rename", rename):
+            rc, out = self.install(self.zxp("new.zxp"), self.ccx("new.ccx", version="2.0.0"))
+        self.assertEqual([r["ok"] for r in out["installed"]], [False, False], out)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        self.assertEqual(os.listdir(ext), ["com.example.panel"])
+        self.assertEqual(os.listdir(self.uxp_dir()), ["com.example.uxp_1.0.0"])
+
+    def test_neutrons_half_unpacked_folder_is_not_an_extension(self):
+        self.assertEqual(self.install(self.zxp("good.zxp"))[0], 0)
+        ext = self.drive("Program Files (x86)", "Common Files", "Adobe", "CEP", "extensions")
+        shutil.copytree(os.path.join(ext, "com.example.panel"), os.path.join(ext, ".neutron-new-com.example.panel"))
+        self.assertEqual([i for i, _m in self.cli._cep_manifests(self.prefix)], ["com.example.panel"])
+
     def test_unsigned_zxp_installs_with_a_note(self):
         rc, out = self.install(self.zxp("unsigned.zxp", unsigned=True))
         self.assertEqual(rc, 0, out)
