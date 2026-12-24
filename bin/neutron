@@ -6125,6 +6125,21 @@ def _app_dir_token(app_id, prefix=None):
         return None
 
 
+def _app_dir_tokens(app_id, prefix):
+    """The install folder of every installed YEAR of an app (`Adobe Photoshop 2025` beside `2026`), with the one
+    `launch` would pick (_app_dir_token)."""
+    tokens = {_app_dir_token(app_id, prefix)}
+    for exe in _app_exe_variants(prefix, APP_PROFILES[app_id]["exe"]):
+        parts = exe.replace("\\", "/").split("/")
+        if "Adobe" in parts:
+            try:
+                tokens.add(parts[len(parts) - parts[::-1].index("Adobe")])
+            except (ValueError, IndexError):
+                pass
+    tokens.discard(None)
+    return tokens
+
+
 def _proc_win_exe(pid):
     """The WINDOWS exe path a wine process was started with, slash-normalised.
     /proc/<pid>/exe points at the wine loader, not the app -- cmdline[0] is the real identity.
@@ -6181,17 +6196,7 @@ def _running_app_ids(prefix):
     exes = {pid: _proc_win_exe(pid) for pid, _c, is_app in _prefix_procs(prefix) if is_app}
     out = []
     for app_id in APP_PROFILES:
-        tokens = {_app_dir_token(app_id, prefix)}
-        prof = APP_PROFILES[app_id]
-        for exe in _app_exe_variants(prefix, prof["exe"]):
-            parts = exe.replace("\\", "/").split("/")
-            if "Adobe" in parts:
-                try:
-                    tokens.add(parts[len(parts) - parts[::-1].index("Adobe")])
-                except (ValueError, IndexError):
-                    pass
-        tokens.discard(None)
-        if any(("/" + t + "/") in e for t in tokens for e in exes.values()):
+        if any(("/" + t + "/") in e for t in _app_dir_tokens(app_id, prefix) for e in exes.values()):
             out.append(app_id)
     return out
 
@@ -6206,8 +6211,10 @@ def _third_party_procs(prefix):
     teardown swept the prefix (wineserver -k) and took the Product Manager down with it, mid-install.
     Adobe's daemons (Common Files/Adobe), Wine's programs (C:/windows) and Microsoft runtimes such as
     EdgeWebView (Program Files (x86)/Microsoft) are not counted: those are exactly the leftovers the
-    sweep exists to reap."""
+    sweep exists to reap. An Adobe app Neutron has no profile for (Dreamweaver) is counted: the user has it
+    open, and _running_app_ids does not know it."""
     out = []
+    known = _ADOBE_SHARED_DIRS | {t.lower() for a in APP_PROFILES for t in _app_dir_tokens(a, prefix)}
     for pid, _comm, is_app in _prefix_procs(prefix):
         if not is_app:
             continue
@@ -6215,6 +6222,10 @@ def _third_party_procs(prefix):
         low = exe.lower()
         if not re.match(r"^[a-z]:/", low):
             continue  # a Linux process that merely carries WINEPREFIX in its environment
+        app_dir = re.match(r"program files/adobe/([^/]+)/", _c_path(low))
+        if app_dir and app_dir.group(1) not in known:
+            out.append((pid, exe))
+            continue
         if "/adobe/" in low or "/microsoft/" in low or low.startswith("c:/windows/") \
                 or re.match(_WINE_PROGRAM_DIRS, low):
             continue
@@ -6222,6 +6233,8 @@ def _third_party_procs(prefix):
     return out
 
 
+# Folders of Program Files/Adobe that hold what the apps share, not an app (Mud Hut's busy.rs has the same list).
+_ADOBE_SHARED_DIRS = {"common", "adobe creative cloud", "adobe creative cloud experience"}
 # Wine's own programs that live outside C:/windows (Internet Explorer, Windows Media Player, WordPad): Wine's, not
 # a program the user installed, so they do not keep the prefix open.
 _WINE_PROGRAM_DIRS = r"^c:/program files( \(x86\))?/(internet explorer|windows media player|windows nt)/"
@@ -6283,35 +6296,57 @@ def _teardown_app(args, prefix, wine, env):
     app_id = args.app
     # A program (`program-<id>`, `neutron programs`): its processes are the ones run from its folder.
     prog = _find_program(prefix, app_id) if app_id.startswith("program-") else None
+    # `own`: the program itself among those processes, as paths below C:. The rest are its helpers.
     if prog:
         app_id = "program-" + prog["id"]
         procs = lambda: _program_procs(prefix, prog)
+        own = {_c_path(e) for e in (prog["exe"], _program_launched_exe(prefix, prog)) if e}
     elif app_id in APP_PROFILES:
         procs = lambda: _app_procs(prefix, app_id)
+        own = {_c_path(_resolve_app_exe(prefix, APP_PROFILES[app_id]["exe"]))}
     else:
         die({"ok": False, "reason": f"unknown app '{app_id}'",
              "known": sorted(APP_PROFILES)}, EX_FAIL, args.json)
 
     before = procs()
     if not before:
+        # Another year of the app can be open. It was not the one to close (Collider's card is the newest year's, and
+        # it calls this once that one has closed), so it is left alone, and said.
+        exes = [_proc_win_exe(pid) for pid, _c, is_app in _prefix_procs(prefix) if is_app]
+        older = [] if prog else sorted(t for t in _app_dir_tokens(app_id, prefix)
+                                       if any("/" + t + "/" in e for e in exes))
         # Report finding nothing as FINDING NOTHING, not as a successful teardown, and say what we
         # matched on. The old message claimed torn_down:True with killed:0, so a token that matched
         # no process was indistinguishable from an app that was already closed -- which is exactly
         # how the 2025/2026 token bug stayed invisible.
-        emit({"ok": True, "app": app_id, "torn_down": False, "already_clean": True, "killed": 0,
+        emit({"ok": True, "app": app_id, "torn_down": False, "already_clean": not older, "killed": 0,
               "matched_token": prog["exe"] if prog else _app_dir_token(app_id, prefix),
-              "note": "no live processes matched this app's install directory",
+              "note": "%s is open and was left open; close it from its own window" % ", ".join(older) if older
+              else "no live processes matched this app's install directory",
               "still_running": _running_app_ids(prefix) + _running_program_ids(prefix)}, args.json)
         return
 
     # 1. graceful: WM_CLOSE via taskkill /IM so the app runs its own shutdown and writes prefs.
     #    /IM (image name), never /PID -- taskkill's /pid is a WINDOWS pid and everything we can see
     #    from /proc is a LINUX pid, so /pid silently matches nothing.
+    #    A name reaches every process that has it: `/im Photoshop.exe` would close an open 2025 along with 2026,
+    #    and `/im CEPHtmlEngine.exe` another app's panels. A name something else in the prefix runs under is not used.
+    if not args.force:
+        mine = {pid for pid, _comm in before}
+        shared = {_proc_image(pid).lower() for pid, _c, is_app in _prefix_procs(prefix) if is_app and pid not in mine}
+        both = sorted({_proc_image(pid) for pid, _c in before
+                       if _c_path(_proc_win_exe(pid)) in own and _proc_image(pid).lower() in shared})
+        if both:
+            die({"ok": False, "app": app_id, "torn_down": False, "killed": 0, "still_alive": both,
+                 "reason": "%s is open twice in this prefix (another version, or another app of that name), and Neutron "
+                           "can only ask both to close. Close this one from its own window. (--force ends it without "
+                           "saving your work.)" % ", ".join(both)},
+                EX_RUNNING, args.json)
     if wine and not args.force:
         images = []
         for pid, _comm in before:
             exe = _proc_win_exe(pid).rsplit("/", 1)[-1]
-            if exe.lower().endswith(".exe") and exe not in images:
+            if exe.lower().endswith(".exe") and exe not in images and exe.lower() not in shared:
                 images.append(exe)
         sent = _post_wm_close(wine, env, images)
         if images:
@@ -6340,7 +6375,8 @@ def _teardown_app(args, prefix, wine, env):
 
     left = procs()
     # Programs count: they share the prefix's wine session, so the sweep below would close an open FL Studio too.
-    others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id]
+    # So does this app itself once its own processes are gone: that is another installed year of it, still open.
+    others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id or not left]
 
     # 3. Last one out reaps the shared machinery. While ANY app is still up, Adobe's shared daemons
     #    are in use -- killing them is what wedges the next launch, so we only sweep when the
