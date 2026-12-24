@@ -2704,6 +2704,35 @@ def resolve_wine():
     return None, False
 
 
+def _menu_runtime(prefix):
+    """(version, wine) of the runtime the prefix's menu entries launch it with, or None: what a launch that names no
+    runtime uses. Collider and a terminal name none, and the newest installed one (_default_wine_version) is wrong for
+    a prefix kept on another (back on Latest with a pre-release still installed). None with NEUTRON_WINE or
+    NEUTRON_WINE_VERSION set. Only a runtime that is installed and would not re-stamp the prefix; the newest when the
+    entries name several.
+
+    The entries say it, never the stamp: several runtimes can share one (_runtimes_matching_stamp)."""
+    if os.environ.get("NEUTRON_WINE") or os.environ.get("NEUTRON_WINE_VERSION") or not resolve_wine()[0]:
+        return None
+    pins = {v: os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{v}", "bin", "wine") for v in _menu_pins(prefix)}
+    usable = [v for v, wine in pins.items() if os.access(wine, os.X_OK) and not stamp_mismatch(prefix, wine)]
+    if not usable:
+        return None
+    version = max(usable, key=_runtime_version_key)
+    return version, pins[version]
+
+
+def follow_menu_runtime(prefix):
+    """Make this process use _menu_runtime(prefix), as if the prefix's menu entry had started us. It holds for the rest
+    of the process, so only a command that does nothing but launch or close in this one prefix may call it."""
+    global NEUTRON_WINE_VERSION
+    found = _menu_runtime(prefix)
+    if found and found[0] != NEUTRON_WINE_VERSION:
+        log("using neutron-wine %s, as this prefix's menu entries do" % found[0])
+        os.environ["NEUTRON_WINE_VERSION"] = NEUTRON_WINE_VERSION = found[0]
+        NEUTRON_WINE_CANDIDATES[1] = found[1]
+
+
 def _prefix_stamp(prefix):
     """The runtime stamp a prefix is currently booted onto, or None.
 
@@ -3711,20 +3740,32 @@ _FONT_REG_SUFFIX = {".otf": " (OpenType)", ".ttf": " (TrueType)",
                     ".ttc": " (TrueType)", ".fon": ""}
 
 
+def _font_name_writable(name):
+    """False for a font file name (or path) that cannot be written to a .reg file, so Wine cannot be told about it:
+    bytes that are not UTF-8 (a name in an old encoding, from an old Windows or Mac ZIP), or a control character."""
+    return not re.search("[\x00-\x1f\ud800-\udfff]", name)
+
+
+def _printable_name(name):
+    """A file name for messages and JSON: control characters and the bytes that are not UTF-8 as \\xNN."""
+    return re.sub("[\x00-\x1f]", lambda m: "\\x%02x" % ord(m.group()),
+                  os.fsencode(name).decode("utf-8", "backslashreplace"))
+
+
 def _host_font_files():
     """The host machine's installed font files, via fontconfig. Portable: reads
     THIS machine's fonts, so it self-populates correctly on any build-tester's
     box (never a hardcoded list). Returns absolute Linux paths."""
     try:
-        out = subprocess.run(["fc-list", ":", "file"], capture_output=True,
-                             text=True, timeout=30).stdout
+        out = subprocess.run(["fc-list", ":", "file"], capture_output=True, timeout=30).stdout
     except Exception as e:
         log(f"fc-list unavailable ({e}); host fonts NOT registered")
         return []
     files = []
-    for line in out.splitlines():
+    for line in out.split(b"\n"):
+        # Bytes, decoded per line: a file name need not be UTF-8, and one that is not must not drop the others.
         # fc-list ": file" prints "<path>: " — strip the trailing ": ".
-        p = line.strip()
+        p = os.fsdecode(line).strip()
         if p.endswith(":"):
             p = p[:-1].strip()
         if os.path.isabs(p) and os.path.isfile(p):
@@ -4393,6 +4434,7 @@ def register_prefix_fonts(wine, prefix):
     still keys the loaded font on its real name read from the file)."""
     entries = []           # (unique_reg_name, value)
     seen = set()
+    skipped = []           # names a .reg file cannot carry (_font_name_writable)
 
     def add(name, value):
         base, i = name, 1
@@ -4410,6 +4452,9 @@ def register_prefix_fonts(wine, prefix):
             suffix = _FONT_REG_SUFFIX.get(os.path.splitext(fn)[1].lower())
             if suffix is None:
                 continue
+            if not _font_name_writable(fn):
+                skipped.append(fn)
+                continue
             add(os.path.splitext(fn)[0] + suffix, fn)
 
     # (2) host fonts — value is the full Wine DOS path (Z: maps to the host root).
@@ -4422,16 +4467,24 @@ def register_prefix_fonts(wine, prefix):
         suffix = _FONT_REG_SUFFIX.get(os.path.splitext(p)[1].lower())
         if suffix is None or not os.path.isfile(p):
             continue
+        if not _font_name_writable(os.path.abspath(p)):
+            skipped.append(p)
+            continue
         dos = "Z:" + os.path.abspath(p).replace("/", "\\")
         add(os.path.basename(os.path.splitext(p)[0]) + suffix, dos)
 
+    if skipped:
+        log("%d font file%s not registered, the name is not valid text (rename the file to use the font): %s"
+            % (len(skipped), "" if len(skipped) == 1 else "s", ", ".join(_printable_name(p) for p in skipped)))
     if not entries:
         return 0
 
     def esc(s):  # .reg string escaping
         return s.replace("\\", "\\\\").replace('"', '\\"')
 
-    lines = ["REGEDIT4", "",
+    # Version 5.00 in UTF-16: Wine's reg.exe reads a REGEDIT4 file in the ANSI code page, which garbles a file name with
+    # an accent or CJK characters.
+    lines = ["Windows Registry Editor Version 5.00", "",
              r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]"]
     lines += [f'"{esc(n)}"="{esc(v)}"' for n, v in entries]
     body = "\r\n".join(lines) + "\r\n"
@@ -4442,8 +4495,8 @@ def register_prefix_fonts(wine, prefix):
     try:
         os.makedirs(tmp_dir, exist_ok=True)
         reg_path = os.path.join(tmp_dir, "neutron-fonts.reg")
-        with open(reg_path, "w", newline="") as f:
-            f.write(body)
+        with open(reg_path, "wb") as f:
+            f.write(b"\xff\xfe" + body.encode("utf-16-le"))
     except OSError as e:
         log(f"font registry file write failed (non-fatal): {e}")
         return 0
@@ -4461,10 +4514,31 @@ def register_prefix_fonts(wine, prefix):
 
 
 
+def _font_is_whole(path):
+    """False when a table of the TrueType/OpenType font at `path` ends beyond the end of the file."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            tables = f.read(16 * struct.unpack(">H", head[4:6])[0])
+            size = f.seek(0, 2)
+        return all(sum(struct.unpack(">II", tables[i + 8:i + 16])) <= size for i in range(0, len(tables), 16))
+    except (OSError, struct.error):
+        return False
+
+
+def _is_ms_font(path, sha):
+    """True when the font at `path` is the Microsoft font `sha` of MS_FILES in any build, a current Windows' for example:
+    it has that font's PostScript name, which Wine's substitutes do not. Such a font is the user's and stays. Not one
+    whose end is missing (an interrupted copy): its name can still be read, but it is no usable font."""
+    names = font_postscript_names(path) if os.path.isfile(path) and _font_is_whole(path) else None
+    return bool(names and names & font_postscript_names(_ms_cached(sha)))
+
+
 def install_corefonts(wine, prefix, as_json=True):
     """Put Microsoft's core fonts (Arial, Times New Roman, Courier New, Georgia, Verdana, Impact,
     Trebuchet MS, Comic Sans MS, Andale Mono, Webdings) into the prefix's windows/Fonts, from the
-    Microsoft cache; the first use downloads Microsoft's original font installers (~4 MB). Returns
+    Microsoft cache; the first use downloads Microsoft's original font installers (~4 MB). Another build of
+    one of them that is already there stays (_is_ms_font). Returns
     True when it ran to completion -- callers re-read the files and judge from those."""
     keys = [k for k in MS_FILES if k.startswith("corefonts/")]
     r = ms_fetch(as_json, only=keys)
@@ -4474,11 +4548,18 @@ def install_corefonts(wine, prefix, as_json=True):
         return False
     fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
     os.makedirs(fd, exist_ok=True)
+    kept = []
     for k in keys:
         sha, name = MS_FILES[k][2], MS_FILES[k][4]
         dst = os.path.join(fd, name)
-        if _sha256_file(dst) != sha:
-            shutil.copyfile(_ms_cached(sha), dst)
+        if _sha256_file(dst) == sha:
+            continue
+        if _is_ms_font(dst, sha):
+            kept.append(name)
+            continue
+        _copy_into_place(_ms_cached(sha), dst)
+    if kept:
+        log("kept the Microsoft fonts already in windows/Fonts: " + ", ".join(kept))
     return True
 
 
@@ -4533,7 +4614,7 @@ def _repair_roman_defaults(wine, prefix):
             src = _find_real_roman_font(_ROMAN_DEFAULTS[fn], extra_dirs=(fd,))
             if src:
                 try:
-                    shutil.copyfile(src, os.path.join(fd, fn))
+                    _copy_into_place(src, os.path.join(fd, fn))
                     repaired.append(fn)
                     continue
                 except OSError as e:
@@ -4598,30 +4679,36 @@ def _ms_core_fonts_status(prefix):
     return present, missing
 
 
+_REG_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{1,4})|([0-7]{1,3})|(.))", re.S)
+_REG_C_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _reg_decode(s):
+    """A string of a Wine .reg file as Wine reads it (server/unicode.c parse_strW), in one pass: a character above 127 is
+    \\x and one to four hex digits, a control character a C or octal escape, and \\" and \\\\ are themselves."""
+    if "\\" not in s:
+        return s
+
+    def char(m):
+        if m.group(1):
+            return chr(int(m.group(1), 16))
+        if m.group(2):
+            return chr(int(m.group(2), 8))
+        return _REG_C_ESCAPES.get(m.group(3), m.group(3))
+    out = _REG_ESCAPE.sub(char, s)
+    # A character beyond U+FFFF is written as its two UTF-16 halves.
+    return out.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace") if "\\x" in s else out
+
+
 def _reg_unescape(s):
-    return s.replace('\\"', '"').replace("\\\\", "\\")
+    """A name or REG_SZ value of a Wine .reg file. It ends at its first NUL, as programs read it: some installers store
+    one more NUL than the string needs."""
+    return _reg_decode(s).partition("\0")[0]
 
 
 def _reg_unescape_multi(s):
     """The strings of a .reg str(7) value (REG_MULTI_SZ): \\0 separates, trailing empties dropped."""
-    out, cur, i = [], [], 0
-    while i < len(s):
-        c = s[i]
-        if c == "\\" and i + 1 < len(s):
-            n = s[i + 1]
-            if n == "0":
-                out.append("".join(cur)); cur = []
-            elif n == "x" and re.fullmatch(r"[0-9a-fA-F]{4}", s[i + 2:i + 6]):   # a non-ASCII character, as Wine writes it
-                cur.append(chr(int(s[i + 2:i + 6], 16)))
-                i += 6
-                continue
-            else:
-                cur.append(n)
-            i += 2
-            continue
-        cur.append(c); i += 1
-    if cur:
-        out.append("".join(cur))
+    out = _reg_decode(s).split("\0")
     while out and out[-1] == "":
         out.pop()
     return tuple(out)
@@ -5260,9 +5347,20 @@ def seed_adobe_clean(prefix):
                       + ("; failed: " + "; ".join(errors) if errors else "")}
 
 
+def _unnameable_prefix_fonts(prefix):
+    """Font files in windows/Fonts that cannot be registered under their name (_font_name_writable), printable."""
+    try:
+        files = sorted(os.listdir(os.path.join(prefix, "drive_c", "windows", "Fonts")))
+    except OSError:
+        return []
+    return [_printable_name(f) for f in files
+            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and not _font_name_writable(f)]
+
+
 def _unregistered_prefix_fonts(prefix):
     """Font files in windows/Fonts that no HKLM Fonts value names, or None when system.reg is
-    unreadable. Copying a font in is not enough (register_prefix_fonts() explains why)."""
+    unreadable. Copying a font in is not enough (register_prefix_fonts() explains why).
+    Without the files no repair can register (_unnameable_prefix_fonts)."""
     reg = _registered_font_basenames(prefix)
     if reg is None:
         return None
@@ -5272,7 +5370,8 @@ def _unregistered_prefix_fonts(prefix):
     except OSError:
         return []
     return [f for f in files
-            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and f.lower() not in reg]
+            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and f.lower() not in reg
+            and _font_name_writable(f)]
 
 
 def fonts_verdict(prefix):
@@ -5469,6 +5568,12 @@ def fonts_verdict(prefix):
 
     # 5. Registration -- a font the prefix merely HAS is invisible to the apps.
     unreg = _unregistered_prefix_fonts(prefix)
+    unnameable = _unnameable_prefix_fonts(prefix)
+    rename = ("%d font file%s in windows/Fonts cannot be registered because the name is not valid text, so the apps "
+              "cannot see %s: %s. Rename the file%s, then repair."
+              % (len(unnameable), "" if len(unnameable) == 1 else "s", "it" if len(unnameable) == 1 else "them",
+                 ", ".join(unnameable[:5]) + (" and %d more" % (len(unnameable) - 5) if len(unnameable) > 5 else ""),
+                 "" if len(unnameable) == 1 else "s")) if unnameable else ""
     fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
     try:
         n_files = len([f for f in os.listdir(fd)
@@ -5484,14 +5589,17 @@ def fonts_verdict(prefix):
             add("registered", "bad",
                 "Adobe Clean is in windows/Fonts but not registered (%s), so Photoshop's menu "
                 "bar comes up blank. %d file%s unregistered in total: %s. Repair registers them."
-                % (clean[0], len(unreg), "" if len(unreg) == 1 else "s", shown), files=unreg)
+                % (clean[0], len(unreg), "" if len(unreg) == 1 else "s", shown) + (" " + rename if rename else ""),
+                files=unreg)
         else:
             add("registered", "warn",
                 "%d font file%s in windows/Fonts %s not registered, so the apps cannot see %s: "
                 "%s. Repair registers them."
                 % (len(unreg), "" if len(unreg) == 1 else "s", "is" if len(unreg) == 1 else "are",
-                   "it" if len(unreg) == 1 else "them", shown), files=unreg)
+                   "it" if len(unreg) == 1 else "them", shown) + (" " + rename if rename else ""), files=unreg)
         repair.append("register %d font file%s with Wine" % (len(unreg), "" if len(unreg) == 1 else "s"))
+    elif rename:
+        add("registered", "warn", rename, files=[])
     else:
         add("registered", "good",
             "all %d font files in windows/Fonts are registered" % n_files if n_files
@@ -5528,7 +5636,10 @@ def fonts_verdict(prefix):
         summary = ("%d font file%s in the prefix %s not registered, so the apps cannot see %s"
                    % (len(unreg or []), "" if len(unreg or []) == 1 else "s",
                       "is" if len(unreg or []) == 1 else "are", "it" if len(unreg or []) == 1 else "them")
-                   if unreg else "which fonts are registered could not be determined")
+                   if unreg else
+                   "%d font file%s in the prefix cannot be used under the current name; rename %s"
+                   % (len(unnameable), "" if len(unnameable) == 1 else "s", "it" if len(unnameable) == 1 else "them")
+                   if unreg is not None and unnameable else "which fonts are registered could not be determined")
     else:
         summary = ("Fonts are good: genuine Microsoft core fonts, CoolType's default face resolves, "
                    "the replacement map is intact, all %d font files registered" % n_files)
@@ -6735,6 +6846,10 @@ def cmd_teardown(args, _emitted=False):
     prefix = resolve_prefix(args.prefix)
     if not prefix:
         die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
+    if not _emitted:
+        # The runtime its apps were launched with. Not inside another command: a provision that moves the prefix to a
+        # newer runtime closes the session here first, and must go on with the runtime it was asked for.
+        follow_menu_runtime(prefix)
     wine, _ = resolve_wine()
     env = dict(os.environ, WINEPREFIX=prefix)
     import time as _t
@@ -7994,8 +8109,8 @@ def _run_ms_installer(wine, prefix, key, args=("/q",)):
 
 
 def _copy_into_place(src, dst):
-    """Copy `src` over `dst` by a rename, so a program that has the old file open keeps it whole, and an interrupted copy
-    leaves the old file."""
+    """Copy `src` over `dst` by a rename, so a program that has the old file open keeps it whole, a symlink at `dst` is
+    replaced and the file it points to keeps its bytes, and an interrupted copy leaves the old file."""
     tmp = f"{dst}.neutron-{os.getpid()}"
     try:
         shutil.copyfile(src, tmp)
@@ -8044,7 +8159,8 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             done["installers"][k] = _run_ms_installer(wine, prefix, k)
     vc14_left = vc14_missing(prefix)
 
-    # 3. Every file with a prefix destination: copy when missing or different (MS_IF_MISSING: only when missing).
+    # 3. Every file with a prefix destination: copy when missing or different (MS_IF_MISSING: only when missing; a
+    #    font: not over the same Microsoft font in another build, _is_ms_font).
     fonts_copied = False
     skip = ms_skipped()
     for k, (_dl, _m, sha, pdir, name) in MS_FILES.items():
@@ -8053,7 +8169,8 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
         dst = os.path.join(win, pdir, name)
         if _sha256_file(dst) == sha:
             continue
-        if k in MS_IF_MISSING and os.path.isfile(dst) and not _is_wine_builtin(dst):
+        if (_is_ms_font(dst, sha) if pdir == "Fonts"
+                else k in MS_IF_MISSING and os.path.isfile(dst) and not _is_wine_builtin(dst)):
             done.setdefault("kept_existing", []).append(f"{pdir}/{name}")
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -8135,7 +8252,7 @@ def _post_update_mark_done():
 def ms_prefix_missing(prefix):
     """What the Microsoft step puts in `prefix` that is not there: {"files": [MS_FILES keys], "overrides": [names]}.
     A file is missing when its destination does not exist or is a Wine builtin (never Microsoft's); a file of another
-    build stays (provision replaces it, doctor names it: not this check's business). An override is missing when the
+    build stays (provision replaces it unless it is a font, doctor names it: not this check's business). An override is missing when the
     prefix's user.reg has no value of that name under DllOverrides (a value set to something else stays). Reads only
     file headers and user.reg; starts nothing."""
     win = os.path.join(prefix, "drive_c", "windows")
@@ -10983,6 +11100,7 @@ def cmd_launch(args):
         die({"launched": False, "reason": f"{profile['name']} exe not found: {exe}"},
             EX_FAIL, args.json)
 
+    follow_menu_runtime(prefix)
     wine, is_neutron = resolve_wine()
     if not wine:
         die({"launched": False, "reason": NO_RUNTIME_MSG},
@@ -11000,13 +11118,25 @@ def cmd_launch(args):
     mismatch = stamp_mismatch(prefix, wine)
     if mismatch and not args.allow_restamp:
         also = mismatch["prefix_runtimes"]
+        on = max([v for v in _menu_pins(prefix) if v in also] or also, key=_runtime_version_key, default=None)
+        this = _menu_runtime_version()
+        again = ("neutron prefix %s %s" % (args.app[len("wine-"):], _sh(prefix)) if program and program.get("tool")
+                 else "neutron launch %s --prefix %s" % (args.app, _sh(prefix)))
         die({"launched": False,
-             "reason": "this runtime would RE-STAMP the prefix and revert its patched natives "
-                       "(wine runs `wineboot -u` when the stamps differ)",
+             "reason": ("this prefix is on neutron-wine %s and this launch would use %s: it " % (on, this) if on
+                        else "this runtime ")
+                       + "would RE-STAMP the prefix and revert its patched natives "
+                         "(wine runs `wineboot -u` when the stamps differ)",
              # Provision re-stamps the prefix for THIS runtime: its `wineboot -u` installs this
              # runtime's own (patched) builtins, and stage_natives then restages the runtime's
-             # DXVK / vkd3d-proton / NVIDIA DLLs. `neutron update` does this for every Neutron prefix.
-             "fix": "Run `neutron update` (or `neutron prefix provision %s`): it moves the "
+             # DXVK / vkd3d-proton / NVIDIA DLLs. `neutron update` does this for every Neutron prefix, except one
+             # whose runtime is installed: on Latest already, or on a test build it leaves alone (_left_on_test_build).
+             "fix": "To keep the prefix on %s, run `NEUTRON_WINE_VERSION=%s neutron prefix provision %s`: it writes the "
+                    "menu entries again, and every launch then uses that runtime. For one launch: "
+                    "`NEUTRON_WINE_VERSION=%s %s`. To move the prefix to %s: `%s`."
+                    % (on, on, _sh(prefix), on, again, this, _move_to_latest_command(prefix, this))
+             if on else
+                    "Run `neutron update` (or `neutron prefix provision %s`): it moves the "
                     "prefix to this runtime and restages Neutron's DLLs. Or pass --allow-restamp "
                     "to launch anyway." % _sh(prefix),
              "prefix_is_stamped_for": (", ".join(also) if also
@@ -11235,7 +11365,9 @@ def cmd_launch(args):
     cmd, console = _launch_command(wine, prefix, exe, (program["args"] if program else []) + ([project] if project else []),
                                    cwd, env, console=stream)
 
-    log(f"launching: {profile['name']} -> {wine} {exe} {project or ''}")
+    # A link from the browser by its scheme only: a sign-in's reply carries a one-time code, and this goes to the journal.
+    _link = _url_scheme(project)
+    log(f"launching: {profile['name']} -> {wine} {exe} {_link + ': link' if _link else project or ''}")
     if console:
         log("a console program: it opens in a console window of its own, as from the Windows Start menu "
             "(NEUTRON_CUI_CONSOLE=0: no window)")
@@ -11901,7 +12033,7 @@ def _reg_classes(prefix):
             if not sec.startswith(root):
                 continue
             head, _, body = sec.partition("\n")
-            vals = out.setdefault(head[len(root):].partition("]")[0].replace("\\\\", "\\").lower(), {})
+            vals = out.setdefault(_reg_unescape(head[len(root):].partition("]")[0]).lower(), {})
             for n, v in re.findall(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"', body, re.M):
                 vals[_reg_unescape(n)] = _reg_unescape(v)
             # A named value that is not a plain string still exists, as "" here: what counts for "URL Protocol" is
@@ -13777,7 +13909,11 @@ def doctor_checks(prefix_arg=None):
             except OSError:
                 pass
             _mm = stamp_mismatch(prefix, _wine)
-            if _mm is not None:
+            _menu = _menu_runtime(prefix) if _mm is not None else None
+            if _menu:
+                check("runtime-prefix-stamp", True, "this prefix is kept on neutron-wine %s, which its menu entries and "
+                      "every launch use (the newest installed is %s)" % (_menu[0], os.path.basename(_mm["runtime"])))
+            elif _mm is not None:
                 _also = _mm["prefix_runtimes"]
                 check("runtime-prefix-stamp", False,
                       "this prefix is stamped for %s but the resolved runtime is %s — launching "
@@ -13860,7 +13996,8 @@ def doctor_checks(prefix_arg=None):
             _skip = ms_skipped()
             _bad = [f"{d}/{n}" for k, (_dl, _m, sha, d, n) in MS_FILES.items()
                     if d and k not in _skip and (_sha256_file(os.path.join(_win, d, n)) is None if k in MS_IF_MISSING
-                                                 else _sha256_file(os.path.join(_win, d, n)) != sha)]
+                                                 else _sha256_file(os.path.join(_win, d, n)) != sha)
+                    and not (d == "Fonts" and _is_ms_font(os.path.join(_win, d, n), sha))]
             # The pinned files alone pass when Microsoft's VC++ installer never finished (Mud-Hut#3): check what only it
             # leaves too, MFC and its registration.
             _vc14 = vc14_missing(prefix)
@@ -13917,9 +14054,9 @@ def doctor_checks(prefix_arg=None):
                       "  — a genuine file is present but CoolType's CACHE offers NO genuine "
                       "Roman face (it serves " +
                       ", ".join(sorted({s[1] for s in stale})) +
-                      "). AE will fail at startup regardless of the files. Fix: delete " +
-                      os.path.dirname(stale[0][2]) + " (Adobe rebuilds it), or run "
-                      "`neutron fonts repair --prefix <prefix>`, which does it for you.")
+                      # Never the cache's folder: Illustrator's is its settings folder.
+                      "). AE will fail at startup regardless of the files. Run `neutron fonts repair "
+                      "--prefix %s`: it removes the stale cache files, and Adobe rebuilds them." % _sh(prefix))
             else:
                 check("cooltype-roman-default", True, detail)
             # The video trio's other startup requirement: the REAL Microsoft core fonts.
@@ -17833,14 +17970,38 @@ def _report_identity():
             [n for n in names if len(n) >= 3], os.uname().nodename)
 
 
-_SECRET_KEYS = (r"access_token|refresh_token|id_token|device_token|client_secret|authorization"
-                r"|password|passwd|api[_-]?key|session[_-]?id")
+# How sign-in secrets look in a log. Between a key and its value: a quote after the key and spaces; the quotes can be
+# single, or escaped (JSON logged inside a string). [ \t], never \s: a rule stays on its line.
+_SECRET_SEP = r"""\\*["']?[ \t]*[:=]>?[ \t]*"""
+_SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
+    # The query and fragment of any link, a program's own scheme too (cavalry://auth/callback?code=...). First, while no
+    # placeholder is in the way.
+    (r"""(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:(?:\\*/){2}[^\s"'<>?#]*[?#])[^\s"'<>]+""", r"\1<query removed>"),
+    (r"""([?&#](?:code|state)=)[^\s"'<>&]+""", r"\1<redacted>"),
+    (r"\beyJ[\w-]{8,}(?:\.[\w-]*)*", "<token>"),                      # a JWT, also one that was cut short
+    (r"""\bBearer\s+[^\s"'\\<>,;]+""", "Bearer <token>"),
+    # Headers whose whole value is the secret: to the end of the line.
+    (r"""(authorization%s)(?![ \t]*\\*["']?Bearer <token>)[^\n]+""" % _SECRET_SEP, r"\1<redacted>"),
+    (r"(cookies?2?%s)[^\n]+" % _SECRET_SEP, r"\1<redacted>"),
+    # Any ...token but .NET's PublicKeyToken, which names an assembly. A quoted value goes up to its closing quote.
+    (r"""(?P<k>(?:(?<![\w-])(?!public_?key_?token)[\w-]*token|client[_-]?secret|password|passwd|api[_-]?key"""
+     r"""|session[_-]?id)%s)"""
+     r"""(?:(?P<e>\\*)(?P<q>["'])(?:(?!(?P=e)(?P=q))(?:\\[^\n]|[^\\\n]))+|(?:\\(?!["'])|[^\s"',&;\\])+)""" % _SECRET_SEP,
+     r"\g<k>\g<e>\g<q><redacted>"),
+    # A sign-in code is long and mixes letters and digits; an exit or error code (0xc0000005, ERR_HTTP2_PROTOCOL_ERROR)
+    # stays readable.
+    (r"""((?<![a-z0-9])(?:auth(?:orization)?[_-]?)?code%s\\*["']?)(?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![\w.~+/=%%-]))"""
+     r"""(?=[^\s"']*[a-z])(?=[^\s"']*[0-9])[\w.~+/=%%-]{20,}"""
+     % _SECRET_SEP, r"\1<redacted>"),
+)]
 
 
 def redact(text, ident=None):
     """`text` with the user's home folder as ~, and their user name, full name, computer name, email
     addresses, sign-in tokens and URL queries replaced by placeholders."""
     homes, user, names, host = ident or _report_identity()
+    for rx, to in _SECRET_RULES:
+        text = rx.sub(to, text)
     for h in homes:
         text = text.replace(h, "~")
     if user:
@@ -17852,10 +18013,6 @@ def redact(text, ident=None):
     if len(host) >= 3:
         text = re.sub(r"\b%s\b" % re.escape(host), "<computer>", text, flags=re.I)
     text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<email>", text)
-    text = re.sub(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*", "<token>", text)
-    text = re.sub(r"(?i)\bBearer\s+[\w.~+/=-]+", "Bearer <token>", text)
-    text = re.sub(r"(?i)(\"?(?:%s)\"?\s*[:=]\s*\"?)[^\"\s,&;]+" % _SECRET_KEYS, r"\1<redacted>", text)
-    text = re.sub(r"(https?://[^\s\"'<>?#]+)\?[^\s\"'<>]+", r"\1?<query removed>", text)
     text = re.sub(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", "<mac>", text)
     return text
 
@@ -18148,8 +18305,9 @@ def _log_header(path, max_lines=20, width=2000):
     return []
 
 
-def _tail_lines(path, n, width=500):
-    """The last `n` lines of a file without reading all of it (single logs reach 137 MB)."""
+def _tail_lines(path, n, width=500, clean=None):
+    """The last `n` lines of a file without reading all of it (single logs reach 137 MB). `clean` (redact) sees more of a
+    long line than the `width` that is kept: a token or name cut in two is no longer recognized."""
     with open(path, "rb") as f:
         f.seek(0, 2)
         size = f.tell()
@@ -18160,6 +18318,8 @@ def _tail_lines(path, n, width=500):
             f.seek(size)
             data = f.read(step) + data
     lines = data.decode("utf-8", "replace").splitlines()[-n:]
+    if clean:
+        lines = [clean(l[:4 * width]) if len(l) > width else l for l in lines]
     return [l if len(l) <= width else l[:width] + " …" for l in lines]
 
 
@@ -18204,7 +18364,7 @@ def cmd_report(args):
                                                   _latest_launch(args.app, args.prefix and prefixes[0]))
     if log and os.path.isfile(log):
         try:
-            tail = _tail_lines(log, args.lines)
+            tail = _tail_lines(log, args.lines, clean=lambda l: redact(l, ident))
             # The header says which runtime, GPUs and settings the session ran with; a short log's tail has it already.
             header = [] if LOG_HEADER_END in tail else _log_header(log)
             mtime = os.path.getmtime(log)
