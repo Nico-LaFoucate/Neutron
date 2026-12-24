@@ -112,7 +112,8 @@ class PluginInstallerOutcome(unittest.TestCase):
         link = os.path.join(self.home, "link")
         os.symlink(self.prefix, link)
         self.assertFalse(self.cli._session_alive(self.prefix))
-        p = subprocess.Popen(["sleep", "30"], env={"WINEPREFIX": link + "/", "PATH": os.environ["PATH"]})
+        p = subprocess.Popen(["C:\\Setup\\setup.exe", "30"], executable="/usr/bin/sleep",
+                             env={"WINEPREFIX": link + "/", "PATH": os.environ["PATH"]})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):                                    # until the child has its own environment

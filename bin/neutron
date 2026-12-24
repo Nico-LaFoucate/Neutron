@@ -6024,6 +6024,20 @@ def _proc_exe_path(pid):
     return ""
 
 
+# Wine's own Linux programs, by the name of their file (Nix wraps a program as .<name>-wrapped).
+_WINE_LOADER_RE = re.compile(r"\.?wine(64)?(server(64|32)?)?(-preloader)?(-wrapped)?")
+
+
+def _is_wine_proc(pid, comm):
+    """Whether the process is one of Wine's: it carries a Windows program's path or name, or it runs from Wine's loader
+    or server. A Linux program that a Windows one opened (a browser for a sign-in link, a PDF viewer) inherits
+    WINEPREFIX and is neither."""
+    argv0 = _proc_read(pid, "cmdline").split(b"\0")[0].decode("utf-8", "replace")
+    return bool(re.match(r"[A-Za-z]:[\\/]", argv0) or argv0.lower().endswith(".exe") or comm in WINE_SYSTEM_PROCS
+                or _WINE_LOADER_RE.fullmatch(comm)
+                or _WINE_LOADER_RE.fullmatch(os.path.basename(_proc_exe_path(pid))))
+
+
 class _PrefixProc(tuple):
     """One process of a prefix: (pid, comm, is_app), plus `zombie_leader`: its main thread has exited while other
     threads still run (_proc_zombie_leader). It is still the prefix's process; os.kill(pid, ...) reaches it."""
@@ -6052,7 +6066,10 @@ def _prefix_procs(prefix):
 
     ⛔ The process may have been started through another spelling of the prefix's path (the prefixes folder moved to
     another drive and linked back, a symlinked /home), so a WINEPREFIX that is not the same text is compared resolved.
-    2026-12-23: the text alone missed an open app, and `update` and `prefix remove` went on under it."""
+    2026-12-23: the text alone missed an open app, and `update` and `prefix remove` went on under it.
+
+    ⛔ Wine's processes only (_is_wine_proc). 2026-12-23: a browser or viewer an app had opened inherits its
+    WINEPREFIX, so the last app's teardown waited 40 s for it and then SIGKILLed it."""
     out = []
     real, same = os.path.realpath(prefix), {prefix.rstrip("/"): True}
 
@@ -6072,6 +6089,8 @@ def _prefix_procs(prefix):
                 continue
             with open(f"/proc/{p}/comm") as f:
                 comm = f.read().strip()
+            if not _is_wine_proc(int(p), comm):
+                continue
             proc = _PrefixProc((int(p), comm, comm not in WINE_SYSTEM_PROCS))
             proc.zombie_leader = _proc_zombie_leader(int(p))
             out.append(proc)

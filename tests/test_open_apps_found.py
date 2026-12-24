@@ -4,6 +4,8 @@
   * A prefix reached through a symlink (the prefixes folder moved to a bigger drive and linked back, a symlinked
     /home): an app started through one spelling of the path is open under every spelling. `update` re-provisioned and
     `prefix remove` moved such a prefix under a running app.
+  * Only Wine's processes: a browser, viewer or editor an app opened inherits the app's WINEPREFIX, and the full
+    teardown killed it.
 
 Nothing here starts wine: the "processes" are `sleep` children with a chosen WINEPREFIX and argv[0], as in
 test_identity.py.
@@ -16,6 +18,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -91,6 +95,50 @@ class ThroughASymlink(Case):
             rc, out = _json(N.cmd_prefix_remove, path=self.link, yes=True)
         self.assertEqual(rc, N.EX_RUNNING, out)
         self.assertEqual(out["running"], ["Photoshop.exe"])
+
+
+IPCBROKER = "C:\\Program Files (x86)\\Common Files\\Adobe\\Adobe Desktop Common\\IPCBox\\AdobeIPCBroker.exe"
+
+
+class NativePrograms(Case):
+    def setUp(self):
+        super().setUp()
+        self.prefix = os.path.join(self.tmp, "pfx")
+        os.makedirs(os.path.join(self.prefix, "drive_c"))
+
+    def run_as(self, exe_name, argv):
+        """A copy of `sleep` called `exe_name`, started with `argv`: what /proc/<pid>/exe and comm say is its name."""
+        exe = os.path.join(self.tmp, exe_name)
+        shutil.copy("/usr/bin/sleep", exe)
+        p = subprocess.Popen(argv, executable=exe, env=dict(os.environ, WINEPREFIX=self.prefix))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p.pid
+
+    def test_only_wine_processes_are_listed(self):
+        browser = _spawn(self, self.prefix, "/usr/lib/firefox/firefox")
+        viewer = _spawn(self, self.prefix, "okular")
+        self.assertEqual(self.pids(self.prefix) & {browser, viewer}, set())
+        wine = {_spawn(self, self.prefix, PHOTOSHOP), _spawn(self, self.prefix, "HarmonyPremium.exe"),
+                # `wine <file>` keeps the path it was given; a name without .exe is known by the loader it runs from.
+                _spawn(self, self.prefix, self.prefix + "/drive_c/Tool/tool.exe"),
+                self.run_as("wine-preloader", ["winecfg", "60"]), self.run_as("wine64", ["wine64", "60"]),
+                self.run_as("wineserver", ["/opt/wine/bin/wineserver", "60"])}
+        self.assertEqual(self.pids(self.prefix), wine)
+
+    def test_full_teardown_leaves_a_browser_alone(self):
+        browser = subprocess.Popen(["sleep", "60"], env=dict(os.environ, WINEPREFIX=self.prefix))
+        self.addCleanup(browser.wait)
+        self.addCleanup(browser.kill)
+        helper = subprocess.Popen([IPCBROKER, "60"], executable="/usr/bin/sleep",
+                                  env=dict(os.environ, WINEPREFIX=self.prefix))
+        self.addCleanup(helper.kill)
+        with mock.patch.object(N, "resolve_wine", lambda: (None, False)):
+            _rc, out = _json(N.cmd_teardown, prefix=self.prefix, app=None, force=False, grace=1)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["killed"], 1)
+        self.assertEqual(helper.wait(timeout=5), -9)
+        self.assertIsNone(browser.poll(), "teardown killed a Linux program that only inherited WINEPREFIX")
 
 
 if __name__ == "__main__":
