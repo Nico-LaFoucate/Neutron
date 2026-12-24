@@ -1205,7 +1205,7 @@ def _resolve_app_exe(prefix, exe_rel):
     pat_rel = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '*', exe_rel, count=1)
     if pat_rel == exe_rel:
         return literal  # no version segment to generalize
-    hits = [h for h in glob.glob(os.path.join(prefix, pat_rel)) if os.path.isfile(h)]
+    hits = [h for h in glob.glob(os.path.join(glob.escape(prefix), pat_rel)) if os.path.isfile(h)]
     if not hits:
         return literal
     def _year(h):
@@ -1252,7 +1252,7 @@ def _app_exe_variants(prefix, exe_rel):
         out.append(literal)
     pat_rel = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '*', exe_rel, count=1)
     if pat_rel != exe_rel:
-        out += [h for h in sorted(glob.glob(os.path.join(prefix, pat_rel)))
+        out += [h for h in sorted(glob.glob(os.path.join(glob.escape(prefix), pat_rel)))
                 if os.path.isfile(h) and h not in out]
     return out
 
@@ -2383,7 +2383,7 @@ def find_debug_database(prefix, user):
     base = os.path.join(
         prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe"
     )
-    hits = glob.glob(os.path.join(base, "Premiere Pro", "*", "Debug Database.txt"))
+    hits = glob.glob(os.path.join(glob.escape(base), "Premiere Pro", "*", "Debug Database.txt"))
     # Exclude non-live copies defensively (glob above already avoids .bak,
     # but be explicit in case of odd layouts).
     hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
@@ -2420,8 +2420,8 @@ def find_debug_databases(prefix, user):
     appsdir = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
     out = []
     for label, subdir, instglob in DISPLAY_FIX_APPS:
-        installed = bool(glob.glob(os.path.join(appsdir, instglob)))
-        hits = glob.glob(os.path.join(base, subdir, "*", "Debug Database.txt"))
+        installed = bool(glob.glob(os.path.join(glob.escape(appsdir), instglob)))
+        hits = glob.glob(os.path.join(glob.escape(base), subdir, "*", "Debug Database.txt"))
         hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
 
         # 🚨 Pick the REAL database, not the highest version number.
@@ -2473,7 +2473,7 @@ def _display_fix_pref_dir(prefix, user, label):
         return None
     _, subdir, instglob = entry
     base = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe", subdir)
-    existing = [d for d in glob.glob(os.path.join(base, "*")) if os.path.isdir(d)]
+    existing = [d for d in glob.glob(os.path.join(glob.escape(base), "*")) if os.path.isdir(d)]
     if existing:
         def vkey(p):
             try:
@@ -2482,7 +2482,7 @@ def _display_fix_pref_dir(prefix, user, label):
                 return (0,)
         existing.sort(key=vkey, reverse=True)
         return existing[0]
-    inst = glob.glob(os.path.join(prefix, "drive_c", "Program Files", "Adobe", instglob))
+    inst = glob.glob(os.path.join(glob.escape(prefix), "drive_c", "Program Files", "Adobe", instglob))
     for d in inst:
         m = re.search(r"\b(20\d\d)\b", os.path.basename(d))
         if m:
@@ -6544,7 +6544,7 @@ def _apply_display_fix_apps(prefix, user, running):
         # version (PREMIERE_DIRECTX_DISPLAY_FROM), so every one is set, not only the highest.
         dbgs = [dbg] if dbg else []
         if label == "premiere" and dbg:
-            dbgs = sorted(h for h in glob.glob(os.path.join(os.path.dirname(os.path.dirname(dbg)), "*",
+            dbgs = sorted(h for h in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(dbg))), "*",
                                                             "Debug Database.txt"))
                           if ".bak" not in h and "Team Projects" not in h)
         if dbgs:
@@ -6754,7 +6754,7 @@ def ensure_photoshop_wintab(prefix):
     appsdir = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
     roaming = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe")
     done = []
-    for inst in sorted(glob.glob(os.path.join(appsdir, "Adobe Photoshop *"))):
+    for inst in sorted(glob.glob(os.path.join(glob.escape(appsdir), "Adobe Photoshop *"))):
         if not os.path.isfile(os.path.join(inst, "Photoshop.exe")):
             continue
         name = os.path.basename(inst)                       # "Adobe Photoshop 2026"
@@ -13667,7 +13667,7 @@ def plugin_dir(prefix, kind, app_id=None):
     if not (root and sub):
         return None
     if "*" in sub:
-        hits = sorted(glob.glob(os.path.join(root, *sub)))
+        hits = sorted(glob.glob(os.path.join(glob.escape(root), *sub)))
         return hits[0] if hits else None
     return os.path.join(root, *sub)
 
@@ -13815,7 +13815,7 @@ def uxp_migrate_to_user_folder(prefix):
         return moved
     drive = os.path.join(prefix, "drive_c")
     src_root, dest_root = os.path.join(drive, *PLUGIN_UXP_DIR), os.path.join(drive, "users", user, *PLUGIN_UXP_USER_DIR)
-    for d in sorted(glob.glob(os.path.join(src_root, "*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(src_root), "*"))):
         name = os.path.basename(d)
         m = _uxp_manifest(d) if not name.startswith(".") else None
         if not (m and m.get("id")):
@@ -13825,7 +13825,7 @@ def uxp_migrate_to_user_folder(prefix):
         listed = [ids for ids in listed if ids is not None]
         if not listed or any(m["id"] in ids for ids in listed):
             continue   # no registry yet (the folder still loads), or Adobe's own plugin
-        if glob.glob(os.path.join(dest_root, glob.escape(m["id"]) + "_*")):
+        if glob.glob(os.path.join(glob.escape(dest_root), glob.escape(m["id"]) + "_*")):
             continue   # a per-user copy exists (a newer `plugins install`): never two copies
         try:
             os.makedirs(dest_root, exist_ok=True)
@@ -13869,7 +13869,7 @@ def _install_ccx(prefix, path):
     # Two versions side by side would both load: the new one replaces every other version, by rename, so an app
     # that has the old one open keeps its files.
     replaced = False
-    for old in sorted(glob.glob(os.path.join(dest_root, glob.escape(pid) + "_*"))):
+    for old in sorted(glob.glob(os.path.join(glob.escape(dest_root), glob.escape(pid) + "_*"))):
         if _uxp_manifest(old) and _uxp_manifest(old).get("id") == pid:
             gone = os.path.join(dest_root, ".neutron-old-" + os.path.basename(old))
             shutil.rmtree(gone, ignore_errors=True)
@@ -13883,14 +13883,14 @@ def _install_ccx(prefix, path):
                APP_PROFILES[a]["name"] for a in installed)}
     # The other versions of this plugin an earlier Neutron put into the all-users folder, and any of its plugins the
     # app no longer reads there.
-    for old in sorted(glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, glob.escape(pid) + "_*"))):
+    for old in sorted(glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, glob.escape(pid) + "_*"))):
         if old != final and (_uxp_manifest(old) or {}).get("id") == pid and not any(
                 pid in (_uxp_registry_ids(r) or ()) for r in glob.glob(os.path.join(
-                    prefix, "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))):
+                    glob.escape(prefix), "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))):
             shutil.rmtree(old, ignore_errors=True)
             out["replaced"] = True
     uxp_migrate_to_user_folder(prefix)
-    reg = [r for h in hosts for r in glob.glob(os.path.join(dest_root, "..", "..", "PluginsInfo", "v1",
+    reg = [r for h in hosts for r in glob.glob(os.path.join(glob.escape(dest_root), "..", "..", "PluginsInfo", "v1",
                                                            glob.escape(h) + ".json"))]
     if reg:
         out["note"] = ("Adobe's per-user plugin registry exists in this prefix (%s), and an app that has one loads only "
@@ -14256,8 +14256,8 @@ def _listdir(d):
 def plugins_inventory(prefix):
     """What third-party plugins the prefix holds, by place."""
     inv = {"extensions": [], "uxp": [], "shared": [], "vst3": [], "programs": _installed_programs(prefix), "apps": {}}
-    for d in sorted(glob.glob(os.path.join(plugin_dir(prefix, "uxp"), "*")) +
-                    glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, "*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(plugin_dir(prefix, "uxp")), "*")) +
+                    glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, "*"))):
         m = _uxp_manifest(d)
         if m and not os.path.basename(d).startswith("."):
             inv["uxp"].append({"id": m.get("id"), "name": m.get("name") or m.get("id"),
@@ -14971,7 +14971,7 @@ def _shortcut_dirs(prefix):
     dc = os.path.join(prefix, "drive_c")
     out = [(os.path.join(dc, "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"), True),
            (os.path.join(dc, "users", "Public", "Desktop"), False)]
-    for u in sorted(glob.glob(os.path.join(dc, "users", "*"))):
+    for u in sorted(glob.glob(os.path.join(glob.escape(dc), "users", "*"))):
         if os.path.basename(u) != "Public":
             out += [(os.path.join(u, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs"), True),
                     (os.path.join(u, "Desktop"), False)]
