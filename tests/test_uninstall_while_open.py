@@ -57,7 +57,7 @@ class OpenApps(Case):
         for extra in ((), ("--delete-prefixes",)):
             out = self.refused("uninstall", "--yes", *extra)
             self.assertEqual(out["running"], ["photoshop"])
-            self.assertIn(self.adobe, out["reason"])
+            self.assertIn("Photoshop in " + self.adobe, out["reason"])
         self.assertIsNone(app.poll())
 
     def test_leftover_helpers_are_closed_first(self):
@@ -70,9 +70,11 @@ class OpenApps(Case):
 
     def test_refused_while_another_prefix_runs_on_the_runtime(self):
         """A prefix Neutron did not record: nothing in it is closed, and its Wine is not deleted."""
-        app = self.run_from_runtime("C:\\Tool\\tool.exe", prefix=os.path.join(self.home, "by-hand"))
+        by_hand = os.path.join(self.home, "by-hand")
+        app = self.run_from_runtime("C:\\Tool\\tool.exe", prefix=by_hand)
         out = self.refused("uninstall", "--yes")
         self.assertEqual(out["running"], ["tool.exe"])
+        self.assertIn("neutron teardown --prefix " + by_hand, out["reason"])
         self.assertIsNone(app.poll())
 
     def test_the_plan_is_shown_with_an_app_open(self):
@@ -94,7 +96,8 @@ class MudHutDownloading(Case):
         open(os.path.join(d, "lock"), "w").close()                     # as an earlier job left it
         with open(os.path.join(d, "job.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.procs.append(subprocess.Popen([exe, "60"], pass_fds=[lock.fileno()]))
+            self.procs.append(subprocess.Popen([exe, "60"], pass_fds=[lock.fileno()],
+                                               env=dict(os.environ, **self.env)))
 
     def test_uninstall_refuses(self):
         cache = os.path.join(self.env["XDG_CACHE_HOME"], "mudhut", "PHSP-27.0-win64")
@@ -109,6 +112,7 @@ class MudHutDownloading(Case):
         self.hold(self.adobe)
         out = self.refused("prefix", "remove", self.adobe, "--yes")
         self.assertIn("being installed", out["reason"])
+        self.assertTrue(out["reason"].endswith("then remove the prefix."), out["reason"])
 
     def test_the_apps_can_still_be_opened(self):
         self.hold(self.adobe)
@@ -128,6 +132,21 @@ class MudHutDownloading(Case):
         self.hold(os.path.join(self.home, "Neutron-Prefixes", "New"), exe=mudhut)
         out = self.refused("uninstall", "--yes")
         self.assertIn("Mud Hut is working", out["reason"])
+
+    def test_a_packaged_mud_hut_between_two_downloads(self):
+        mudhut = os.path.join(self.home, "usr", "bin", "mudhut")
+        os.makedirs(os.path.dirname(mudhut))
+        shutil.copy("/usr/bin/sleep", mudhut)
+        self.hold(os.path.join(self.home, "Neutron-Prefixes", "New"), exe=mudhut)
+        self.assertIn("Mud Hut is working", self.refused("uninstall", "--yes")["reason"])
+
+    def test_a_mud_hut_with_another_cache_folder_is_not_ours(self):
+        mudhut = os.path.join(self.home, "usr", "bin", "mudhut")
+        os.makedirs(os.path.dirname(mudhut))
+        shutil.copy("/usr/bin/sleep", mudhut)
+        self.env = dict(self.env, XDG_CACHE_HOME=os.path.join(self.home, "elsewhere"))
+        self.hold(os.path.join(self.home, "Other"), exe=mudhut)
+        self.assertFalse(self.cli._mudhut_at_work())
 
     def test_a_download_with_a_packaged_mud_hut(self):
         """/usr/bin/mudhut: known by the download it has open."""

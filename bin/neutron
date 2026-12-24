@@ -2232,25 +2232,33 @@ def mudhut_job(prefix):
 
 def _mudhut_at_work():
     """Whether Mud Hut runs a job in ANY prefix: a first install's prefix is recorded only when the install ends. True
-    when a Mud Hut from Neutron's own folder has a job's lock open, or when anything has one of its downloads open."""
+    when a Mud Hut has a job's lock open, or when anything has one of its downloads open."""
     if _files_open_in(os.path.join(CACHE_HOME, "mudhut")):
         return True
-    for pid in _processes_under(os.path.join(NEUTRON_DATA_DIR, "bin")):
+    for pid in (p for p in os.listdir("/proc") if p.isdigit()):
+        # Neutron's own copy, a package's (.mudhut-wrapped on Nix) or one built from source. One with another cache
+        # folder is not this Neutron's.
+        if not re.fullmatch(r"mudhut|\.mudhut-wrapped", os.path.basename(_proc_exe_path(pid)).replace(" (deleted)", "")):
+            continue
+        cache = _proc_env_var(pid, "XDG_CACHE_HOME") or os.path.join(_proc_env_var(pid, "HOME") or "", ".cache")
+        if os.path.realpath(cache) != os.path.realpath(CACHE_HOME):
+            continue
         try:
-            for fd in os.listdir("/proc/%d/fd" % pid):
-                if os.readlink("/proc/%d/fd/%s" % (pid, fd)).endswith(("/.mudhut/job.lock", "/.mudhut/lock")):
+            for fd in os.listdir("/proc/%s/fd" % pid):
+                if os.readlink("/proc/%s/fd/%s" % (pid, fd)).endswith(("/.mudhut/job.lock", "/.mudhut/lock")):
                     return True
         except OSError:
             pass
     return False
 
 
-def _mudhut_busy_sentence(info):
-    """'Adobe apps in this prefix are being updated (Photoshop). ...' for launch's refusal."""
+def _mudhut_busy_sentence(info, then="open the app again"):
+    """'Adobe apps in this prefix are being updated (Photoshop). ...' for launch's refusal, and with another `then` for
+    a command that opens nothing."""
     names = [APP_PROFILES.get(a, {}).get("name", a).replace(" (experimental)", "") for a in (info.get("apps") or [])]
     what = {"install": "installed", "rollback": "put back to an earlier version"}.get(info.get("command"), "updated")
-    return ("Adobe apps in this prefix are being %s%s. Wait for that to finish, then open the app again."
-            % (what, " (%s)" % ", ".join(names) if names else ""))
+    return ("Adobe apps in this prefix are being %s%s. Wait for that to finish, then %s."
+            % (what, " (%s)" % ", ".join(names) if names else "", then))
 
 
 def cmd_prefix_list(args):
@@ -9153,7 +9161,8 @@ def cmd_prefix_remove(args):
                        "its own." % prefix}, EX_FAIL, args.json)
     busy = mudhut_job(prefix)
     if busy is not None:
-        die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+        die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy, "remove the prefix")}, EX_RUNNING,
+            args.json)
     open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
     if open_:
         die({"ok": False, "prefix": prefix, "running": open_,
@@ -19365,16 +19374,24 @@ def cmd_uninstall(args):
     busy = {p: _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p) for p in prefixes}
     busy = {p: names or (["another Neutron command"] if _neutron_at_work(p) else []) for p, names in busy.items()}
     if any(busy.values()):
-        die({"ok": False, "reason": "close the Adobe apps first; they are running in "
-             + ", ".join(p for p in prefixes if busy[p]), "running": sorted({n for ns in busy.values() for n in ns})},
-            EX_RUNNING, args.json)
+        def shown(p):
+            names = {**{a: prof["name"] for a, prof in APP_PROFILES.items()},
+                     **{"program-" + x["id"]: x.get("name") or x["id"] for x in _load_programs(p)}}
+            return "%s in %s" % (", ".join(sorted({names.get(n, n) for n in busy[p]})), p)
+        die({"ok": False, "reason": "close what is running first: %s" % "; ".join(shown(p) for p in prefixes if busy[p]),
+             "running": sorted({n for ns in busy.values() for n in ns})}, EX_RUNNING, args.json)
     for p in prefixes:
         if _prefix_procs(p):                    # Adobe's helpers, which outlive the apps, and Wine's own processes
             cmd_teardown(argparse.Namespace(prefix=p, json=True, force=False, grace=25, app=None), _emitted=True)
-    using = sorted({_proc_image(pid) or str(pid) for pid in _processes_under(NEUTRON_RUNTIMES_DIR)})
-    if using:                                   # a prefix that is not one of Neutron's, or one just opened
-        die({"ok": False, "reason": "something is still running on Neutron's Wine (%s). Close it, then uninstall."
-             % ", ".join(using), "running": using}, EX_RUNNING, args.json)
+    # A prefix that is not one of Neutron's, one just opened, or (to be deleted) one that did not close.
+    using = set(_processes_under(NEUTRON_RUNTIMES_DIR)) | {x[0] for p in prefixes for x in _prefix_procs(p)}
+    if using:
+        names = sorted({_proc_image(pid) or str(pid) for pid in using})
+        where = sorted({_proc_env_var(pid, "WINEPREFIX") or "" for pid in using} - {""})
+        die({"ok": False, "reason": "something is still running on Neutron's Wine (%s). Close it, then uninstall.%s"
+             % (", ".join(names), " If it has no window, run: " + "; ".join(
+                 "neutron teardown --prefix %s" % _sh(p) for p in where) if where else ""), "running": names},
+            EX_RUNNING, args.json)
     if del_prefixes:
         plan["remove"] = removal(False) + links + entries + icons + mime + prefixes
         plan["kept_for_your_prefixes"] = []
