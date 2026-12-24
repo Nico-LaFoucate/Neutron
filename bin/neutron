@@ -2220,6 +2220,23 @@ def mudhut_busy(prefix):
         os.close(fd)
 
 
+def _called_by_mudhut(prefix):
+    """True when Mud Hut started this command as a part of its job in `prefix`: one of the processes that started this
+    one is named mudhut, or has the lock mudhut_busy() looks at open."""
+    lock = os.path.realpath(os.path.join(prefix, ".mudhut", "lock"))
+    for pid in _self_and_ancestors() - {os.getpid()}:
+        try:
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() == "mudhut":
+                    return True
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == lock:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def _mudhut_busy_sentence(info):
     """'Adobe apps in this prefix are being updated (Photoshop). ...' for launch's refusal."""
     names = [APP_PROFILES.get(a, {}).get("name", a).replace(" (experimental)", "") for a in (info.get("apps") or [])]
@@ -7672,6 +7689,19 @@ def _run_ms_installer(wine, prefix, key, args=("/q",)):
     return r.returncode
 
 
+def _copy_into_place(src, dst):
+    """Copy `src` over `dst` by a rename, so a program that has the old file open keeps it whole, and an interrupted copy
+    leaves the old file."""
+    tmp = f"{dst}.neutron-{os.getpid()}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def install_microsoft(wine, prefix, as_json=True, vc2013=False):
     """Install the Microsoft components into a prefix. Idempotent; downloads anything not yet
     cached. VC++ 2015-2022 runs through Microsoft's own installer (Adobe's installers look for
@@ -7723,7 +7753,7 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             done.setdefault("kept_existing", []).append(f"{pdir}/{name}")
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(_ms_cached(sha), dst)
+        _copy_into_place(_ms_cached(sha), dst)
         done["copied"] += 1
         fonts_copied = fonts_copied or pdir == "Fonts"
     if fonts_copied:
@@ -7736,7 +7766,7 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             p = os.path.join(win, scope, n)
             src = os.path.join(rt_root, "lib", "wine", pedir, n)
             if os.path.isfile(p) and not _is_wine_builtin(p) and os.path.isfile(src):
-                shutil.copyfile(src, p)
+                _copy_into_place(src, p)
                 done["restored_wine_builtins"].append(f"{scope}/{n}")
 
     overrides = dict(MS_OVERRIDES)
@@ -8144,7 +8174,7 @@ def stage_natives(wine, prefix):
             continue
         else:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(os.path.join(rt, row["file"]), dst)
+            _copy_into_place(os.path.join(rt, row["file"]), dst)
             staged.append(name)
         overrides.update(row["override"])
         record[name] = {"path": name, "sha256": row["sha256"], "override": dict(row["override"])}
@@ -8295,10 +8325,24 @@ def cmd_prefix_provision(args):
     wine, is_neutron = resolve_wine()
     if not wine:
         die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
-    if not _lock_folder(prefix):
+    # ⛔ Never under an open app or beside a running install: provisioning replaces the DLLs they use and restarts the
+    # Wine session. `update` skips such a prefix for the same reason. Mud Hut's own call passes (it made sure that nothing
+    # is open, and its lock is what mudhut_busy sees); when another provision runs it waits, so its job can finish.
+    by_mudhut = _called_by_mudhut(prefix)
+    if not _lock_folder(prefix, wait=600 if by_mudhut else 1.0):
         die({"ok": False, "prefix": prefix,
              "reason": "this prefix is already being set up by another Neutron command. Wait for it to finish, then try "
                        "again. Nothing was changed."}, EX_RUNNING, args.json)
+    running = [] if by_mudhut else _busy_for_provision(prefix)
+    if running:
+        why = ("Mud Hut is working in this prefix. Wait for it to finish, then try again."
+               if running[0].startswith("Mud Hut ") else
+               "close %s first: this replaces files that everything open in the prefix uses."
+               % ", ".join(_busy_names(running)))
+        if set(running) <= set(_third_party_names(prefix)):      # nothing with a document in it: maybe no window at all
+            why += " If it has no window, `neutron teardown --prefix %s` closes it." % _sh(prefix)
+        die({"ok": False, "prefix": prefix, "running": running, "reason": why + " Nothing was changed."},
+            EX_RUNNING, args.json)
     remember_prefix(prefix)
 
     steps = []
@@ -8307,8 +8351,9 @@ def cmd_prefix_provision(args):
     # Photoshop; CCXProcess and node, which the apps start) outlive the app, so the prefix's wine
     # session never ends and every wineserver_wait below sat out its 240 s behind them (release
     # test, 2026-10-07: 495 s instead of 27). With no Adobe app open, close the session first;
-    # with one open, leave it alone. A third-party program the user still runs (the Mister Horse Product Manager,
-    # installing a pack) keeps the session too: closing it is the same wineserver -k as the last app's teardown.
+    # with one open (only Mud Hut's call gets here then), leave it alone. A third-party program the user still runs (the
+    # Mister Horse Product Manager, installing a pack) keeps the session too: closing it is the same wineserver -k as the
+    # last app's teardown.
     leftover = [_proc_win_exe(pid).rsplit("/", 1)[-1] or c
                 for pid, c, is_app in _prefix_procs(prefix) if is_app]
     if leftover and not (_running_app_ids(prefix) or _running_program_ids(prefix) or _third_party_names(prefix)):
@@ -18931,8 +18976,11 @@ def cmd_setup(args, updating=False):
     if needs_cli:
         out["needs_newer_cli"] = needs_cli
     if updating:
-        out["prefixes_on_older_runtimes"] = _prefixes_behind(inst.get("neutron_wine"),
-                                                             [x["prefix"] for x in left])
+        out["prefixes_on_older_runtimes"] = _prefixes_behind(
+            inst.get("neutron_wine"), [x["prefix"] for x in left],
+            busy=next((s.get("skipped") or [] for s in steps if s["step"] == "prefixes"), []),
+            update="neutron update" + (" --runtime-version " + args.runtime_version
+                                       if getattr(args, "runtime_version", None) else ""))
         out["prefixes_left_on_test_builds"] = left
     if args.json:
         emit(out, True, streaming=getattr(args, "progress", False))
@@ -18944,6 +18992,10 @@ def cmd_setup(args, updating=False):
         if not out["ok"]:
             print("[neutron] " + setup_rerun_hint(updating))
         for p in out.get("prefixes_on_older_runtimes", []):
+            if p.get("running"):
+                print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}, because something is open in "
+                      f"it ({', '.join(_busy_names(p['running']))}); close it, then run: {p['command']}")
+                continue
             print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}; move it to "
                   f"{p['latest']} with: {p['command']}")
         for p in out.get("prefixes_left_on_test_builds", []):
@@ -19139,6 +19191,12 @@ def _busy_for_provision(prefix):
 _PROVISION_PROBLEMS = {}        # prefix -> what its last _provision_quietly could not do, for the step's detail
 
 
+def _busy_names(running):
+    """_busy_for_provision's list in the words a user knows: "photoshop" -> "Photoshop"."""
+    return [APP_PROFILES[a]["name"].replace(" (experimental)", "") if a in APP_PROFILES else a[len("program-"):]
+            if a.startswith("program-") else a for a in running]
+
+
 def _provision_quietly(prefix, version):
     """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded. The steps
     that failed go in _PROVISION_PROBLEMS, for a provision that succeeded without an optional one too."""
@@ -19276,7 +19334,7 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     return step
 
 
-def _prefixes_behind(version=None, left=()):
+def _prefixes_behind(version=None, left=(), busy=(), update="neutron update"):
     """Discovered prefixes whose stamp is not that of `version`: the runtime `neutron update` just
     installed and moved the prefixes to (the release GitHub marks Latest, or --runtime-version).
     Default, or when that runtime is not installed: the CLI's default runtime.
@@ -19285,7 +19343,9 @@ def _prefixes_behind(version=None, left=()):
     11.10-128, then plain `neutron update` to the Latest 11.10-127), the pre-release is still
     installed and newer, and this used to tell the user to move every prefix the update had just
     moved back onto it again. `command` pins the version whenever a plain `neutron prefix
-    provision` would pick a different runtime (it takes the newest installed)."""
+    provision` would pick a different runtime (it takes the newest installed).
+    `busy`: the ones update skipped because something is open in them ({"prefix", "running"}, _reprovision_prefixes).
+    Their `command` is `update` again, once that is closed, and `running` says what it is."""
     latest = version
     if not latest or not os.path.isfile(os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{latest}",
                                                      "bin", "wine")):
@@ -19306,6 +19366,10 @@ def _prefixes_behind(version=None, left=()):
         elif _pinned_elsewhere(p, latest):  # same stamp, menu entries launch another runtime (_pinned_elsewhere)
             out.append({"prefix": p, "runtime": ", ".join(_pinned_elsewhere(p, latest)),
                         "latest": latest, "command": f"{pin}neutron prefix provision {p}"})
+    open_in = {b["prefix"]: b["running"] for b in busy}
+    for e in out:
+        if e["prefix"] in open_in:
+            e.update(command=update, running=open_in[e["prefix"]])
     return out
 
 

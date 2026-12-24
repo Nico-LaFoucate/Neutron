@@ -6,13 +6,18 @@ that could not be downloaded and a damaged runtime DLL were only visible in one 
 Collider and Mud Hut said the prefix was ready.
 N7: two provisions of one prefix, or two setups/updates, ran at once: the second closed the first one's Wine session in
 the middle of wineboot or a Microsoft installer, and both reported success.
+N6: provision went ahead with an Adobe app open, or while Mud Hut installed one, and replaced the DLLs under it. `update`
+printed that very command for the prefixes it had skipped because an app was open. Mud Hut's own calls pass: it calls
+`neutron prefix provision` while it holds its lock on the prefix.
 
 Nothing here starts Wine: every step of the recipe that would is replaced, and `wine` is a shell script.
 Run:  python3 tests/test_provision_guards.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import fcntl
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -20,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -273,6 +279,84 @@ class Locks(Base):
         self.assertTrue(self.cli._lock_folder(self.home))
         self.assertTrue(self.cli._lock_folder(self.home))
         self.assertFalse(self.cli._locked_elsewhere(self.home))
+
+
+class Busy(Base):
+    def mudhut_lock(self):
+        d = os.path.join(self.p, ".mudhut")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "lock")
+
+    def test_an_open_app_is_named_and_nothing_starts(self):
+        for ids, programs, others, names in ((["photoshop"], [], [], "Photoshop"), ([], ["program-tool"], [], "tool"),
+                                             ([], [], ["ProductManager.exe"], "ProductManager.exe")):
+            for argv in ((self.p,), ("--microsoft-only", self.p)):
+                with self.subTest(open=names, argv=argv[:-1]):
+                    rc, out = self.provision(*argv, _running_app_ids=ids, _running_program_ids=programs,
+                                             _third_party_names=others)
+                    self.assertEqual((rc, out["ok"], out["running"]), (self.cli.EX_RUNNING, False, ids + programs + others))
+                    self.assertIn(names, out["reason"])
+                    self.assertFalse(self.ran())
+        self.assertFalse(self.cli._provision_incomplete(self.p))
+
+    def test_refused_while_mud_hut_works_in_the_prefix(self):
+        with open(self.mudhut_lock(), "w") as f:
+            child = subprocess.Popen(["flock", "-x", "-o", f.name, "sleep", "30"])
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+        for _ in range(100):
+            if self.cli.mudhut_busy(self.p) is not None:
+                break
+            time.sleep(0.05)
+        rc, out = self.provision()
+        self.assertEqual((rc, out["ok"]), (self.cli.EX_RUNNING, False), out)
+        self.assertIn("Mud Hut", out["reason"])
+        self.assertFalse(self.ran())
+
+    def test_mud_huts_own_call_passes(self):
+        # The process that holds the lock is one that started this provision. Here: this test holds it and runs the CLI
+        # through a shell, as a wrapper script would. No runtime there, so the answer past the guards is EX_DEP or ours.
+        code = ("import importlib.machinery, importlib.util, sys; l = importlib.machinery.SourceFileLoader('n', sys.argv[1]);"
+                "n = importlib.util.module_from_spec(importlib.util.spec_from_loader('n', l)); l.exec_module(n);"
+                "print(n._called_by_mudhut(sys.argv[2]), n.mudhut_busy(sys.argv[2]) is not None)")
+
+        def ask():
+            return subprocess.run(["sh", "-c", '"$@"; true', "x", sys.executable, "-c", code, _CLI, self.p],
+                                  env={**os.environ, **self.env}, capture_output=True, text=True, timeout=60).stdout.split()
+        with open(self.mudhut_lock(), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual(ask(), ["True", "True"])
+            self.assertFalse(self.cli._called_by_mudhut(self.prefix("Other")), "only for the prefix it works in")
+        self.assertEqual(ask(), ["False", "False"])
+        with mock.patch.object(self.cli, "_called_by_mudhut", return_value=True), \
+                mock.patch.object(self.cli, "mudhut_busy", return_value={"command": "install"}):
+            rc, out = self.provision(_running_app_ids=["photoshop"])
+        self.assertEqual((rc, out["ok"]), (0, True), out)
+
+    def test_update_tells_to_close_the_app_not_to_provision(self):
+        p = self.prefix("Older", stamp=4000)
+        busy = [{"prefix": p, "running": ["photoshop"]}]
+        with mock.patch.object(self.cli, "neutron_prefixes", return_value=[p]), mock.patch.dict(os.environ, self.env):
+            got = self.cli._prefixes_behind(VER, busy=busy)
+            self.assertEqual([(e["prefix"], e["command"], e["running"]) for e in got], [(p, "neutron update", ["photoshop"])])
+            self.assertEqual(self.cli._prefixes_behind(VER)[0]["command"], "neutron prefix provision " + p)
+
+    def test_a_dll_is_replaced_never_written_in_place(self):
+        # A running app has the old file mapped: writing into it changes the code it runs.
+        src, dst = os.path.join(self.home, "new.dll"), os.path.join(self.p, "drive_c", "windows", "d3d11.dll")
+        for path, text in ((src, "new"), (dst, "old")):
+            with open(path, "w") as f:
+                f.write(text)
+        with open(dst) as mapped:
+            self.cli._copy_into_place(src, dst)
+            self.assertEqual(mapped.read(), "old")
+        with open(dst) as f:
+            self.assertEqual(f.read(), "new")
+        with self.assertRaises(OSError):
+            self.cli._copy_into_place(os.path.join(self.home, "missing"), dst)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), ["d3d11.dll"])
+        for fn in (self.cli.stage_natives, self.cli.install_microsoft):
+            self.assertNotIn("shutil.copyfile", inspect.getsource(fn))
 
 
 if __name__ == "__main__":
