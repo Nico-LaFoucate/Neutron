@@ -1307,7 +1307,7 @@ def _vkd3d_cache_dir(prefix):
     import hashlib
     try:
         real = os.path.realpath(prefix)
-        tag = "%s-%s" % (_prefix_slug(real), hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
+        tag = "%s-%s" % (_prefix_name_slug(real), hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
         d = os.path.join(CACHE_HOME, VKD3D_CACHE_SUBDIR, tag)
         os.makedirs(d, exist_ok=True)
         return d
@@ -11521,6 +11521,30 @@ def retire_superseded_entries(apps_dir, app_ids, prefix):
 
 
 
+def _prefix_name_slug(prefix):
+    """The prefix's folder name in lowercase letters, digits and dashes; "prefix" when nothing of it is left (a name in
+    Chinese or Cyrillic). Two prefixes can share it: _prefix_slug is the id."""
+    base = os.path.basename(os.path.normpath(prefix or "")) or "prefix"
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", base).strip("-").lower()
+    return slug or "prefix"
+
+
+def _prefix_moved_away(path):
+    """True when a prefix a menu entry names is gone from a place that is there: moved or deleted. False for one that may
+    be on a drive that is not mounted (its parent folder missing, or an empty folder outside the home folder)."""
+    if os.path.isdir(os.path.join(path, "drive_c")):
+        return False
+    parent = os.path.dirname(os.path.realpath(path))
+    try:
+        return bool(os.listdir(parent)) or _in_home(parent)
+    except OSError:
+        return False
+
+
+def _in_home(path):
+    return (os.path.realpath(path) + "/").startswith(os.path.realpath(HOME).rstrip("/") + "/")
+
+
 def _prefix_slug(prefix):
     """A stable, filename-safe id for a prefix, for desktop-entry naming.
 
@@ -11530,10 +11554,37 @@ def _prefix_slug(prefix):
     2025 entry from the dock and the app menu, with no error anywhere. Side-by-side
     versions are a supported layout -- Collider even defaults new prefixes to a
     sibling directory -- so the launcher identity has to say WHICH prefix it opens.
+
+    The folder name alone does not say it either: ~/Neutron-Prefixes/Adobe and /mnt/ssd/Adobe are both `adobe`, and two
+    names in Chinese both `prefix`. So a name whose menu entries open ANOTHER prefix is taken, and this prefix's id gets
+    a short hash of its real path (`adobe_1a2b3c4d`). The first prefix of a name keeps it, so its entries, dock pins and
+    logs stay as they are; a prefix whose entries have the hash keeps that. The underscore is on purpose: no name has
+    one, so no log or entry of `adobe` can be taken for one of `adobe_1a2b3c4d`. Everything that needs the id (entries,
+    icons, app ids, links, logs) asks here.
     """
-    base = os.path.basename(os.path.normpath(prefix or "")) or "prefix"
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", base).strip("-").lower()
-    return slug or "prefix"
+    import hashlib
+    slug = _prefix_name_slug(prefix)
+    if not prefix:
+        return slug
+    real = os.path.realpath(prefix)
+    hashed = "%s_%s" % (slug, hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:8])
+    if glob.glob(os.path.join(glob.escape(APPS_DIR), "neutron-*-%s.desktop" % hashed)):
+        return hashed
+    for entry in glob.glob(os.path.join(glob.escape(APPS_DIR), "neutron-*-%s.desktop" % slug)):
+        for p in _exec_prefixes(entry):
+            # `neutron-photoshop-my-adobe` ends in "-adobe" too, and is my-adobe's.
+            if _prefix_name_slug(p) == slug and os.path.realpath(p) != real and not _prefix_moved_away(p):
+                return hashed
+    return slug
+
+
+def _prefix_label(prefix):
+    """What tells a prefix's menu entries from another prefix's: its folder name, with the folder it is in when another
+    prefix has that name."""
+    p = os.path.normpath(prefix)
+    name = os.path.basename(p)
+    return os.path.join(os.path.basename(os.path.dirname(p)), name) if "_" in _prefix_slug(prefix) else name
+
 
 def repair_mime_defaults(apps_dir, written):
     """Point each Adobe type at our entry -- but ONLY where nothing live already claims it.
@@ -11811,7 +11862,7 @@ def register_app_desktop_entries(prefix):
                     log("desktop entry: retiring legacy %s failed: %s" % (legacy, e))
             else:
                 siblings.append(legacy)
-        disp_name = ("%s (%s)" % (p["name"], os.path.basename(os.path.normpath(prefix)))
+        disp_name = ("%s (%s)" % (p["name"], _prefix_label(prefix))
                      if siblings else p["name"])
         # The file types this app OWNS, and therefore `%f`. Without both, a double-clicked .psd
         # opens Photoshop and then ignores the file -- reported from the build tester's machine
@@ -11893,10 +11944,12 @@ def _remove_gone_app_entries(prefix, apps_dir, icon_dir, written):
     file-type defaults naming them. Returns [{app, file}]."""
     if not prefix or os.environ.get("NEUTRON_APP_ENTRY_CLEANUP") == "0":
         return []
-    slug, want, live = _prefix_slug(prefix), os.path.realpath(prefix), {w["file"] for w in written}
+    want, live = os.path.realpath(prefix), {w["file"] for w in written}
     stamp_dir = os.path.join(NEUTRON_DATA_DIR, "icon-stamps")
     out = []
-    for app_id in APP_PROFILES:
+    # Its name's entries too when its id has the hash: from before Neutron told two prefixes of one name apart.
+    slugs = sorted({_prefix_slug(prefix), _prefix_name_slug(prefix)})
+    for app_id, slug in ((a, s) for a in APP_PROFILES for s in slugs):
         name = "neutron-%s-%s.desktop" % (app_id, slug)
         entry = os.path.join(apps_dir, name)
         if name in live or not os.path.isfile(entry):
@@ -15976,6 +16029,13 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
     default handler where no live one is. Returns (schemes, changed)."""
     schemes = _prefix_link_entry_schemes_wanted(prefix, classes, taken)
     path = _link_entry_path(prefix)
+    # Its entry from before its id got the hash (_prefix_slug).
+    old = os.path.join(APPS_DIR, _LINK_ENTRY % _prefix_name_slug(prefix))
+    if old != path and os.path.realpath(prefix) in (os.path.realpath(p) for p in _exec_prefixes(old)):
+        try:
+            os.remove(old)
+        except OSError as e:
+            log("link entry: removing %s failed: %s" % (old, e))
     if not schemes:
         if os.path.isfile(path):
             try:
@@ -16066,7 +16126,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
         # Another prefix has this program too: name both apart, as the apps' entries do.
         siblings = [f for f in glob.glob(os.path.join(APPS_DIR, "neutron-program-%s-*.desktop" % prog["id"]))
                     if os.path.basename(f) != entry_file]
-        disp_name = ("%s (%s)" % (prog["name"], os.path.basename(os.path.normpath(prefix)))
+        disp_name = ("%s (%s)" % (prog["name"], _prefix_label(prefix))
                      if siblings else prog["name"])
         body = ("[Desktop Entry]\n"
                 "Type=Application\n"
