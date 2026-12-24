@@ -8173,6 +8173,35 @@ def _end_provision_session(wine, prefix, token):
                                                                        if left else {})}
 
 
+# The provision steps without which the apps do not start or run wrong. One that failed makes the provision fail; any
+# other failed step (WebView2, the theme, Mono) is only named. "init" is Wine's own update of the prefix.
+PROVISION_REQUIRED = ("init", "microsoft", "natives", "ms_core_fonts")
+# In the prefix from the start of a full provision until one ended with every required step done, so that `update`
+# provisions it again: a cut-off provision already has the new runtime's stamp and menu entries.
+PROVISION_INCOMPLETE = ".neutron-provision-incomplete"
+
+
+def _provision_incomplete(prefix):
+    return os.path.lexists(os.path.join(prefix, PROVISION_INCOMPLETE))
+
+
+def _mark_provision_incomplete(prefix, incomplete):
+    path = os.path.join(prefix, PROVISION_INCOMPLETE)
+    try:
+        if incomplete:
+            open(path, "w").close()
+        elif os.path.lexists(path):
+            os.remove(path)
+    except OSError as e:
+        log(f"could not update {path}: {e}")
+
+
+def _failed_steps(steps):
+    """[{"step", "detail"}] of the provision steps that did not work."""
+    return [{"step": st["step"], "detail": str(st.get("detail") or st.get("error") or "failed")}
+            for st in steps if st.get("ok") is False]
+
+
 def cmd_prefix_provision(args):
     """Make a (possibly freshly-staged) prefix Neutron-ready. Idempotent. This is
     the single source of truth for the provisioning recipe — Mud Hut calls it
@@ -8236,6 +8265,9 @@ def cmd_prefix_provision(args):
     wineboot_rc = None
     wineboot_error = None
     wineboot_log = None
+    full = not getattr(args, "microsoft_only", False)
+    if full and not fresh:
+        _mark_provision_incomplete(prefix, True)
     try:
         env = dict(os.environ)
         env["WINEPREFIX"] = prefix
@@ -8275,7 +8307,12 @@ def cmd_prefix_provision(args):
         wineboot_error = str(e)
         log(f"wineboot failed: {e}")
     steps.append({"step": "init", "skipped": False, "fresh": fresh,
-                  "ok": os.path.isfile(sysreg)})
+                  "ok": os.path.isfile(sysreg) and not wineboot_error and not wineboot_rc})
+    if not steps[-1]["ok"]:
+        steps[-1]["detail"] = "Wine did not finish setting up the prefix (wineboot %s); its output is in %s" % (
+            "ran longer than 4 minutes" if wineboot_error and "timed out" in wineboot_error else
+            "failed: " + wineboot_error if wineboot_error else
+            "exited with %s" % wineboot_rc if wineboot_rc else "wrote no registry", wineboot_log)
     # GitHub Neutron#29: when Wine cannot start, wineboot writes no registry, and every later step still ran
     # (Microsoft's DLLs, fonts, WebView2, desktop entries, DXVK configs), so provision reported ok into a prefix
     # with no system.reg, user.reg or .update-timestamp. Mud Hut and Collider then took it for a working prefix
@@ -8284,7 +8321,6 @@ def cmd_prefix_provision(args):
     if not os.path.isfile(sysreg) and wineboot_error:
         # a slow first boot that ran past the timeout may still be writing: let the wineserver finish first
         registry_to_disk(wine, prefix, timeout=240)
-        steps[-1]["ok"] = os.path.isfile(sysreg)
     if not os.path.isfile(sysreg):
         tail = []
         try:
@@ -8300,6 +8336,8 @@ def cmd_prefix_provision(args):
              "wine_output": tail, "log": wineboot_log if tail or wineboot_rc is not None else None,
              "fix": "Run `WINEPREFIX=%s %s wineboot --init` to see Wine's full output." % (prefix, wine)},
             EX_FAIL, args.json)
+    if full:
+        _mark_provision_incomplete(prefix, True)
 
     # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Never x11
     # on a guess: Wayland unless the session itself is X11 (below). This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
@@ -8328,7 +8366,9 @@ def cmd_prefix_provision(args):
         st = _end_provision_session(wine, prefix, session_token)
         if st:
             steps.append(st)
-        ok = all(st.get("ok", True) for st in steps)
+        # Not on wineboot: Mud Hut stops an install when this fails, and the full provision it runs at the end runs
+        # wineboot again and reports it.
+        ok = all(st.get("ok", True) for st in steps if st["step"] != "init")
         emit({"ok": ok, "prefix": prefix, "steps": steps}, args.json,
              streaming=getattr(args, "progress", False))
         return EX_OK if ok else EX_FAIL
@@ -8747,15 +8787,21 @@ def cmd_prefix_provision(args):
     except Exception as e:
         log(f"post-update check skipped ({type(e).__name__}: {e})")
 
+    failed = _failed_steps(steps)
+    broken = [f for f in failed if f["step"] in PROVISION_REQUIRED]
+    _mark_provision_incomplete(prefix, bool(broken))
     emit({
-        "ok": True,
+        "ok": not broken,
+        **({"reason": "the prefix is not ready: " + "; ".join("%s: %s" % (f["step"], f["detail"]) for f in broken)
+                      + ". `neutron prefix provision %s` tries again." % _sh(prefix)} if broken else {}),
         "prefix": prefix,
         "neutron_wine": is_neutron,
         "runtime_bundle": runtime,
         "steps": steps,
+        "failed_steps": failed,
         "deferred": deferred,
     }, args.json, streaming=getattr(args, "progress", False))
-    return EX_OK
+    return EX_FAIL if broken else EX_OK
 
 
 # ---------------------------------------------------------------------------------------------
@@ -19013,12 +19059,41 @@ def _busy_for_provision(prefix):
     return ["Mud Hut " + (_mh.get("command") or "update")] if _mh is not None else []
 
 
+_PROVISION_PROBLEMS = {}        # prefix -> what its last _provision_quietly could not do, for the step's detail
+
+
 def _provision_quietly(prefix, version):
-    """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded."""
-    r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
+    """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded. The steps
+    that failed go in _PROVISION_PROBLEMS, for a provision that succeeded without an optional one too."""
+    import tempfile
+    _PROVISION_PROBLEMS.pop(prefix, None)
+    with tempfile.TemporaryFile() as out:       # a file: Wine's processes outlive the child and would hold a pipe open
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
                         "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+                       stdout=out, stderr=subprocess.DEVNULL, timeout=1800)
+        out.seek(0)
+        text = out.read().decode("utf-8", "replace")
+    res = {}
+    for line in reversed(text.splitlines()):
+        try:
+            res = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if isinstance(res, dict):
+        why = "; ".join("%s: %s" % (f.get("step"), f.get("detail")) for f in res.get("failed_steps") or []) \
+            or (res.get("reason") if r.returncode else None)
+        if why:
+            _PROVISION_PROBLEMS[prefix] = why
     return r.returncode == 0
+
+
+def _provision_problems_detail(moved, failed, again):
+    """The sentences that name what _provision_quietly could not do in these prefixes, [] when nothing."""
+    out = ["could not finish %s (%s). %s" % (p, _PROVISION_PROBLEMS.get(p) or "`neutron prefix provision %s` shows why"
+                                             % _sh(p), again) for p in failed]
+    return out + ["%s is ready, but a part of it could not be set up (%s)." % (p, _PROVISION_PROBLEMS[p])
+                  for p in moved if _PROVISION_PROBLEMS.get(p)]
 
 
 def _runtime_prefix_is_on(prefix, default):
@@ -19074,10 +19149,9 @@ def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
         step["detail"] = ("not restored while an app runs in them: "
                           + "; ".join(f'{x["prefix"]} ({", ".join(x["running"])})' for x in skipped)
                           + ". Close the apps and run `neutron setup` again.")
-    if failed:
-        step["detail"] = " ".join(filter(None, (step.get("detail"), "could not restore "
-                                                + ", ".join(failed) + ": run `neutron prefix provision "
-                                                "<prefix>` to see why.")))
+    problems = _provision_problems_detail(restored, failed, "Run `neutron prefix provision` with that path to try again.")
+    if problems:
+        step["detail"] = " ".join(filter(None, [step.get("detail"), *problems]))
     return step
 
 
@@ -19089,13 +19163,15 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     keep_test_builds (plain `update`, not `--runtime-version`): a prefix on a test build is left where
     it is and named with the command that moves it (_left_on_test_build).
     A prefix whose stamp already is the new runtime's is moved too when its menu entries pin another runtime
-    (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only."""
+    (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only.
+    One whose last provision did not finish (PROVISION_INCOMPLETE) is provisioned again."""
     moved, skipped, failed, left = [], [], [], []
     newest = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", "bin", "wine")
     for p in neutron_prefixes():
-        if not stamp_mismatch(p, newest) and not _pinned_elsewhere(p, version):
+        behind = stamp_mismatch(p, newest) or _pinned_elsewhere(p, version)
+        if not behind and not _provision_incomplete(p):
             continue
-        why = _left_on_test_build(p, version, online) if keep_test_builds else None
+        why = _left_on_test_build(p, version, online) if keep_test_builds and behind else None
         if why:
             left.append({"prefix": p, **why, "latest": version,
                          "command": _move_to_latest_command(p, version)})
@@ -19117,6 +19193,7 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     if left:
         detail.append("left on a test build: " + "; ".join(f'{x["prefix"]} ({x["runtime"]})' for x in left)
                       + ".")
+    detail += _provision_problems_detail(moved, failed, "Run `neutron update` again.")
     if detail:
         step["detail"] = " ".join(detail)
     return step

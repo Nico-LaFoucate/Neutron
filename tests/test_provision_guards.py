@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""What `prefix provision` answers when a step failed, and when it must not start at all (tool review, 2026-12-23).
+
+N5: the full provision always ended {"ok": true}, exit 0. A wineboot that failed or ran past its limit, Microsoft files
+that could not be downloaded and a damaged runtime DLL were only visible in one step of a long report, so `update`,
+Collider and Mud Hut said the prefix was ready.
+
+Nothing here starts Wine: every step of the recipe that would is replaced, and `wine` is a shell script.
+Run:  python3 tests/test_provision_guards.py
+"""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
+VER = "11.10-256"
+
+
+def _load_cli(env):
+    with mock.patch.dict(os.environ, env):
+        os.environ.pop("NEUTRON_WINE_VERSION", None)
+        os.environ.pop("NEUTRON_WINE", None)
+        spec = importlib.util.spec_from_loader("neutron_cli_pg", importlib.machinery.SourceFileLoader("neutron_cli_pg", _CLI))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="neutron-provguard-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.env = {"HOME": self.home, "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
+                    "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
+                    "XDG_CACHE_HOME": os.path.join(self.home, ".cache")}
+        self.cli = _load_cli(self.env)
+        self.rt = os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, "neutron-wine-" + VER)
+        os.makedirs(os.path.join(self.rt, "bin"))
+        os.makedirs(os.path.join(self.rt, "share", "wine"))
+        self.wine = os.path.join(self.rt, "bin", "wine")
+        self.wine_exits(0)
+        inf = os.path.join(self.rt, "share", "wine", "wine.inf")
+        open(inf, "w").close()
+        os.utime(inf, (5000, 5000))
+        self.p = self.prefix("Adobe")
+
+    def wine_exits(self, code):
+        """A wine that does nothing but leave a mark in the prefix when it ran."""
+        with open(self.wine, "w") as f:
+            f.write('#!/bin/sh\necho "$@" >> "$WINEPREFIX/wine-ran"\nexit %d\n' % code)
+        os.chmod(self.wine, 0o755)
+
+    def prefix(self, name, stamp=5000):
+        p = os.path.join(self.home, "Neutron-Prefixes", name)
+        os.makedirs(os.path.join(p, "drive_c", "windows"))
+        for f in ("system.reg", "user.reg"):
+            open(os.path.join(p, f), "w").close()
+        with open(os.path.join(p, ".update-timestamp"), "w") as f:
+            f.write("%d\r\n" % stamp)
+        return p
+
+    # Every step of the recipe that runs Wine or reads the machine, with an answer that says it worked.
+    STEPS = {
+        "wineserver_wait": True, "registry_to_disk": "exited", "_end_provision_session": None, "reg_set": True,
+        "provision_graphics_driver": "wayland", "write_font_replacement": True,
+        "install_microsoft": {"step": "microsoft", "ok": True}, "stage_natives": {"step": "natives", "ok": True},
+        "ensure_photoshop_caption": "present", "ensure_indesign_menu_win10": [], "ensure_photoshop_wintab": [],
+        "ensure_lightroom_system_dpi": "present", "ensure_acrobat_protected_mode_off": "present",
+        "ensure_upi_system_db": "present", "provision_photoshop_detection": None, "seed_adobe_clean": {"ok": True},
+        "register_prefix_fonts": 0, "ensure_ui_font_substitutes": {"ok": True}, "ensure_gdiplus_cjk_links": {"ok": True},
+        "ensure_system_text_settings": {"ok": True}, "_repair_roman_defaults": ([], [], False),
+        "_ms_core_fonts_status": (["arial.ttf"] * 6, []), "install_corefonts": False,
+        "_roman_default_status": [("arial.ttf", "real", None)],
+        "register_app_desktop_entries": {"entries": [], "programs": [], "caches": {}, "superseded": [], "file_icons": 0,
+                                         "claimed_types": []},
+        "register_webview2": ("154.0.4258.62", "microsoft"),
+        "install_mono_gecko": {"mono": {"status": "present"}, "gecko": {"arches": ["x86_64: present"]}},
+        "register_mshtml": {"ok": True}, "apply_theme": {"ok": True}, "post_update_work": None,
+    }
+
+    def provision(self, *argv, env=None, **steps):
+        """`prefix provision` with STEPS, changed by `steps`. Returns (exit code, its JSON)."""
+        buf = io.StringIO()
+        ps = [mock.patch.object(self.cli, n, return_value=v) for n, v in {**self.STEPS, **steps}.items()]
+        for p in ps:
+            p.start()
+        try:
+            with mock.patch.dict(os.environ, {**self.env, "NEUTRON_WINE_VERSION": VER, **(env or {})}), \
+                    mock.patch.object(self.cli, "resolve_wine", return_value=(self.wine, True)), redirect_stdout(buf):
+                try:
+                    rc = self.cli.main(["--json", "prefix", "provision", *(argv or (self.p,))])
+                except SystemExit as e:
+                    rc = e.code
+        finally:
+            for p in ps:
+                p.stop()
+        return rc, json.loads(buf.getvalue().strip().splitlines()[-1])
+
+    def ran(self, p=None):
+        return os.path.exists(os.path.join(p or self.p, "wine-ran"))
+
+
+class FailedSteps(Base):
+    NATIVES = {"step": "natives", "ok": False, "detail": "neutron-wine-11.10-256 is damaged (system32/d3d11.dll)"}
+
+    def incomplete(self, p=None):
+        return self.cli._provision_incomplete(p or self.p)
+
+    def test_all_steps_done_is_ok(self):
+        rc, out = self.provision()
+        self.assertEqual((rc, out["ok"], out["failed_steps"]), (0, True, []), out)
+        self.assertNotIn("reason", out)
+        self.assertFalse(self.incomplete())
+
+    def test_a_failed_required_step_is_not_ok(self):
+        for name, step, fix in (
+                ("microsoft", {"step": "microsoft", "ok": False, "detail": "could not download the Microsoft components"},
+                 "install_microsoft"), ("natives", self.NATIVES, "stage_natives")):
+            with self.subTest(step=name):
+                rc, out = self.provision(**{fix: step})
+                self.assertEqual((rc, out["ok"]), (1, False), out)
+                self.assertEqual(out["failed_steps"], [{"step": name, "detail": step["detail"]}])
+                self.assertIn(step["detail"], out["reason"])
+                self.assertTrue(self.incomplete(), "the next update must try again")
+        self.assertEqual(self.provision()[0], 0)
+        self.assertFalse(self.incomplete(), "a complete provision clears it")
+
+    def test_missing_core_fonts_are_not_ok(self):
+        rc, out = self.provision(_ms_core_fonts_status=([], ["arial.ttf"]))
+        self.assertEqual((rc, [f["step"] for f in out["failed_steps"]]), (1, ["ms_core_fonts"]))
+
+    def test_a_wineboot_that_fails_or_never_ends_in_an_existing_prefix_is_not_ok(self):
+        self.wine_exits(1)
+        rc, out = self.provision()
+        self.assertEqual((rc, out["ok"], out["failed_steps"][0]["step"]), (1, False, "init"), out)
+        self.assertIn("exited with 1", out["reason"])
+        self.assertTrue(self.incomplete())
+        self.wine_exits(0)
+        real = subprocess.run
+
+        def run(cmd, *a, **k):
+            if "wineboot" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 240)
+            return real(cmd, *a, **k)
+        with mock.patch.object(self.cli.subprocess, "run", run):
+            rc, out = self.provision()
+        self.assertEqual((rc, out["failed_steps"][0]["step"]), (1, "init"))
+        self.assertIn("4 minutes", out["reason"])
+
+    def test_an_optional_step_is_named_and_stays_ok(self):
+        # No WebView2 (offline): the apps run, the sign-in window does not. Said, not a failed provision.
+        rc, out = self.provision(register_webview2=(None, "offline"))
+        self.assertEqual((rc, out["ok"], [f["step"] for f in out["failed_steps"]]), (0, True, ["webview2"]))
+
+    def test_microsoft_only_does_not_fail_on_a_slow_wineboot(self):
+        # Mud Hut runs it before Adobe's installer and stops when it fails; its full provision afterwards reports.
+        self.wine_exits(1)
+        rc, out = self.provision("--microsoft-only", self.p)
+        self.assertEqual((rc, out["ok"]), (0, True), out)
+        rc, out = self.provision("--microsoft-only", self.p, install_microsoft={"step": "microsoft", "ok": False, "detail": "x"})
+        self.assertEqual((rc, out["ok"]), (1, False), out)
+
+    # --- update ---------------------------------------------------------------------------------------------------
+    def update(self, answers):
+        """_reprovision_prefixes with `prefix provision` answering `answers[prefix]` (exit code, JSON)."""
+        calls = []
+
+        def run(cmd, stdout=None, **_k):
+            p = cmd[-1]
+            calls.append(p)
+            rc, out = answers[p]
+            os.write(stdout.fileno(), b"Wine says hello\n" + json.dumps(out).encode() + b"\n")
+            return subprocess.CompletedProcess(cmd, rc)
+        with mock.patch.object(self.cli.subprocess, "run", run), mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.p]), \
+                mock.patch.object(self.cli, "_prefix_procs", return_value=[]):
+            return self.cli._reprovision_prefixes(VER, True, keep_test_builds=True), calls
+
+    def test_update_says_what_failed_and_tries_again_next_time(self):
+        self.provision(stage_natives=self.NATIVES)                  # left the runtime's stamp in the prefix
+        bad = (1, {"ok": False, "reason": "natives: damaged", "failed_steps": [{"step": "natives", "detail": "damaged"}]})
+        step, calls = self.update({self.p: bad})
+        self.assertEqual(calls, [self.p], "a prefix whose last provision failed was skipped as up to date")
+        self.assertEqual((step["ok"], step["failed"], step["moved"]), (False, [self.p], []))
+        self.assertIn("natives: damaged", step["detail"])
+        self.assertIn(self.p, step["detail"])
+
+    def test_update_names_an_optional_step_that_failed(self):
+        self.provision(stage_natives=self.NATIVES)
+        step, _ = self.update({self.p: (0, {"ok": True, "failed_steps": [{"step": "webview2", "detail": "offline"}]})})
+        self.assertEqual((step["ok"], step["moved"]), (True, [self.p]))
+        self.assertIn("webview2: offline", step["detail"])
+
+    def test_update_leaves_a_complete_prefix_alone(self):
+        self.provision()
+        step, calls = self.update({})
+        self.assertEqual((calls, step["ok"]), ([], True))
+
+
+if __name__ == "__main__":
+    unittest.main()
