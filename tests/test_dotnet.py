@@ -9,7 +9,9 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
@@ -375,6 +377,88 @@ class DotnetTest(unittest.TestCase):
         self.assertEqual((self.restored, self.windows_versions()[-1]), ([self.prefix], None))
         self.assertFalse(os.path.exists(self.pending()))
         self.assertEqual(signal.getsignal(signal.SIGHUP), was)
+
+    def test_a_disk_that_fills_during_the_copy_gives_its_space_back(self):
+        """What was copied so far would keep the disk full, and putting things back needs a little space."""
+        def copy(_src, dst):
+            with open(dst, "wb") as f:
+                f.write(b"part")
+            raise OSError(28, "No space left on device")
+        left = []
+        with mock.patch.object(self.cli.shutil, "copyfile", side_effect=copy):
+            self.run_dotnet(restore=lambda _w, _p: left.append(os.listdir(os.path.join(self.win, "temp"))) or
+                            {"status": "installed"})
+        self.assertEqual(left, [[]])
+
+    def test_mono_goes_back_even_when_the_version_does_not_and_the_next_launch_tries_again(self):
+        args = SimpleNamespace(json=True, progress=False)
+
+        def cut_short(reg_ok, status):
+            with mock.patch.object(self.cli, "_fetch_dotnet", return_value=None), \
+                 mock.patch.object(self.cli, "_replace_mono_with_dotnet48", side_effect=KeyboardInterrupt), \
+                 mock.patch.object(self.cli, "reg_import", side_effect=None if reg_ok else OSError(28, "full"),
+                                   return_value=True), \
+                 mock.patch.object(self.cli, "dotnet48_installed", return_value=False), \
+                 mock.patch.object(self.cli, "_restore_wine_mono", return_value={"status": status}) as restore, \
+                 self.assertRaises(KeyboardInterrupt):
+                self.cli.install_dotnet48("/rt/bin/wine", self.prefix, args)
+            restore.assert_called_once()
+            return os.path.exists(self.pending())
+        self.assertTrue(cut_short(False, "installed"))
+        self.assertTrue(cut_short(True, "error"))           # no display left for Mono's installer, as at a logout
+        self.assertFalse(cut_short(True, "installed"))
+
+    def test_mono_that_stays_after_a_killed_run_does_not_keep_windows_7(self):
+        self.killed("win10")
+        rc, _result, regs, runs = self.run_dotnet(mono_left=[("{6F51A098}", "Wine Mono Windows Support")])
+        self.assertEqual((rc, runs), (self.cli.EX_FAIL, []))
+        self.assertEqual(self.windows_versions(regs)[-1:], ["win10"])
+        self.assertFalse(os.path.exists(self.pending()))
+
+    def test_mono_is_looked_for_in_a_registry_that_is_on_disk(self):
+        """system.reg still lists the Mono taken out a moment ago until the server saves it."""
+        steps = []
+        with mock.patch.object(self.cli, "reg_import", return_value=True), \
+             mock.patch.object(self.cli, "registry_to_disk", side_effect=lambda *_a: steps.append("saved")), \
+             mock.patch.object(self.cli, "install_mono_gecko",
+                               side_effect=lambda *_a: steps.append("mono") or {"mono": {"status": "installed"}}):
+            self.cli._restore_wine_mono("/rt/bin/wine", self.prefix)
+        self.assertEqual(steps, ["saved", "mono"])
+
+    def test_an_installer_that_is_cut_short_takes_its_own_programs_with_it(self):
+        """Microsoft's packages start a Setup.exe of their own, which subprocess.run does not end."""
+        pids = os.path.join(self.home, "pids")
+        wine = os.path.join(self.home, "wine")
+        with open(wine, "w") as f:
+            f.write("#!/bin/sh\nsleep 60 &\necho $! > %s.part\nmv %s.part %s\nwait\n" % (pids, pids, pids))
+        os.chmod(wine, 0o755)
+        other = subprocess.Popen(["sleep", "60"], env={**os.environ, "WINEPREFIX": self.prefix})      # an app of the user's
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertIsNone(self.cli._wine_run(wine, self.prefix, ["setup.exe"], timeout=1))
+        with open(pids) as f:
+            pid = int(f.read())
+        for _ in range(50):
+            if self.cli._proc_start(pid) is None:
+                break
+            time.sleep(0.05)
+        self.assertIsNone(self.cli._proc_start(pid))
+        self.assertIsNone(other.poll())
+
+    def test_a_file_system_without_locks_does_not_stop_the_install(self):
+        import fcntl
+        with mock.patch.object(fcntl, "flock", side_effect=OSError(95, "Operation not supported")):
+            rc, result, _regs, _runs = self.run_dotnet()
+        self.assertEqual((rc, result["status"]), (self.cli.EX_OK, "installed"))
+        with mock.patch.object(fcntl, "flock", side_effect=BlockingIOError(11, "busy")):
+            rc, result, _regs, runs = self.run_dotnet_again()
+        self.assertEqual((rc, runs), (self.cli.EX_FAIL, []))
+        self.assertIn("already being added", result["reason"])
+
+    def run_dotnet_again(self):
+        self.reg(None)
+        self.mscoree(wine=True)
+        return self.run_dotnet()
 
     def test_the_mono_listing_is_read_from_stderr_where_uninstaller_writes_it(self):
         listing = SimpleNamespace(stdout="", stderr="{6F51A098-3BDC-5018-8634-4728247AD42F}|||Wine Mono Windows Support\n"

@@ -16559,16 +16559,44 @@ def _fetch_dotnet(as_json=True):
     return None
 
 
+# In the environment of a command _wine_run starts, and so of every program that one starts.
+WINE_RUN_MARK = "NEUTRON_WINE_RUN"
+
+
+def _stop_wine_run(prefix, mark):
+    """End what a _wine_run command left running. Only the command itself ends with subprocess.run: Microsoft's .NET
+    packages unpack and start a Setup.exe of their own, which would go on installing while Wine Mono is put back. By the
+    mark, so an app the user opened meanwhile, and Wine's own processes, stay."""
+    want = ("%s=%s" % (WINE_RUN_MARK, mark)).encode()
+    for _ in range(20):                                     # one may start another while the list is read
+        left = [pid for pid, _comm, is_app in _prefix_procs(prefix)
+                if is_app and want in _proc_read(pid, "environ").split(b"\0")]
+        if not left:
+            return
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.1)
+
+
 def _wine_run(wine, prefix, argv, timeout=120, overrides=None):
-    """Run one wine command in the prefix, output discarded. Returns its exit code, or None when it timed out."""
-    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all"}
+    """Run one wine command in the prefix, output discarded. Returns its exit code, or None when it timed out. Cut
+    short (by the timeout, Ctrl+C, a closed terminal), it takes the programs it started with it (_stop_wine_run)."""
+    mark = "%d-%d" % (os.getpid(), time.monotonic_ns())
+    env = {**os.environ, "WINEPREFIX": prefix, "WINEDEBUG": "-all", WINE_RUN_MARK: mark}
     env.setdefault("DISPLAY", ":0")
     env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d" + (";" + overrides if overrides else "")
     try:
         return subprocess.run([wine, *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=timeout, cwd=os.path.join(prefix, "drive_c", "windows", "temp")).returncode
     except subprocess.TimeoutExpired:
+        _stop_wine_run(prefix, mark)
         return None
+    except BaseException:
+        _stop_wine_run(prefix, mark)
+        raise
 
 
 def _wine_mono_entries(wine, prefix):
@@ -16621,6 +16649,8 @@ def _restore_wine_mono(wine, prefix):
         wines = wines or _is_wine_builtin(dst)
     if wines:
         reg_import(wine, prefix, {key: dict.fromkeys(values) for key, values in DOTNET_REG.items()}, tag="neutron-dotnet")
+    # install_mono_gecko looks for Mono in system.reg, which may still list the one taken out a moment ago.
+    registry_to_disk(wine, prefix)
     mono = install_mono_gecko(wine, prefix).get("mono")
     if wines and not _mono_is_back(mono):
         # Mono's own installer writes these; without it they claim a .NET Framework that is not there.
@@ -16804,7 +16834,12 @@ def _open_dotnet_pending(prefix, create=False):
     except FileNotFoundError:
         return None, None
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise
+        except OSError:                         # a file system without locks (some network folders): go on without
+            pass
         if not os.path.exists(path) or not os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
             raise OSError("another run just finished")
     except OSError:
@@ -16907,22 +16942,38 @@ def install_dotnet48(wine, prefix, args):
                 out = _replace_mono_with_dotnet48(wine, prefix, args, version)
             except BaseException:
                 # Ctrl+C, a closed terminal, a full disk: the prefix is not left without either .NET, or as Windows XP.
-                try:
-                    back = _set_wine_windows_version(wine, prefix, version)
-                    mono = None if dotnet48_installed(prefix, wine) else _restore_wine_mono(wine, prefix)
-                    done = back
-                    if mono:
-                        log(".NET Framework 4.8 was not added; %s" % _mono_back_text(prefix, mono))
-                except Exception as e:
-                    try:
-                        log("could not put everything back (%s); the next launch does" % e)
-                    except OSError:                             # the terminal is gone
-                        pass
+                done = _undo_cut_short_dotnet(wine, prefix, version)
                 raise
         done = out.pop("_version_back", True)
         return out
     finally:
         _close_dotnet_pending(prefix, pending, done)
+
+
+def _undo_cut_short_dotnet(wine, prefix, version):
+    """The Windows version and Wine Mono back after a .NET install that was cut short, each whether or not the other
+    works. True when both are; else DOTNET_PENDING stays, and the next launch or provision tries again (a session that is
+    ending may have no display left for Mono's installer)."""
+    back, mono, why = False, None, None
+    try:
+        back = _set_wine_windows_version(wine, prefix, version)
+    except Exception as e:
+        why = e
+    try:
+        if not dotnet48_installed(prefix, wine):
+            mono = _restore_wine_mono(wine, prefix) or {"status": "error"}
+    except Exception as e:
+        mono, why = {"status": "error"}, why or e
+    done = bool(back) and (mono is None or _mono_is_back(mono))
+    try:
+        if not done:
+            log(".NET Framework 4.8 was not added, and not everything could be put back%s. The next launch or `neutron "
+                "prefix provision %s` tries again." % (" (%s)" % why if why else "", _sh(prefix)))
+        elif mono:
+            log(".NET Framework 4.8 was not added; %s" % _mono_back_text(prefix, mono))
+    except OSError:                                         # the terminal is gone
+        pass
+    return done
 
 
 def _replace_mono_with_dotnet48(wine, prefix, args, old_version):
@@ -16932,7 +16983,9 @@ def _replace_mono_with_dotnet48(wine, prefix, args, old_version):
     mono = _remove_wine_mono(wine, prefix)
     if _wine_mono_entries(wine, prefix):
         # Microsoft's installers take Mono's NDP keys for an installed .NET and exit 0 having done nothing.
+        # The version too: a run that was killed before this one may have left Windows XP or 7.
         return {"ok": False, "status": "failed", "removed": mono, "restored": _restore_wine_mono(wine, prefix),
+                "_version_back": _set_wine_windows_version(wine, prefix, old_version),
                 "reason": "Wine Mono could not be taken out of the prefix, so .NET Framework was not installed"}
     codes = {}
     tmp = os.path.join(prefix, "drive_c", "windows", "temp")
@@ -16943,8 +16996,8 @@ def _replace_mono_with_dotnet48(wine, prefix, args, old_version):
             event(args, event="progress", stage=key, pct=15 + 40 * n,
                   msg="installing Microsoft .NET Framework %s" % ("4.0" if key == "dotnet40" else "4.8"))
             exe = os.path.join(tmp, os.path.basename(url))
-            shutil.copyfile(_ms_cached(sha), exe)
-            try:
+            try:                                            # a copy a full disk cut off goes too: its space is needed
+                shutil.copyfile(_ms_cached(sha), exe)
                 codes[key] = _wine_run(wine, prefix, [exe, *iargs], timeout=3600, overrides="fusion=b")
             finally:
                 try:
