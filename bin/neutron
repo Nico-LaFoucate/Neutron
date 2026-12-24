@@ -6875,6 +6875,16 @@ def cmd_teardown(args, _emitted=False):
     if getattr(args, "app", None):
         return _teardown_app(args, prefix, wine, env)
 
+    # A sweep, which nobody asked for, closes nothing until it is sure that no app is open or being opened, and a launch
+    # that starts now waits for it. 2026-12-23: it asked Adobe's services to close first and looked after that, so an
+    # app opened right after the last one had closed could start without them.
+    sweep, hold = getattr(args, "sweep", False), None
+    if sweep:
+        hold = _PrefixHold(prefix, exclusive=True)
+        if not hold.held or _open_work_procs(prefix) or _neutron_at_work(prefix) or _locked_elsewhere(prefix):
+            hold.close()
+            log("teardown: an app is open or being opened in this prefix; nothing was closed")
+            return False
     before = _prefix_procs(prefix)
     if not before:
         if not _emitted:
@@ -6915,15 +6925,14 @@ def cmd_teardown(args, _emitted=False):
             log("teardown: " + res["reason"])
             return False
 
-    # From here on programs are ended, not asked. A launch that is under way ends a sweep (nobody asked for one), and
-    # one that starts now waits for the session to be gone. What the user has opened meanwhile is left open.
+    # From here on programs are ended, not asked. A Neutron command that began meanwhile ends a sweep, and a launch that
+    # starts now waits for the session to be gone. What the user has opened meanwhile is left open.
     seen = {p[0] for p in before}
     opened = lambda: [] if args.force or getattr(args, "all_ours", False) else \
         sorted({_proc_program(pid).rsplit("/", 1)[-1] for pid, _comm in _open_work_procs(prefix) if pid not in seen})
-    hold = _PrefixHold(prefix, exclusive=True)
+    hold = hold or _PrefixHold(prefix, exclusive=True)
     new = opened()
-    if new or (getattr(args, "sweep", False) and (
-            not hold.held or _neutron_at_work(prefix) or _locked_elsewhere(prefix))):
+    if new or (sweep and (_neutron_at_work(prefix) or _locked_elsewhere(prefix))):
         hold.close()
         res = {**_just_opened(new or ["An app"]), "killed": len(before) - len(_prefix_procs(prefix))}
         if not _emitted:
@@ -11121,7 +11130,10 @@ def cmd_launch(args):
                            "that to finish, then open the app again."}, EX_RUNNING, args.json)
         # A teardown is ending this prefix's Wine session (the last app has just closed): wait for that, a few seconds.
         # Held until the app has started, so that no teardown begins to end the session under it.
-        hold = hold or _PrefixHold(prefix, exclusive=False, wait=PREFIX_HOLD_WAIT)
+        hold = hold or _PrefixHold(prefix, exclusive=False)
+        if not hold.held:
+            log("the last app of this prefix has just closed; waiting until its Wine session has ended")
+            hold = _PrefixHold(prefix, exclusive=False, wait=PREFIX_HOLD_WAIT)
 
     gpu_mode = "gpu"
     if args.software:

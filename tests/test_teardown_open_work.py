@@ -391,6 +391,9 @@ class OpenedMeanwhile(Case):
             rc, out = self.teardown("photoshop", force=force)
             self.assertEqual((rc, out["swept_prefix"], out["kept_for"]), (0, False, ["another Neutron command"]), out)
             self.assertOpen(daemon)
+        self.names("closes", "AdobeIPCBroker.exe")              # it has a window: it ends when it is asked
+        self.assertFalse(self.teardown("photoshop")[1]["swept_prefix"])
+        self.assertOpen(daemon, "Adobe's services were asked to close under an app that is being opened")
         self.assertEqual(self.teardown()[0], 0, "a stuck launch must not keep `neutron teardown` from working")
         self.assertClosed(daemon)
 
@@ -408,6 +411,21 @@ class OpenedMeanwhile(Case):
         begun = time.monotonic()
         self.assertRaises(SystemExit, self.launch)              # --software is refused, after the wait
         self.assertGreater(time.monotonic() - begun, 0.9)
+
+    def test_a_launch_waits_for_the_whole_sweep(self):
+        """Also while Adobe's services are only being asked to close: the new app would count on them."""
+        self.run_exe(IPCBROKER)
+        self.names("closes", "AdobeIPCBroker.exe")
+        seen = []
+
+        def ask(wine, env, images, real=N._post_wm_close):
+            other = N._PrefixHold(self.prefix, exclusive=False)
+            seen.append(other.held)
+            other.close()
+            return real(wine, env, images)
+        with mock.patch.object(N, "_post_wm_close", ask):
+            self.assertTrue(self.teardown("photoshop")[1]["swept_prefix"])
+        self.assertEqual(seen, [False])
 
     def test_the_hold_ends_with_the_launch_and_with_the_teardown(self):
         self.assertRaises(SystemExit, self.launch)
