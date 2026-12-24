@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Font files whose names are not plain ASCII (2026-12-23).
+
+1. One font with a name in an old encoding (M\\xfcller.ttf from an old Windows or Mac ZIP) made fc-list's output
+   undecodable, and every font of the machine was dropped; the same name in windows/Fonts ended provision and
+   `fonts repair` with a UnicodeEncodeError.
+2. A font with an accent or CJK characters in its name was registered as UTF-8 bytes in a REGEDIT4 file, which Wine
+   reads in the ANSI code page, so the registered name was garbled; and the check did not decode the \\xNNNN escapes
+   Wine writes to system.reg, so the font stayed "not registered" after every repair.
+
+fc-list and wine are stubbed. Run:  python3 tests/test_font_file_names.py
+"""
+import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import test_fonts
+
+N = test_fonts.N
+FONTS_KEY = r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]"
+
+
+class FontNames(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="neutron-font-names-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.p = test_fonts.Prefix()
+        self.addCleanup(self.p.cleanup)
+        self.host = os.path.join(self.tmp, "host")
+        os.makedirs(self.host)
+        self.logged = []
+
+    def host_font(self, name):
+        """A font on the machine; `name` is bytes, as the file system keeps it."""
+        path = os.path.join(os.fsencode(self.host), name)
+        with open(path, "wb") as f:
+            f.write(test_fonts.make_ttf("Some-Font"))
+        return path
+
+    def prefix_font(self, name):
+        with open(os.path.join(os.fsencode(self.p.fonts), name), "wb") as f:
+            f.write(test_fonts.make_ttf("Some-Font"))
+
+    def run_with(self, func, *args, fc_list=()):
+        """func(*args) with fc-list printing `fc_list` (as it does: "<path>: ") and wine doing nothing."""
+        def run(cmd, **kw):
+            out = b"".join(p + b": \n" for p in fc_list) if cmd[0] == "fc-list" else b""
+            if kw.get("text"):
+                out = out.decode()          # strict, as subprocess decodes it
+            return subprocess.CompletedProcess(cmd, 0, out, None)
+        with mock.patch.object(N.subprocess, "run", side_effect=run), \
+                mock.patch.object(N, "log", side_effect=self.logged.append):
+            return func(*args)
+
+    def reg_file(self):
+        with open(os.path.join(self.p.root, "drive_c", "windows", "temp", "neutron-fonts.reg"), "rb") as f:
+            return f.read()
+
+    def reg_text(self):
+        raw = self.reg_file()
+        return raw.decode("utf-16" if raw[:2] == b"\xff\xfe" else "utf-8")
+
+    # --- names that are not UTF-8
+    def test_one_undecodable_name_keeps_the_other_host_fonts(self):
+        good, bad = self.host_font(b"good.ttf"), self.host_font(b"M\xfcller.ttf")
+        got = self.run_with(N._host_font_files, fc_list=[bad, good])
+        self.assertEqual([os.fsencode(p) for p in got], [bad, good])      # both can still be opened (a repair source)
+
+    def test_registering_skips_only_the_name_it_cannot_write(self):
+        good, bad = self.host_font(b"good.ttf"), self.host_font(b"M\xfcller.ttf")
+        self.prefix_font(b"plain.ttf")
+        self.prefix_font(b"caf\xe9.ttf")
+        self.prefix_font(b"two\nlines.ttf")
+        n = self.run_with(N.register_prefix_fonts, "/x/wine", self.p.root, fc_list=[bad, good])
+        self.assertEqual(n, 2)
+        text = self.reg_text()
+        self.assertIn('"plain (TrueType)"="plain.ttf"', text)
+        self.assertIn('"good (TrueType)"="Z:', text)
+        self.assertNotIn("ller", text)
+        self.assertNotIn("lines", text)
+        said = "\n".join(self.logged)
+        for name in ("M\\xfcller.ttf", "caf\\xe9.ttf", "two\\x0alines.ttf"):
+            self.assertIn(name, said)
+        self.assertNotIn("fc-list unavailable", said)
+
+    def test_the_check_says_to_rename_it_and_stays_printable(self):
+        self.p.healthy()
+        self.prefix_font(b"caf\xe9.ttf")
+        v = N.fonts_verdict(self.p.root)
+        reg = test_fonts.by_name(v)["registered"]
+        self.assertEqual(reg["status"], "warn")
+        self.assertIn("caf\\xe9.ttf", reg["detail"])
+        self.assertIn("Rename", reg["detail"])
+        self.assertIn("rename", v["summary"])
+        self.assertFalse([r for r in v["repair"] if "register" in r])      # Repair cannot help, so it is not offered
+        json.dumps(v, ensure_ascii=False).encode("utf-8")                  # no lone surrogate reaches Collider
+
+    def test_the_check_still_offers_repair_for_the_others(self):
+        self.p.healthy()
+        self.p.font("Loose.ttf", "Loose", register=False)
+        self.prefix_font(b"caf\xe9.ttf")
+        v = N.fonts_verdict(self.p.root)
+        reg = test_fonts.by_name(v)["registered"]
+        self.assertEqual(reg["files"], ["Loose.ttf"])
+        self.assertIn("Repair registers", reg["detail"])
+        self.assertIn("caf\\xe9.ttf", reg["detail"])
+        self.assertIn("register 1 font file with Wine", v["repair"])
+
+
+if __name__ == "__main__":
+    unittest.main()

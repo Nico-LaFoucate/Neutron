@@ -3542,20 +3542,32 @@ _FONT_REG_SUFFIX = {".otf": " (OpenType)", ".ttf": " (TrueType)",
                     ".ttc": " (TrueType)", ".fon": ""}
 
 
+def _font_name_writable(name):
+    """False for a font file name (or path) that cannot be written to a .reg file, so Wine cannot be told about it:
+    bytes that are not UTF-8 (a name in an old encoding, from an old Windows or Mac ZIP), or a control character."""
+    return not re.search("[\x00-\x1f\ud800-\udfff]", name)
+
+
+def _printable_name(name):
+    """A file name for messages and JSON: control characters and the bytes that are not UTF-8 as \\xNN."""
+    return re.sub("[\x00-\x1f]", lambda m: "\\x%02x" % ord(m.group()),
+                  os.fsencode(name).decode("utf-8", "backslashreplace"))
+
+
 def _host_font_files():
     """The host machine's installed font files, via fontconfig. Portable: reads
     THIS machine's fonts, so it self-populates correctly on any build-tester's
     box (never a hardcoded list). Returns absolute Linux paths."""
     try:
-        out = subprocess.run(["fc-list", ":", "file"], capture_output=True,
-                             text=True, timeout=30).stdout
+        out = subprocess.run(["fc-list", ":", "file"], capture_output=True, timeout=30).stdout
     except Exception as e:
         log(f"fc-list unavailable ({e}); host fonts NOT registered")
         return []
     files = []
-    for line in out.splitlines():
+    for line in out.split(b"\n"):
+        # Bytes, decoded per line: a file name need not be UTF-8, and one that is not must not drop the others.
         # fc-list ": file" prints "<path>: " — strip the trailing ": ".
-        p = line.strip()
+        p = os.fsdecode(line).strip()
         if p.endswith(":"):
             p = p[:-1].strip()
         if os.path.isabs(p) and os.path.isfile(p):
@@ -4224,6 +4236,7 @@ def register_prefix_fonts(wine, prefix):
     still keys the loaded font on its real name read from the file)."""
     entries = []           # (unique_reg_name, value)
     seen = set()
+    skipped = []           # names a .reg file cannot carry (_font_name_writable)
 
     def add(name, value):
         base, i = name, 1
@@ -4241,6 +4254,9 @@ def register_prefix_fonts(wine, prefix):
             suffix = _FONT_REG_SUFFIX.get(os.path.splitext(fn)[1].lower())
             if suffix is None:
                 continue
+            if not _font_name_writable(fn):
+                skipped.append(fn)
+                continue
             add(os.path.splitext(fn)[0] + suffix, fn)
 
     # (2) host fonts — value is the full Wine DOS path (Z: maps to the host root).
@@ -4253,9 +4269,15 @@ def register_prefix_fonts(wine, prefix):
         suffix = _FONT_REG_SUFFIX.get(os.path.splitext(p)[1].lower())
         if suffix is None or not os.path.isfile(p):
             continue
+        if not _font_name_writable(os.path.abspath(p)):
+            skipped.append(p)
+            continue
         dos = "Z:" + os.path.abspath(p).replace("/", "\\")
         add(os.path.basename(os.path.splitext(p)[0]) + suffix, dos)
 
+    if skipped:
+        log("%d font file%s not registered, the name is not valid text (rename the file to use the font): %s"
+            % (len(skipped), "" if len(skipped) == 1 else "s", ", ".join(_printable_name(p) for p in skipped)))
     if not entries:
         return 0
 
@@ -5091,9 +5113,20 @@ def seed_adobe_clean(prefix):
                       + ("; failed: " + "; ".join(errors) if errors else "")}
 
 
+def _unnameable_prefix_fonts(prefix):
+    """Font files in windows/Fonts that cannot be registered under their name (_font_name_writable), printable."""
+    try:
+        files = sorted(os.listdir(os.path.join(prefix, "drive_c", "windows", "Fonts")))
+    except OSError:
+        return []
+    return [_printable_name(f) for f in files
+            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and not _font_name_writable(f)]
+
+
 def _unregistered_prefix_fonts(prefix):
     """Font files in windows/Fonts that no HKLM Fonts value names, or None when system.reg is
-    unreadable. Copying a font in is not enough (register_prefix_fonts() explains why)."""
+    unreadable. Copying a font in is not enough (register_prefix_fonts() explains why).
+    Without the files no repair can register (_unnameable_prefix_fonts)."""
     reg = _registered_font_basenames(prefix)
     if reg is None:
         return None
@@ -5103,7 +5136,8 @@ def _unregistered_prefix_fonts(prefix):
     except OSError:
         return []
     return [f for f in files
-            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and f.lower() not in reg]
+            if os.path.splitext(f)[1].lower() in _FONT_REG_SUFFIX and f.lower() not in reg
+            and _font_name_writable(f)]
 
 
 def fonts_verdict(prefix):
@@ -5300,6 +5334,12 @@ def fonts_verdict(prefix):
 
     # 5. Registration -- a font the prefix merely HAS is invisible to the apps.
     unreg = _unregistered_prefix_fonts(prefix)
+    unnameable = _unnameable_prefix_fonts(prefix)
+    rename = ("%d font file%s in windows/Fonts cannot be registered because the name is not valid text, so the apps "
+              "cannot see %s: %s. Rename the file%s, then repair."
+              % (len(unnameable), "" if len(unnameable) == 1 else "s", "it" if len(unnameable) == 1 else "them",
+                 ", ".join(unnameable[:5]) + (" and %d more" % (len(unnameable) - 5) if len(unnameable) > 5 else ""),
+                 "" if len(unnameable) == 1 else "s")) if unnameable else ""
     fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
     try:
         n_files = len([f for f in os.listdir(fd)
@@ -5315,14 +5355,17 @@ def fonts_verdict(prefix):
             add("registered", "bad",
                 "Adobe Clean is in windows/Fonts but not registered (%s), so Photoshop's menu "
                 "bar comes up blank. %d file%s unregistered in total: %s. Repair registers them."
-                % (clean[0], len(unreg), "" if len(unreg) == 1 else "s", shown), files=unreg)
+                % (clean[0], len(unreg), "" if len(unreg) == 1 else "s", shown) + (" " + rename if rename else ""),
+                files=unreg)
         else:
             add("registered", "warn",
                 "%d font file%s in windows/Fonts %s not registered, so the apps cannot see %s: "
                 "%s. Repair registers them."
                 % (len(unreg), "" if len(unreg) == 1 else "s", "is" if len(unreg) == 1 else "are",
-                   "it" if len(unreg) == 1 else "them", shown), files=unreg)
+                   "it" if len(unreg) == 1 else "them", shown) + (" " + rename if rename else ""), files=unreg)
         repair.append("register %d font file%s with Wine" % (len(unreg), "" if len(unreg) == 1 else "s"))
+    elif rename:
+        add("registered", "warn", rename, files=[])
     else:
         add("registered", "good",
             "all %d font files in windows/Fonts are registered" % n_files if n_files
@@ -5359,7 +5402,10 @@ def fonts_verdict(prefix):
         summary = ("%d font file%s in the prefix %s not registered, so the apps cannot see %s"
                    % (len(unreg or []), "" if len(unreg or []) == 1 else "s",
                       "is" if len(unreg or []) == 1 else "are", "it" if len(unreg or []) == 1 else "them")
-                   if unreg else "which fonts are registered could not be determined")
+                   if unreg else
+                   "%d font file%s in the prefix cannot be used under the current name; rename %s"
+                   % (len(unnameable), "" if len(unnameable) == 1 else "s", "it" if len(unnameable) == 1 else "them")
+                   if unreg is not None and unnameable else "which fonts are registered could not be determined")
     else:
         summary = ("Fonts are good: genuine Microsoft core fonts, CoolType's default face resolves, "
                    "the replacement map is intact, all %d font files registered" % n_files)
