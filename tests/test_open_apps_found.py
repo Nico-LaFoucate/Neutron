@@ -128,6 +128,11 @@ class NativePrograms(Case):
                 self.run_as("wineserver", ["/opt/wine/bin/wineserver", "60"])}
         self.assertEqual(self.pids(self.prefix), wine)
 
+    def test_a_loader_whose_runtime_was_removed(self):
+        pid = self.run_as("wine-preloader", ["winecfg", "60"])
+        os.remove(os.path.join(self.tmp, "wine-preloader"))
+        self.assertEqual(self.pids(self.prefix), {pid})
+
     def test_full_teardown_leaves_a_browser_alone(self):
         browser = subprocess.Popen(["sleep", "60"], env=dict(os.environ, WINEPREFIX=self.prefix))
         self.addCleanup(browser.wait)

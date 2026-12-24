@@ -8,6 +8,9 @@
   * The last app out closes what Adobe left running, also when the app had already exited by itself: that is how
     Collider's cards call it.
 
+  * An app opened while a teardown is at work is not what was to be closed: it is left open, and `launch` waits while the
+    Wine session is being ended instead of starting its app into it.
+
 The "processes" are `sleep` children as in test_identity.py. The fake wine answers `taskkill /im NAME` as a real app
 would: it ends the processes named in <tmp>/closes and returns 0, or returns 128 for a name in <tmp>/windowless.
 Nothing starts wine.
@@ -21,8 +24,10 @@ import fcntl
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -328,6 +333,98 @@ class LastAppAlreadyGone(Case):
         child = int(other.stdout.readline())
         self.addCleanup(os.kill, child, 9)
         self.assertKept("another Neutron command")
+
+
+class OpenedMeanwhile(Case):
+    """The user opens an app while the last one's teardown waits for a helper that is slow to close."""
+
+    def setUp(self):
+        super().setUp()
+        self.install(PS26)
+
+    def later(self, exe, **kw):
+        started = []
+        t = threading.Timer(0.5, lambda: started.append(self.run_exe(exe, **kw)))
+        t.start()
+        self.addCleanup(t.join)
+        return started
+
+    def test_the_same_app_opened_again(self):
+        helper = self.run_exe(PS26_HELPER)
+        again = self.later(PS26)
+        rc, out = self.teardown("photoshop", grace=2)
+        self.assertOpen(again[0], "the app that was just opened was killed")
+        self.assertEqual((rc, out["ok"], out["still_alive"]), (N.EX_RUNNING, False, ["Photoshop.exe"]), out)
+        self.assertOpen(helper)
+
+    def test_during_the_last_apps_sweep(self):
+        self.run_exe(IPCBROKER)
+        again = self.later(PS26)
+        rc, out = self.teardown("photoshop", grace=2)
+        self.assertOpen(again[0], "the sweep killed an app that was just opened")
+        self.assertEqual((rc, out["swept_prefix"], out["kept_for"]), (0, False, ["photoshop"]), out)
+
+    def test_during_a_full_teardown(self):
+        self.run_exe(IPCBROKER)
+        again = self.later(PS26)
+        rc, out = self.teardown(grace=2)
+        self.assertOpen(again[0])
+        self.assertEqual((rc, out["ok"], out["still_alive"]), (N.EX_RUNNING, False, ["Photoshop.exe"]), out)
+
+    def test_an_app_that_wines_loader_is_still_starting(self):
+        """`wine <file>`: the command line is the loader's own until the program is mapped."""
+        exe = os.path.join(self.prefix, "drive_c", *PS26[3:].split("\\"))
+        loader = os.path.join(self.tmp, "wine64")                # a copy of `tail`, which stays up with `<file> -f`
+        shutil.copy("/usr/bin/tail", loader)
+        p = subprocess.Popen(["/opt/wine/bin/wine", exe, "-f"], executable=loader,
+                             env=dict(os.environ, WINEPREFIX=self.prefix))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertIn(p.pid, [pid for pid, _c in N._open_work_procs(self.prefix)])
+
+    def test_no_sweep_while_a_launch_is_getting_ready(self):
+        daemon = self.run_exe(IPCBROKER)
+        launch = N._PrefixHold(self.prefix, exclusive=False)
+        self.addCleanup(launch.close)
+        self.names("windowless", "AdobeIPCBroker.exe")
+        for force in (False, True):
+            rc, out = self.teardown("photoshop", force=force)
+            self.assertEqual((rc, out["swept_prefix"], out["kept_for"]), (0, False, ["another Neutron command"]), out)
+            self.assertOpen(daemon)
+        self.assertEqual(self.teardown()[0], 0, "a stuck launch must not keep `neutron teardown` from working")
+        self.assertClosed(daemon)
+
+    def launch(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            N.cmd_launch(argparse.Namespace(app="photoshop", prefix=self.prefix, software=True, json=True))
+
+    def test_launch_waits_for_the_session_to_end(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.prefix, link)
+        ending = N._PrefixHold(link, exclusive=True)
+        t = threading.Timer(1, ending.close)
+        t.start()
+        self.addCleanup(t.join)
+        begun = time.monotonic()
+        self.assertRaises(SystemExit, self.launch)              # --software is refused, after the wait
+        self.assertGreater(time.monotonic() - begun, 0.9)
+
+    def test_the_hold_ends_with_the_launch_and_with_the_teardown(self):
+        self.assertRaises(SystemExit, self.launch)
+        self.run_exe(IPCBROKER)
+        self.names("windowless", "AdobeIPCBroker.exe")
+        self.assertTrue(self.teardown("photoshop")[1]["swept_prefix"])
+        free = N._PrefixHold(self.prefix, exclusive=True)
+        self.addCleanup(free.close)
+        self.assertTrue(free.held)
+
+    def test_a_started_app_does_not_carry_the_hold(self):
+        hold = N._PrefixHold(self.prefix, exclusive=False)
+        self.run_exe(PS26)
+        hold.close()
+        other = N._PrefixHold(self.prefix, exclusive=True)
+        self.addCleanup(other.close)
+        self.assertTrue(other.held)
 
 
 if __name__ == "__main__":

@@ -6062,7 +6062,8 @@ def _proc_exe_path(pid):
 
 
 # Wine's own Linux programs, by the name of their file (Nix wraps a program as .<name>-wrapped).
-_WINE_LOADER_RE = re.compile(r"\.?wine(64)?(server(64|32)?)?(-preloader)?(-wrapped)?")
+# The kernel adds " (deleted)" once the runtime a program runs from has been removed.
+_WINE_LOADER_RE = re.compile(r"\.?wine(64)?(server(64|32)?)?(-preloader)?(-wrapped)?( \(deleted\))?")
 
 
 def _is_wine_proc(pid, comm):
@@ -6191,6 +6192,17 @@ def _proc_win_exe(pid):
     return first
 
 
+def _proc_program(pid):
+    """_proc_win_exe, also in the moment before Wine's loader has put the program's path in the place of its own
+    (`wine <file>`): then it is the file the loader was given."""
+    argv = _proc_read(pid, "cmdline").decode("utf8", "replace").split("\0")
+    while len(argv) > 1 and argv[1] and _WINE_LOADER_RE.fullmatch(os.path.basename(argv[0])):
+        argv.pop(0)
+        if not _WINE_LOADER_RE.fullmatch(os.path.basename(argv[0])):
+            return argv[0].replace("\\", "/")
+    return _proc_win_exe(pid)
+
+
 def _c_path(path):
     """`path` below the C: drive, lower case with forward slashes, whether it is written as Windows does (C:\\...) or as
     the Linux file under drive_c (`wine <file>` keeps the path it was given). Anything elsewhere comes back whole."""
@@ -6255,7 +6267,7 @@ def _third_party_procs(prefix):
     for pid, _comm, is_app in _prefix_procs(prefix):
         if not is_app:
             continue
-        exe = _proc_win_exe(pid)
+        exe = _proc_program(pid)
         low = exe.lower()
         if "/drive_c/" in low:
             low = "c:/" + _c_path(low)
@@ -6326,7 +6338,7 @@ def _open_work_procs(prefix):
     own = {_c_path(e) for p in APP_PROFILES.values() for e in _app_exe_variants(prefix, p["exe"])}
     others = {pid for pid, _e in _third_party_procs(prefix)} | set(_program_pids(prefix).values())
     return [(pid, comm) for pid, comm, is_app in _prefix_procs(prefix)
-            if is_app and (pid in others or _c_path(_proc_win_exe(pid)) in own)]
+            if is_app and (pid in others or _c_path(_proc_program(pid)) in own)]
 
 
 def _several(procs):
@@ -6342,6 +6354,51 @@ def _still_open(names):
     return {"ok": False, "torn_down": False, "still_alive": names,
             "reason": "%s still open. It may be asking you to save your work: answer it, then try again. (--force ends "
                       "it without saving.)" % (names[0] + " is" if len(names) == 1 else ", ".join(names) + " are")}
+
+
+def _just_opened(names):
+    """The result fields when the user opened something while the prefix was being closed: it is left open."""
+    return {"ok": False, "torn_down": False, "still_alive": names,
+            "reason": "%s opened while Neutron was closing this prefix, and %s left open."
+                      % (names[0] + " was" if len(names) == 1 else ", ".join(names) + " were",
+                         "was" if len(names) == 1 else "were")}
+
+
+class _PrefixHold:
+    """A flock on the prefix's own folder, which keeps a launch and the end of a teardown apart: shared while `launch`
+    gets an app ready, exclusive while a teardown ends the Wine session. 2026-12-23: the last app's teardown runs
+    after every normal close from Collider, so an app opened right after it was killed while it started.
+
+    `held` is False only when somebody else has it; a file system without flock is no reason to stop. The kernel drops
+    it when the process ends, and no program started meanwhile inherits it."""
+
+    def __init__(self, prefix, exclusive, wait=0):
+        import fcntl
+        self.fd, self.held = None, True
+        try:
+            self.fd = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(self.fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() < end:
+                    time.sleep(0.1)
+                    continue
+                self.held = False
+                self.close()
+            except OSError:
+                self.close()
+            return
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    __del__ = close
 
 
 def _neutron_at_work(prefix):
@@ -6383,8 +6440,11 @@ def _sweep_if_last(args, prefix, app_id, others):
         log(f"teardown[{app_id}]: last Adobe app out, but {', '.join(kept)} still running -- not sweeping")
         return False, kept
     log(f"teardown[{app_id}]: last app out -- sweeping shared daemons + wineserver")
-    args.app = None
-    return cmd_teardown(args, _emitted=True) is not False, []
+    args.app, args.sweep = None, True
+    if cmd_teardown(args, _emitted=True) is False:
+        # Something was opened meanwhile, or is being opened.
+        return False, (_running_app_ids(prefix) + _third_party_names(prefix)) or ["another Neutron command"]
+    return True, []
 
 
 def _teardown_app(args, prefix, wine, env):
@@ -6395,7 +6455,8 @@ def _teardown_app(args, prefix, wine, env):
     per-prefix and therefore kills EVERYTHING) is the wrong tool for a routine app close.
 
     Order: WM_CLOSE to this app's images only (so it saves its preferences) -> wait (still open: stop and say
-    so, unless --force; see _still_open) -> SIGTERM -> SIGKILL, always by literal pid and only for processes under this app's install directory.
+    so, unless --force; see _still_open) -> SIGTERM -> SIGKILL, always by literal pid and only for processes under
+    this app's install directory.
     Adobe's shared daemons are deliberately left alone; they are reaped by the full teardown when
     the LAST app exits, because until then another app is still using them."""
     import time as _t
@@ -6458,6 +6519,8 @@ def _teardown_app(args, prefix, wine, env):
                            "can only ask both to close. Close this one from its own window. (--force ends it without "
                            "saving your work.)" % ", ".join(both)},
                 EX_RUNNING, args.json)
+    # Opened again by the user while this waits for what the last one left running: not what was to be closed.
+    reopened = lambda ps: [] if args.force else [p for p in work(ps) if p[0] not in mine]
     if wine and not args.force:
         images = []
         for pid, _comm in before:
@@ -6483,7 +6546,7 @@ def _teardown_app(args, prefix, wine, env):
     # 2. escalate on this app's pids ONLY.
     for sig in (signal.SIGTERM, signal.SIGKILL):
         left = procs()
-        if not left:
+        if not left or reopened(left):
             break
         for pid, _comm in left:
             try:
@@ -6496,6 +6559,10 @@ def _teardown_app(args, prefix, wine, env):
             _t.sleep(1)
 
     left = procs()
+    new = sorted({_proc_image(pid) for pid, _comm in reopened(left)})
+    if new:
+        die({**_just_opened(new), "app": app_id, "killed": len([p for p in before if p not in left])}, EX_RUNNING,
+            args.json)
     # Programs count: they share the prefix's wine session, so the sweep below would close an open FL Studio too.
     # So does this app itself once its own processes are gone: that is another installed year of it, still open.
     others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id or not left]
@@ -6584,6 +6651,21 @@ def cmd_teardown(args, _emitted=False):
             log("teardown: " + res["reason"])
             return False
 
+    # From here on programs are ended, not asked. A launch that is under way ends a sweep (nobody asked for one), and
+    # one that starts now waits for the session to be gone. What the user has opened meanwhile is left open.
+    seen = {p[0] for p in before}
+    opened = lambda: [] if args.force or getattr(args, "all_ours", False) else \
+        sorted({_proc_program(pid).rsplit("/", 1)[-1] for pid, _comm in _open_work_procs(prefix) if pid not in seen})
+    hold = _PrefixHold(prefix, exclusive=True)
+    new = opened()
+    if new or (getattr(args, "sweep", False) and (not hold.held or _neutron_at_work(prefix))):
+        hold.close()
+        res = {**_just_opened(new or ["An app"]), "killed": len(before) - len(_prefix_procs(prefix))}
+        if not _emitted:
+            die(res, EX_RUNNING, args.json)
+        log("teardown: " + res["reason"])
+        return False
+
     # 2/3. graceful server shutdown, then hard
     ws = os.path.join(os.path.dirname(wine), "wineserver") if wine else None
     for flag in ("-k", "-k9"):
@@ -6628,6 +6710,7 @@ def cmd_teardown(args, _emitted=False):
                 shutil.rmtree(only)
             except Exception:
                 pass
+    hold.close()
     if not _emitted:
         emit({"ok": not left, "torn_down": not left, "killed": len(before) - len(left),
               "still_alive": [c for _p, c, _a in left]}, args.json)
@@ -10556,6 +10639,10 @@ def cmd_launch(args):
                        + ". Pass --prefix, or select one in Collider."},
             EX_BADPREFIX, args.json)
 
+    # A teardown is ending this prefix's Wine session (the last app has just closed): wait for that, a few seconds.
+    # Held until the app has started, so that no teardown begins to end the session under it.
+    hold = _PrefixHold(prefix, exclusive=False, wait=60)
+
     # 🔒 Mud Hut is installing, updating or rolling back Adobe apps here: refuse. Starting an app
     # now would run beside Adobe's installer rewriting it, and the update refuses to start (or
     # its rollback cannot finish) while an app is open.
@@ -10980,6 +11067,7 @@ def cmd_launch(args):
         # the file would stay held by a process Collider does not supervise.
         if log_fh and not stream:
             log_fh.close()
+    hold.close()                       # before anything is forked that stays as long as the app does
     _note_launch(args.app, prefix, log_path, interactive or stream)
     if term_mode and log_path:
         log("full log: %s  %s" % (log_path, {
@@ -12113,11 +12201,7 @@ def _app_running_pid(exe, prefix):
     for pid, comm, is_app in _prefix_procs(prefix):
         if not is_app:
             continue
-        if _c_path(_proc_win_exe(pid)) == want:
-            return pid
-        # Just started: Wine's loader has not put the program's path in the place of its own yet.
-        argv = _proc_read(pid, "cmdline").decode("utf-8", "replace").split("\0")
-        if _WINE_LOADER_RE.fullmatch(os.path.basename(argv[0])) and len(argv) > 1 and _c_path(argv[1]) == want:
+        if _c_path(_proc_program(pid)) == want:
             return pid
     return None
 
