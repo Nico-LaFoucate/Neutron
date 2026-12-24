@@ -3,6 +3,8 @@
 
   * Two years of one app (or its beta) open: closing the newest one swept the whole prefix, and the other year with it.
     Asking by file name (`taskkill /im Photoshop.exe`) reaches both, so it is not done while the other one is open.
+  * An app that was asked to close and is still open after the wait may be showing "Save changes?" or writing the file:
+    it was killed after 25 s and the command said ok. Now it stays open and the command says so; --force ends it.
 
 The "processes" are `sleep` children as in test_identity.py. The fake wine answers `taskkill /im NAME` as a real app
 would: it ends the processes named in <tmp>/closes and returns 0, or returns 128 for a name in <tmp>/windowless.
@@ -29,6 +31,7 @@ PS26 = ADOBE + "Adobe Photoshop 2026\\Photoshop.exe"
 PS25 = ADOBE + "Adobe Photoshop 2025\\Photoshop.exe"
 PS_BETA = ADOBE + "Adobe Photoshop (Beta)\\Photoshop.exe"
 DREAMWEAVER = ADOBE + "Adobe Dreamweaver 2021\\Dreamweaver.exe"
+ACROBAT = ADOBE + "Acrobat DC\\Acrobat\\Acrobat.exe"
 PS26_HELPER = ADOBE + "Adobe Photoshop 2026\\Required\\CEPHtmlEngine.exe"
 IPCBROKER = "C:\\Program Files (x86)\\Common Files\\Adobe\\Adobe Desktop Common\\IPCBox\\AdobeIPCBroker.exe"
 CCX = ADOBE + "Adobe Creative Cloud Experience\\CCXProcess.exe"
@@ -177,6 +180,88 @@ class AnotherYearOpen(Case):
         self.assertFalse(out["already_clean"], "said nothing was running beside an open Photoshop 2025")
         self.assertEqual(out["still_running"], ["photoshop"])
         self.assertIn("Adobe Photoshop 2025", out["note"])
+
+
+class AskingToSave(Case):
+    """The app was asked to close and has not: maybe it shows "Save changes?"."""
+
+    def refused(self, rc, out, *names):
+        self.assertEqual(rc, N.EX_RUNNING, out)
+        self.assertEqual((out["ok"], out["torn_down"], out["still_alive"]), (False, False, list(names)))
+        self.assertIn("--force", out["reason"])
+
+    def test_app_teardown_leaves_it_open(self):
+        self.install(PS26)
+        app, helper, daemon = self.run_exe(PS26), self.run_exe(PS26_HELPER), self.run_exe(IPCBROKER)
+        rc, out = self.teardown("photoshop")
+        self.refused(rc, out, "Photoshop.exe")
+        for p in (app, helper, daemon):
+            self.assertOpen(p, "what the open app runs on was closed")
+
+    def test_full_teardown_leaves_it_open(self):
+        self.install(PS26, PS25)
+        app, daemon = self.run_exe(PS25), self.run_exe(IPCBROKER)      # any installed year, not only the newest
+        rc, out = self.teardown()
+        self.refused(rc, out, "Photoshop.exe")
+        self.assertOpen(app)
+        self.assertOpen(daemon)
+
+    def test_another_program_counts_too(self):
+        program = self.run_exe(OTHER_PROGRAM)
+        rc, out = self.teardown()
+        self.refused(rc, out, "Sketchbook.exe")
+        self.assertOpen(program)
+
+    def test_force_ends_it(self):
+        self.install(PS26)
+        for app in ("photoshop", None):
+            p = self.run_exe(PS26)
+            rc, out = self.teardown(app, force=True)
+            self.assertEqual(rc, 0, out)
+            self.assertClosed(p)
+        self.assertEqual(self.asked(), [])
+
+    def test_an_app_that_closes_is_torn_down(self):
+        self.install(PS26)
+        for app in ("photoshop", None):
+            p, daemon = self.run_exe(PS26), self.run_exe(IPCBROKER)
+            self.names("closes", "Photoshop.exe")
+            rc, out = self.teardown(app)
+            self.assertEqual((rc, out["ok"]), (0, True), out)
+            self.assertClosed(p)
+            self.assertClosed(daemon)
+
+    def test_an_app_with_several_processes(self):
+        """taskkill says 128 for the name when ONE of them has no window (Acrobat's own helpers are Acrobat.exe)."""
+        self.install(ACROBAT)
+        self.names("windowless", "Acrobat.exe")
+        for app in ("acrobat", None):
+            main, child = self.run_exe(ACROBAT), self.run_exe(ACROBAT)
+            rc, out = self.teardown(app)
+            self.refused(rc, out, "Acrobat.exe")
+            self.assertOpen(main)
+            for p in (main, child):
+                p.kill()
+                p.wait()
+
+    def test_no_wine_to_ask_with(self):
+        self.install(PS26)
+        app = self.run_exe(PS26)
+        for which in ("photoshop", None):
+            with mock.patch.object(N, "resolve_wine", lambda: (None, False)):
+                rc, out = self.teardown(which)
+            self.refused(rc, out, "Photoshop.exe")
+            self.assertOpen(app)
+
+    def test_what_provision_started_itself_is_still_stopped(self):
+        service = self.run_exe("C:\\Program Files\\Licensing\\LicensingService.exe")
+        with mock.patch.object(N, "wineserver_wait", lambda *a: False), \
+             mock.patch.object(N, "_proc_env_var", lambda pid, name: "token"), \
+             mock.patch.object(N, "cmd_teardown", lambda a, _emitted=False, f=N.cmd_teardown: f(
+                 argparse.Namespace(**{**vars(a), "grace": 1}), _emitted=_emitted)):
+            step = N._end_provision_session(self.wine, self.prefix, "token")
+        self.assertTrue(step["ok"], step)
+        self.assertClosed(service)
 
 
 if __name__ == "__main__":
