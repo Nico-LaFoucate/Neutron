@@ -55,6 +55,7 @@ class Redact(tr.FakeHome):
                 '"code":"4f0cSECRETa1b2c3d4e5f6"',
                 "auth_code=4f0cSECRETa1b2c3d4e5f6",
                 "Bearer SECRET.abc",
+                "access_token => 'SECRET'",
                 JWT, "got " + JWT[:60] + " and", "x " + JWT[:30]):
             out = self.cli.redact(raw, IDENT)
             self.assertNotIn("SECRET", out, raw)
@@ -64,6 +65,7 @@ class Redact(tr.FakeHome):
     def test_what_a_bug_report_needs_stays(self):
         for line in ("process exited with exit code: 1", "error code=0xc0000005 status code = 404",
                      '"code":"ERR_CONNECTION_REFUSED"', '"code": "ENOENT", "path": "x"', "Exception code: c0000005",
+                     '"code":"ERR_HTTP2_PROTOCOL_ERROR"', "code=STATUS_STACK_BUFFER_OVERRUN_0XC0000409",
                      "mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089",
                      "loading https://example.org/a/b.js", "err:ole:x CLSID {00021401-0000-0000-c000-000000000046}",
                      "fixme:ntdll:NtQuerySystemInformation info_class 5", "runtime 11.10-256 (stamp 1700000256)"):

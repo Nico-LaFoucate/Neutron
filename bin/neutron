@@ -17420,7 +17420,7 @@ def _report_identity():
 
 # How sign-in secrets look in a log. Between a key and its value: a quote after the key and spaces; the quotes can be
 # single, or escaped (JSON logged inside a string). [ \t], never \s: a rule stays on its line.
-_SECRET_SEP = r"""\\*["']?[ \t]*[:=][ \t]*"""
+_SECRET_SEP = r"""\\*["']?[ \t]*[:=]>?[ \t]*"""
 _SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
     # The query and fragment of any link, a program's own scheme too (cavalry://auth/callback?code=...). First, while no
     # placeholder is in the way.
@@ -17436,8 +17436,10 @@ _SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
      r"""|session[_-]?id)%s)"""
      r"""(?:(?P<e>\\*)(?P<q>["'])(?:(?!(?P=e)(?P=q))(?:\\[^\n]|[^\\\n]))+|(?:\\(?!["'])|[^\s"',&;\\])+)""" % _SECRET_SEP,
      r"\g<k>\g<e>\g<q><redacted>"),
-    # A sign-in code is long and mixes letters and digits; an exit or error code (0xc0000005, ENOENT) stays readable.
-    (r"""((?<![a-z0-9])(?:auth(?:orization)?[_-]?)?code%s\\*["']?)(?=[^\s"']*[a-z])(?=[^\s"']*[0-9])[\w.~+/=%%-]{20,}"""
+    # A sign-in code is long and mixes letters and digits; an exit or error code (0xc0000005, ERR_HTTP2_PROTOCOL_ERROR)
+    # stays readable.
+    (r"""((?<![a-z0-9])(?:auth(?:orization)?[_-]?)?code%s\\*["']?)(?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![\w.~+/=%%-]))"""
+     r"""(?=[^\s"']*[a-z])(?=[^\s"']*[0-9])[\w.~+/=%%-]{20,}"""
      % _SECRET_SEP, r"\1<redacted>"),
 )]
 
