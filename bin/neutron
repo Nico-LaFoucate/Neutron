@@ -13391,9 +13391,9 @@ def doctor_checks(prefix_arg=None):
                       "  — a genuine file is present but CoolType's CACHE offers NO genuine "
                       "Roman face (it serves " +
                       ", ".join(sorted({s[1] for s in stale})) +
-                      "). AE will fail at startup regardless of the files. Fix: delete " +
-                      os.path.dirname(stale[0][2]) + " (Adobe rebuilds it), or run "
-                      "`neutron fonts repair --prefix <prefix>`, which does it for you.")
+                      # Never the cache's folder: Illustrator's is its settings folder.
+                      "). AE will fail at startup regardless of the files. Run `neutron fonts repair "
+                      "--prefix %s`: it removes the stale cache files, and Adobe rebuilds them." % _sh(prefix))
             else:
                 check("cooltype-roman-default", True, detail)
             # The video trio's other startup requirement: the REAL Microsoft core fonts.
