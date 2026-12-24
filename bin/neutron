@@ -4360,10 +4360,23 @@ def _copy_over(src, dst):
         raise
 
 
+def _font_is_whole(path):
+    """False when a table of the TrueType/OpenType font at `path` ends beyond the end of the file."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            tables = f.read(16 * struct.unpack(">H", head[4:6])[0])
+            size = f.seek(0, 2)
+        return all(sum(struct.unpack(">II", tables[i + 8:i + 16])) <= size for i in range(0, len(tables), 16))
+    except (OSError, struct.error):
+        return False
+
+
 def _is_ms_font(path, sha):
     """True when the font at `path` is the Microsoft font `sha` of MS_FILES in any build, a current Windows' for example:
-    it has that font's PostScript name, which Wine's substitutes do not. Such a font is the user's and stays."""
-    names = font_postscript_names(path) if os.path.isfile(path) else None
+    it has that font's PostScript name, which Wine's substitutes do not. Such a font is the user's and stays. Not one
+    whose end is missing (an interrupted copy): its name can still be read, but it is no usable font."""
+    names = font_postscript_names(path) if os.path.isfile(path) and _font_is_whole(path) else None
     return bool(names and names & font_postscript_names(_ms_cached(sha)))
 
 

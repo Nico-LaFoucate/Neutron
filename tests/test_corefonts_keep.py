@@ -11,6 +11,7 @@ import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwa
 import hashlib
 import os
 import shutil
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -129,6 +130,25 @@ class CoreFonts(unittest.TestCase):
             run()
             self.assertEqual(self.read(os.path.join(self.fonts, "arial.ttf")), self.pinned("arial.ttf"))
             self.assertEqual(self.read(os.path.join(self.fonts, "times.ttf")), self.pinned("times.ttf"))
+
+    def test_a_genuine_font_whose_end_is_missing_is_replaced(self):
+        """An interrupted copy can still hold the name table; the font does not work."""
+        n = struct.unpack(">H", self.newer[4:6])[0]
+        end = 12 + 16 * n
+        moved = bytearray(self.newer[:4] + struct.pack(">H", n + 1) + self.newer[6:end])
+        for i in range(n):                                      # one more table in the directory: the others move on
+            off = struct.unpack(">I", moved[12 + 16 * i + 8:12 + 16 * i + 12])[0]
+            moved[12 + 16 * i + 8:12 + 16 * i + 12] = struct.pack(">I", off + 16)
+        body = self.newer[end:]
+        whole = bytes(moved) + b"post" + struct.pack(">III", 0, end + 16 + len(body), 64) + body + b"p" * 64
+        cut = whole[:-32]
+        for run in self.both():
+            for data, kept in ((whole, True), (cut, False)):
+                self.put("arial.ttf", data)
+                self.assertIn("ArialMT", N.font_postscript_names(os.path.join(self.fonts, "arial.ttf")))
+                run()
+                self.assertEqual(self.read(os.path.join(self.fonts, "arial.ttf")),
+                                 data if kept else self.pinned("arial.ttf"))
 
     def doctor(self):
         return next(c for c in N.doctor_checks(self.prefix) if c["name"] == "microsoft-components")
