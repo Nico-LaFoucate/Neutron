@@ -100,12 +100,13 @@ class Case(unittest.TestCase):
         except FileNotFoundError:
             return []
 
-    def teardown(self, app=None, force=False, grace=1):
+    def teardown(self, app=None, force=False, grace=1, **more):
         out = io.StringIO()
         rc = 0
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             try:
-                N.cmd_teardown(argparse.Namespace(prefix=self.prefix, app=app, force=force, grace=grace, json=True))
+                N.cmd_teardown(argparse.Namespace(prefix=self.prefix, app=app, force=force, grace=grace, json=True,
+                                                  **more))
             except SystemExit as e:
                 rc = e.code
         return rc, json.loads(out.getvalue().strip().splitlines()[-1])
@@ -333,6 +334,48 @@ class LastAppAlreadyGone(Case):
         child = int(other.stdout.readline())
         self.addCleanup(os.kill, child, 9)
         self.assertKept("another Neutron command")
+
+
+class IfExited(Case):
+    """`teardown --app X --if-exited`: Collider saw the app close. What is open now was opened after that."""
+
+    def setUp(self):
+        super().setUp()
+        self.install(PS26)
+        self.names("windowless", "Photoshop.exe", "CEPHtmlEngine.exe", "AdobeIPCBroker.exe")
+
+    def assertLeftAlone(self, *procs):
+        rc, out = self.teardown("photoshop", if_exited=True)
+        self.assertEqual((rc, out["ok"], out["killed"]), (N.EX_RUNNING, False, 0), out)
+        self.assertEqual(self.asked(), [])
+        for p in procs:
+            self.assertOpen(p, "closed what the user had just opened")
+        return out
+
+    def test_the_app_opened_again_without_a_window_yet(self):
+        app, helper = self.run_exe(PS26), self.run_exe(PS26_HELPER)
+        self.assertEqual(self.assertLeftAlone(app, helper)["still_alive"], ["Photoshop.exe"])
+
+    def test_while_a_launch_gets_it_ready(self):
+        helper, daemon = self.run_exe(PS26_HELPER), self.run_exe(IPCBROKER)
+        launch = N._PrefixHold(self.prefix, exclusive=False)
+        self.addCleanup(launch.close)
+        self.assertIn("being opened", self.assertLeftAlone(helper, daemon)["reason"])
+
+    def test_what_it_left_running_is_closed(self):
+        helper, daemon = self.run_exe(PS26_HELPER), self.run_exe(IPCBROKER)
+        rc, out = self.teardown("photoshop", if_exited=True)
+        self.assertEqual((rc, out["ok"], out["swept_prefix"]), (0, True, True), out)
+        self.assertClosed(helper)
+        self.assertClosed(daemon)
+        daemon = self.run_exe(IPCBROKER)                         # nothing of the app itself is left
+        rc, out = self.teardown("photoshop", if_exited=True)
+        self.assertEqual((rc, out["already_clean"], out["swept_prefix"]), (0, True, True), out)
+        self.assertClosed(daemon)
+
+    def test_the_option(self):
+        a = N.build_parser().parse_args(["teardown", "--app", "photoshop", "--if-exited"])
+        self.assertTrue(a.if_exited)
 
 
 class OpenedMeanwhile(Case):

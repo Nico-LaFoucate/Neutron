@@ -6734,8 +6734,21 @@ def _teardown_app(args, prefix, wine, env):
         die({"ok": False, "reason": f"unknown app '{app_id}'",
              "known": sorted(APP_PROFILES)}, EX_FAIL, args.json)
 
+    # --if-exited: the app has closed by itself and only what it left running is to go. Its program running now is one the
+    # user has opened since, which is left alone, also while its launch is still getting it ready.
+    hold = None
+    if getattr(args, "if_exited", False):
+        hold = _PrefixHold(prefix, exclusive=True)
+        again = sorted({_proc_program(pid).rsplit("/", 1)[-1] for pid, _c, is_app in _prefix_procs(prefix)
+                        if is_app and _c_path(_proc_program(pid)) in own})
+        if again or not hold.held:
+            die({"ok": False, "app": app_id, "torn_down": False, "killed": 0, "still_alive": again,
+                 "reason": "%s is open, so nothing was closed." % ", ".join(again) if again else
+                           "an app is being opened in this prefix, so nothing was closed."}, EX_RUNNING, args.json)
     before = procs()
     if not before:
+        if hold:
+            hold.close()                         # the sweep takes it itself
         # Another year of the app can be open. It was not the one to close (Collider's card is the newest year's, and
         # it calls this once that one has closed), so it is left alone, and said.
         exes = [_proc_win_exe(pid) for pid, _c, is_app in _prefix_procs(prefix) if is_app]
@@ -6826,6 +6839,8 @@ def _teardown_app(args, prefix, wine, env):
     others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id or not left]
 
     # 3. Last one out reaps the shared machinery.
+    if hold:
+        hold.close()
     swept, third = _sweep_if_last(args, prefix, app_id, others) if not left else (False, [])
 
     emit({"ok": not left, "app": app_id, "torn_down": not left,
@@ -20733,6 +20748,9 @@ def build_parser():
                     help="seconds to wait for apps to close after asking them to (default 25)")
     pt.add_argument("--force", action="store_true",
                     help="end the apps without asking them to close; unsaved work and preferences are LOST")
+    pt.add_argument("--if-exited", action="store_true",
+                    help="with --app, once the app has closed by itself: end only what it left running, and nothing when "
+                         "it is open again or being opened (exit 3)")
     pt.set_defaults(func=cmd_teardown)
 
     # doctor
