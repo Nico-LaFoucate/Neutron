@@ -11541,7 +11541,10 @@ def repair_mime_defaults(apps_dir, written):
     The rule matters. A user who set their own handler for .psd keeps it; what gets repaired is
     the DANGLING case, where `mimeapps.list` names a .desktop file that no longer exists (which
     is exactly what removing the mudhut generation leaves behind, and what the build tester had
-    to fix by hand on 2026-08-25).
+    to fix by hand on 2026-08-25). Dangling is only ever said of an entry of ours (`neutron-*`,
+    `mudhut-*`), whose folder is known. Any other name is the user's choice even when its file is
+    not found here: a Flatpak's, a Snap's and /usr/local's entries are in other folders, and a
+    desktop passes over a default whose app is gone.
     """
     path = os.path.join(CONFIG_HOME, "mimeapps.list")
     want = {}
@@ -11569,6 +11572,8 @@ def repair_mime_defaults(apps_dir, written):
             name = name.strip()
             if not name:
                 continue
+            if not name.startswith(("neutron-", "mudhut-")):
+                return True
             for root in (apps_dir, "/usr/share/applications", APPS_DIR):
                 if os.path.isfile(os.path.join(root, name)):
                     return True

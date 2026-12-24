@@ -226,6 +226,40 @@ class RepairMimeDefaults(unittest.TestCase):
                              "neutron-photoshop-premiere2025.desktop")
             self.assertEqual(d["text/plain"], "org.kde.kate.desktop")
 
+    def test_a_default_that_is_not_ours_is_the_users_wherever_its_app_is(self):
+        """A Flatpak's or Snap's entry, or one in /usr/local, is not in the two folders repair_mime_defaults looks in: it
+        was taken for a dead claim, and .psd went from the user's GIMP to Photoshop at every update (N25)."""
+        for handler in ("org.gimp.GIMP.desktop", "krita_krita.desktop", "org.gimp.GIMP.desktop;mudhut-photoshop.desktop;"):
+            with tempfile.TemporaryDirectory() as tmp:
+                home, apps = self._home(tmp, ["neutron-photoshop-adobe2026.desktop"])
+                path = os.path.join(home, ".config", "mimeapps.list")
+                with open(path, "w") as f:
+                    f.write("[Default Applications]\nimage/vnd.adobe.photoshop=%s\n" % handler)
+                saved = _point_xdg_at(home)
+                try:
+                    claimed = N.repair_mime_defaults(apps, [
+                        {"app": "photoshop", "mime": ["image/vnd.adobe.photoshop"],
+                         "file": "neutron-photoshop-adobe2026.desktop"}])
+                finally:
+                    _restore(saved)
+                self.assertEqual(claimed, [])
+                self.assertEqual(self._defaults(home), {"image/vnd.adobe.photoshop": handler})
+
+    def test_a_dead_entry_of_neutrons_is_still_repaired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, apps = self._home(tmp, ["neutron-photoshop-adobe2026.desktop"])
+            for handler in ("mudhut-photoshop.desktop", "neutron-photoshop-old.desktop"):
+                with open(os.path.join(home, ".config", "mimeapps.list"), "w") as f:
+                    f.write("[Default Applications]\nimage/vnd.adobe.photoshop=%s\n" % handler)
+                saved = _point_xdg_at(home)
+                try:
+                    claimed = N.repair_mime_defaults(apps, [
+                        {"app": "photoshop", "mime": ["image/vnd.adobe.photoshop"],
+                         "file": "neutron-photoshop-adobe2026.desktop"}])
+                finally:
+                    _restore(saved)
+                self.assertEqual(claimed, ["image/vnd.adobe.photoshop"])
+
     def test_live_mudhut_claim_is_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, apps = self._home(tmp, ["neutron-premiere-adobe2026.desktop",
