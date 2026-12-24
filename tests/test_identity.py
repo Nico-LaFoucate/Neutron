@@ -87,7 +87,7 @@ class PrefixProcs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             a = os.path.join(tmp, "mudhut-accc")
             b = os.path.join(tmp, "mudhut-accc2")
-            pid = _spawn(self, b)
+            pid = _spawn(self, b, PREMIERE_ARGV0)
             self.assertIn(pid, {p for p, _c, _a in N._prefix_procs(b)},
                           "the process's own prefix must see it")
             self.assertNotIn(pid, {p for p, _c, _a in N._prefix_procs(a)},
@@ -96,7 +96,7 @@ class PrefixProcs(unittest.TestCase):
     def test_trailing_slash_is_tolerated(self):
         with tempfile.TemporaryDirectory() as tmp:
             b = os.path.join(tmp, "p")
-            pid = _spawn(self, b)
+            pid = _spawn(self, b, PREMIERE_ARGV0)
             self.assertIn(pid, {p for p, _c, _a in N._prefix_procs(b + "/")})
 
 

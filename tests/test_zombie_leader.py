@@ -224,7 +224,7 @@ class OrdinaryProcessesUnchanged(unittest.TestCase):
     def test_a_normal_process_is_not_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, WINEPREFIX=tmp)
-            p = subprocess.Popen(["sleep", "60"], env=env)
+            p = subprocess.Popen([PREMIERE_ARGV0, "60"], executable="/usr/bin/sleep", env=env)
             self.addCleanup(p.wait)
             self.addCleanup(p.kill)
             for _ in range(100):

@@ -39,7 +39,7 @@ class NotSelf(unittest.TestCase):
             prefix = os.path.join(tmp, "Test")
             os.makedirs(prefix)
             env = dict(os.environ, WINEPREFIX=prefix)
-            sibling = subprocess.Popen(["sleep", "30"], env=env)
+            sibling = subprocess.Popen([r"C:\windows\system32\notepad.exe", "30"], executable="/usr/bin/sleep", env=env)
             try:
                 script = os.path.join(tmp, "child.py")
                 with open(script, "w") as f:
