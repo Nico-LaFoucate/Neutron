@@ -231,6 +231,42 @@ class Plugins(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.read_tree(vst3), {"Eq.vst3/Contents/new.dll": "new"})
 
+    def test_names_that_differ_in_case_are_one_name(self):
+        """As on Windows: a new version whose files are spelled in another case replaces the old one, instead of leaving
+        two copies of the plugin for the app to load."""
+        mc = self.drive("Program Files", "Adobe", "Common", "Plug-ins", "7.0", "MediaCore")
+        self.tree(os.path.join(mc, "Vendor"), {"Effect.aex": "old", "a.license": "key", "Presets/Mine.ffx": "m"})
+        rc, out = self.install(self.tree(os.path.join(self.files, "vendor"), {"effect.AEX": "new", "presets/x.ffx": "x"}))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read_tree(mc), {"Vendor/Effect.aex": "new", "Vendor/a.license": "key",
+                                              "Vendor/Presets/Mine.ffx": "m", "Vendor/Presets/x.ffx": "x"})
+
+    def test_a_vst3_bundle_is_back_when_the_new_one_cannot_take_its_place(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        self.tree(os.path.join(vst3, "Eq.vst3"), {"Contents/eq.dll": "old"})
+        src = self.tree(os.path.join(self.files, "Eq.vst3"), {"Contents/eq.dll": "new"})
+        real = os.rename
+
+        def rename(a, b):
+            if os.path.basename(a).startswith(".neutron-new-"):
+                raise OSError(5, "Input/output error")
+            return real(a, b)
+        with mock.patch.object(self.cli.os, "rename", rename):
+            rc, _out = self.install(src)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.read_tree(vst3), {"Eq.vst3/Contents/eq.dll": "old"})
+
+    def test_a_vst3_file_and_a_vst3_folder_replace_each_other(self):
+        vst3 = self.drive("Program Files", "Common Files", "VST3")
+        folder = self.tree(os.path.join(self.files, "a", "Eq.vst3"), {"Contents/eq.dll": "folder"})
+        self.tree(os.path.join(self.files, "b"), {"Eq.vst3": "file"})
+        for src, want in ((os.path.join(self.files, "b", "Eq.vst3"), {"Eq.vst3": "file"}),
+                          (folder, {"Eq.vst3/Contents/eq.dll": "folder"}),
+                          (os.path.join(self.files, "b", "Eq.vst3"), {"Eq.vst3": "file"})):
+            rc, out = self.install(src)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.read_tree(vst3), want)
+
     def test_photoshop_plugin_needs_photoshop(self):
         f8 = self.file("Filter.8bf")
         rc, out = self.install(f8)

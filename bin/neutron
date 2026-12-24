@@ -13766,13 +13766,22 @@ def _plugin_kind(path):
     return (suffix, None, None)
 
 
+def _place_named(folder, name):
+    """Where `name` is, or goes, in `folder`: names that differ only in case are one name, as on Windows. (Linux would
+    keep `effect.aex` beside an older `Effect.aex`, and the app would find the plugin twice.)"""
+    at = os.path.join(folder, name)
+    if not os.path.lexists(at) and os.path.isdir(folder):
+        at = os.path.join(folder, next((n for n in sorted(os.listdir(folder)) if n.lower() == name.lower()), name))
+    return at
+
+
 def _merge_conflict(src, dst):
     """The first path under `dst` that a merge of the folder `src` cannot keep: a file where `src` has a folder, or a
     folder where it has a file. None when there is none."""
     if not os.path.isdir(dst):
         return dst if os.path.lexists(dst) else None
     for e in os.scandir(src):
-        at = os.path.join(dst, e.name)
+        at = _place_named(dst, e.name)
         if e.is_dir(follow_symlinks=False):
             hit = _merge_conflict(e.path, at)
             if hit:
@@ -13787,7 +13796,7 @@ def _merge_folder(src, dst):
     Returns True when a file of `dst` was replaced."""
     replaced = False
     for e in list(os.scandir(src)):
-        at = os.path.join(dst, e.name)
+        at = _place_named(dst, e.name)
         if e.is_dir(follow_symlinks=False) and os.path.isdir(at):
             replaced = _merge_folder(e.path, at) or replaced
         else:
@@ -13807,37 +13816,31 @@ def _copy_into(src, dest_dir):
     replaced whole. Everything is copied beside the folder first, so a full disk changes nothing."""
     os.makedirs(dest_dir, exist_ok=True)
     name = os.path.basename(src.rstrip("/"))
-    final = os.path.join(dest_dir, name)
+    final = _place_named(dest_dir, name)
     tmp = os.path.join(dest_dir, ".neutron-new-" + name)
-    merged = False
+    merged, vst3 = False, name.lower().endswith(".vst3")
     try:
         if os.path.isdir(src):
-            shutil.rmtree(tmp, ignore_errors=True)
+            _remove_path(tmp)
             shutil.copytree(src, tmp, symlinks=True)
             replaced = os.path.lexists(final)
-            if replaced and not name.lower().endswith(".vst3"):
+            if replaced and not vst3:
                 clash = _merge_conflict(tmp, final)
                 if clash:
                     raise OSError("%s is already there and is not the same kind of item (a file and a folder with one "
                                   "name), so nothing was changed" % clash)
                 merged, replaced = True, _merge_folder(tmp, final)
             else:
-                old = os.path.join(dest_dir, ".neutron-old-" + name)
-                if replaced:
-                    shutil.rmtree(old, ignore_errors=True)
-                    os.rename(final, old)
-                os.rename(tmp, final)
-                if replaced:
-                    shutil.rmtree(old, ignore_errors=True)
+                _swap_in(tmp, final, [final] if replaced else [])
         else:
             replaced = os.path.lexists(final)
             shutil.copy2(src, tmp)
-            os.replace(tmp, final)
+            if vst3 and os.path.isdir(final):               # a VST3 is one file or a folder, by its vendor's choice
+                _swap_in(tmp, final, [final])
+            else:
+                os.replace(tmp, final)
     finally:
-        if os.path.isdir(tmp) and not os.path.islink(tmp):
-            shutil.rmtree(tmp, ignore_errors=True)
-        elif os.path.lexists(tmp):
-            os.remove(tmp)
+        _remove_path(tmp)
     return final, replaced, merged
 
 
@@ -13879,24 +13882,35 @@ def _unpack_package(zf, tmp):
         raise
 
 
+def _remove_path(path):
+    """Remove a file, a link or a whole folder, if it is there; best-effort."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    elif os.path.lexists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def _swap_in(tmp, final, olds):
-    """Put the unpacked folder `tmp` in place as `final`, in place of the folders `olds`, all by rename. When that
+    """Put `tmp`, a new copy made beside `final`, in place as `final` and take `olds` away, all by rename. When that
     fails, `olds` are back where they were, `tmp` is gone, and it raises."""
     moved = []
     try:
         for old in olds:
             gone = os.path.join(os.path.dirname(old), ".neutron-old-" + os.path.basename(old))
-            shutil.rmtree(gone, ignore_errors=True)
+            _remove_path(gone)
             os.rename(old, gone)
             moved.append((old, gone))
         os.rename(tmp, final)
     except BaseException:
         for old, gone in moved:
             os.rename(gone, old)
-        shutil.rmtree(tmp, ignore_errors=True)
+        _remove_path(tmp)
         raise
     for _old, gone in moved:
-        shutil.rmtree(gone, ignore_errors=True)
+        _remove_path(gone)
 
 
 def _install_zxp(prefix, path):
