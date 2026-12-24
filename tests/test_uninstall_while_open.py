@@ -4,12 +4,15 @@
   * uninstall that keeps the prefixes (the default) deleted the Wine runtime under open apps: only --delete-prefixes
     looked for them. Now both refuse while an app is open, close Adobe's leftover helpers first, and refuse while
     anything still runs from Neutron's runtimes.
+  * a Mud Hut job holds `.mudhut/job.lock` for its whole length and `.mudhut/lock` only while it changes the prefix.
+    Both commands looked at the second one, so they deleted a running job's downloads, or its prefix.
 
 The "processes" are copies of `sleep`; nothing starts wine.
 
 Run:  python3 tests/test_uninstall_while_open.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import fcntl
 import json
 import os
 import shutil
@@ -77,6 +80,62 @@ class OpenApps(Case):
         rc, text = self.call("--json", "uninstall")
         self.assertEqual(rc, self.cli.EX_FAIL)
         self.assertIn(self.rt, json.loads(text)["remove"])
+
+
+class MudHutDownloading(Case):
+    """Mud Hut is downloading: it holds job.lock, not lock, and the apps may be used meanwhile."""
+
+    def hold(self, prefix, exe="/usr/bin/sleep"):
+        d = os.path.join(prefix, ".mudhut")
+        os.makedirs(d)
+        with open(os.path.join(d, "state.json"), "w") as f:
+            json.dump({"in_progress": {"pid": 1, "command": "install", "apps": ["photoshop"],
+                                       "prefix_held": False}}, f)
+        open(os.path.join(d, "lock"), "w").close()                     # as an earlier job left it
+        with open(os.path.join(d, "job.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.procs.append(subprocess.Popen([exe, "60"], pass_fds=[lock.fileno()]))
+
+    def test_uninstall_refuses(self):
+        cache = os.path.join(self.env["XDG_CACHE_HOME"], "mudhut", "PHSP-27.0-win64")
+        os.makedirs(cache)
+        self.hold(self.adobe)
+        out = self.refused("uninstall", "--yes")
+        self.assertIn("Mud Hut is working", out["reason"])
+        self.assertEqual(out["mudhut"][0]["apps"], ["photoshop"])
+        self.assertTrue(os.path.isdir(cache))
+
+    def test_prefix_remove_refuses(self):
+        self.hold(self.adobe)
+        out = self.refused("prefix", "remove", self.adobe, "--yes")
+        self.assertIn("being installed", out["reason"])
+
+    def test_the_apps_can_still_be_opened(self):
+        self.hold(self.adobe)
+        self.assertIsNone(self.cli.mudhut_busy(self.adobe))
+
+    def test_an_ended_job_does_not_count(self):
+        self.hold(self.adobe)
+        self.stop_procs()
+        self.procs.clear()
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+
+    def test_a_first_install_into_a_prefix_not_recorded_yet(self):
+        mudhut = os.path.join(self.cli.NEUTRON_DATA_DIR, "bin", "mudhut")
+        os.makedirs(os.path.dirname(mudhut), exist_ok=True)
+        shutil.copy("/usr/bin/sleep", mudhut)
+        self.hold(os.path.join(self.home, "Neutron-Prefixes", "New"), exe=mudhut)
+        out = self.refused("uninstall", "--yes")
+        self.assertIn("Mud Hut is working", out["reason"])
+
+    def test_a_download_with_a_packaged_mud_hut(self):
+        """/usr/bin/mudhut: known by the download it has open."""
+        cache = os.path.join(self.env["XDG_CACHE_HOME"], "mudhut", "PHSP-27.0-win64")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "package.zip.part"), "w") as f:
+            self.procs.append(subprocess.Popen(["/usr/bin/sleep", "60"], stdout=f))
+        self.assertIn("Mud Hut is working", self.refused("uninstall", "--yes")["reason"])
 
 
 if __name__ == "__main__":

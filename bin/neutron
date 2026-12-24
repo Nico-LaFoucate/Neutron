@@ -2187,14 +2187,21 @@ def neutron_prefixes():
 
 
 def mudhut_busy(prefix):
-    """Mud Hut is installing, updating or rolling back Adobe apps in this prefix: its
+    """Mud Hut is changing Adobe apps in this prefix (installing, updating or rolling back): its
     `in_progress` record ({pid, command, apps, stage, ...}), else None.
 
-    The authority is the flock on `<prefix>/.mudhut/lock`, held by the running Mud Hut for the
-    whole job and dropped by the kernel when it exits, so a crash never leaves a stale lock.
-    Opened read-only and never created: a prefix Mud Hut never touched has no `.mudhut`."""
+    The authority is the flock on `<prefix>/.mudhut/lock`, held by the running Mud Hut while it
+    changes the prefix and dropped by the kernel when it exits, so a crash never leaves a stale lock.
+    A job that is still downloading holds only `job.lock`: the apps may be used meanwhile, so `launch`
+    does not ask for that one; see mudhut_job."""
+    return _mudhut_holds(prefix, "lock")
+
+
+def _mudhut_holds(prefix, lock):
+    """The `in_progress` record when Mud Hut holds `<prefix>/.mudhut/<lock>`, else None. Opened read-only and never
+    created: a prefix Mud Hut never touched has no `.mudhut`."""
     import fcntl
-    path = os.path.join(prefix, ".mudhut", "lock")
+    path = os.path.join(prefix, ".mudhut", lock)
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
@@ -2214,6 +2221,28 @@ def mudhut_busy(prefix):
         return None
     finally:
         os.close(fd)
+
+
+def mudhut_job(prefix):
+    """A Mud Hut job runs in this prefix, downloading or changing it: its record as mudhut_busy gives it, else None.
+    For what takes away the prefix or the downloads under it."""
+    busy = mudhut_busy(prefix)
+    return busy if busy is not None else _mudhut_holds(prefix, "job.lock")
+
+
+def _mudhut_at_work():
+    """Whether Mud Hut runs a job in ANY prefix: a first install's prefix is recorded only when the install ends. True
+    when a Mud Hut from Neutron's own folder has a job's lock open, or when anything has one of its downloads open."""
+    if _files_open_in(os.path.join(CACHE_HOME, "mudhut")):
+        return True
+    for pid in _processes_under(os.path.join(NEUTRON_DATA_DIR, "bin")):
+        try:
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                if os.readlink("/proc/%d/fd/%s" % (pid, fd)).endswith(("/.mudhut/job.lock", "/.mudhut/lock")):
+                    return True
+        except OSError:
+            pass
+    return False
 
 
 def _mudhut_busy_sentence(info):
@@ -9122,7 +9151,7 @@ def cmd_prefix_remove(args):
         die({"ok": False, "prefix": prefix,
              "reason": "%s is not one of Neutron's prefixes (`neutron prefix list` shows them). Neutron only removes "
                        "its own." % prefix}, EX_FAIL, args.json)
-    busy = mudhut_busy(prefix)
+    busy = mudhut_job(prefix)
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
     open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
@@ -19277,11 +19306,14 @@ def cmd_uninstall(args):
     # a directory that holds ANY prefix, whatever it is called.
     prefixes = neutron_prefixes()
     # Not under a running install or update: its downloads and its tools are about to go.
-    busy = [(p, mudhut_busy(p)) for p in prefixes]
+    busy = [(p, mudhut_job(p)) for p in prefixes]
     busy = [(p, b) for p, b in busy if b]
     if busy:
         die({"ok": False, "reason": "Mud Hut is working in %s. Wait for it to finish, then uninstall."
              % ", ".join(p for p, _ in busy), "mudhut": [b for _, b in busy]}, EX_RUNNING, args.json)
+    if _mudhut_at_work():
+        die({"ok": False, "reason": "Mud Hut is working. Wait for it to finish, then uninstall.", "mudhut": []},
+            EX_RUNNING, args.json)
     keep = [d for d in owned if any(os.path.realpath(p).startswith(os.path.realpath(d) + os.sep)
                                     for p in discover_prefixes() + prefixes)]
     # A prefix that stays keeps what it is made of. Its WebView2 can be a link into the shared copy in
