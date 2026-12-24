@@ -16923,8 +16923,11 @@ def _uninstall_exe(cmdline):
 def _program_uninstall_entry(prefix, prog):
     """The Uninstall entry of the product a recorded program (as _program_now gives it) belongs to, by what its
     installer recorded, strongest link first: the exe is a Windows Installer component of the product; the entry's
-    InstallLocation holds the exe (deepest wins); its DisplayIcon is the exe; its uninstaller's folder holds the exe.
-    Returns (entry, how) or (None, None); (None, [names]) when two entries tie (ambiguous: nothing is run).
+    InstallLocation or its uninstaller's folder holds the exe (the deepest folder wins: one product may record the
+    folder its vendor's other products are in too; InstallLocation wins a tie), and before any other the one whose
+    DisplayIcon is the exe as well; its DisplayIcon is the exe.
+    Returns (entry, how) or (None, None); (None, [names]) when two entries tie, or the icon is one product's and the
+    folder another's (ambiguous: nothing is run).
     Never an entry Windows hides (SystemComponent=1) or one without an uninstall command."""
     exe = prog["exe"].replace("/", "\\")
     exe_l = exe.replace("\\", "/").lower()
@@ -16945,31 +16948,26 @@ def _program_uninstall_entry(prefix, prog):
     hits = [e for e in entries if e["key"].upper() in codes]
     if hits:
         return one(hits, "windows-installer")
-    best, hits = 0, []
-    for e in entries:
-        loc = _uninstall_folder(e["values"].get("InstallLocation"))
-        if loc and exe_l.startswith(loc):
-            if len(loc) > best:
-                best, hits = len(loc), [e]
-            elif len(loc) == best:
-                hits.append(e)
-    if hits:
-        return one(hits, "install-location")
-    hits = [e for e in entries if re.sub(r",\s*-?\d+\s*$", "", (e["values"].get("DisplayIcon") or "")).strip()
-            .strip('"').replace("\\", "/").lower() == exe_l]
-    if hits:
-        return one(hits, "display-icon")
-    best, hits = 0, []
+    icons = [e for e in entries if re.sub(r",\s*-?\d+\s*$", "", (e["values"].get("DisplayIcon") or "")).strip()
+             .strip('"').replace("\\", "/").lower() == exe_l]
+    held = []                                               # (folder depth, how, entry) of each folder that holds the exe
     for e in entries:
         un = _uninstall_exe(e["values"].get("UninstallString"))
-        loc = _uninstall_folder(un.rsplit("\\", 1)[0] if "\\" in un else "")
-        if loc and exe_l.startswith(loc):
-            if len(loc) > best:
-                best, hits = len(loc), [e]
-            elif len(loc) == best:
-                hits.append(e)
-    if hits:
-        return one(hits, "uninstaller-folder")
+        for how, folder in (("install-location", e["values"].get("InstallLocation")),
+                            ("uninstaller-folder", un.rsplit("\\", 1)[0] if "\\" in un else "")):
+            loc = _uninstall_folder(folder)
+            if loc and exe_l.startswith(loc):
+                held.append((len(loc), how, e))
+    both = [h for h in held if h[2] in icons]               # its icon and a folder around it: that product, not an add-on
+    if held and icons and not both:
+        return one([h[2] for h in held if h[0] == max(held, key=lambda h: h[0])[0]] + icons, "display-icon")
+    held = both or held
+    if held:
+        best = max(h[0] for h in held)
+        how = min(h[1] for h in held if h[0] == best)       # "install-location" before "uninstaller-folder"
+        return one([h[2] for h in held if h[:2] == (best, how)], how)
+    if icons:
+        return one(icons, "display-icon")
     return None, None
 
 
@@ -17004,7 +17002,8 @@ def _uninstall_command(prefix, entry, quiet=False):
 
 def _program_group(prefix, entry, progs):
     """The recorded programs (as _program_now gives them) an Uninstall entry's product holds: those under its
-    InstallLocation or its uninstaller's folder, else those whose exe a Windows Installer component of it is."""
+    InstallLocation or its uninstaller's folder, else those whose exe a Windows Installer component of it is. Not one
+    whose own Uninstall entry is another: a vendor's folder may hold several products."""
     v = entry["values"]
     un = _uninstall_exe(v.get("UninstallString"))
     folders = [f for f in (_uninstall_folder(v.get("InstallLocation")),
@@ -17014,7 +17013,9 @@ def _program_group(prefix, entry, progs):
         e = p["exe"].replace("\\", "/").lower()
         if any(e.startswith(f) for f in folders) or entry["key"].upper() in {
                 c.upper() for c in _msi_products_of_file(prefix, p["exe"])}:
-            out.append(p)
+            own, _how = _program_uninstall_entry(prefix, p)
+            if not own or own["key"].lower() == entry["key"].lower():
+                out.append(p)
     return out
 
 
@@ -17113,6 +17114,8 @@ def _uninstall_product(args, prefix, out, name, entry, how, group, hint=""):
                                                                   r.get("msi_log") or r.get("log"), hint)),
             EX_FAIL, args.json)
     left = [after[p["id"]] for p in group if p["id"] in after and after[p["id"]]["path"]] if not still_listed else []
+    # One that another product's entry still claims was not this product's: it is still installed.
+    left = [p for p in left if _program_uninstall_entry(prefix, p) == (None, None)]
     dropped = _forget_programs(prefix, {p["id"] for p in gone}, remember=False)
     dropped += _forget_programs(prefix, {p["id"] for p in left})
     out["uninstall_entry_removed"] = not still_listed

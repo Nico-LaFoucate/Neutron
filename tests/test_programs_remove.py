@@ -158,6 +158,79 @@ class ProgramsRemove(unittest.TestCase):
         self.assertIsNone(e)
         self.assertEqual(how, ["FL Studio 2026", "FL Studio 2026 again"])
 
+    def vendor(self, b_values=None, a_values=None):
+        """Two products of one vendor: Foo A records the vendor's folder as its InstallLocation; Foo B, in a folder
+        below it, records none."""
+        def programs():
+            for n in "AB":
+                self.file(r"Program Files\Foo\%s\%s.exe" % (n, n.lower()))
+                self.file(r"Program Files\Foo\%s\uninstall.exe" % n)
+                self.shortcut(os.path.join(self.start, "Foo"), "Foo " + n, r"C:\Program Files\Foo\%s\%s.exe" % (n, n.lower()))
+        self.install(writes=programs)
+        self.a_section = reg_section(UNINSTALL + "FooA", a_values or {
+            "DisplayName": "Foo A", "InstallLocation": "C:\\Program Files\\Foo\\",
+            "UninstallString": r"C:\Program Files\Foo\A\uninstall.exe"})
+        self.b_section = reg_section(UNINSTALL + "FooB", b_values or {
+            "DisplayName": "Foo B", "DisplayIcon": r"C:\Program Files\Foo\B\b.exe",
+            "UninstallString": r"C:\Program Files\Foo\B\uninstall.exe"})
+        self.write_reg([self.a_section, self.b_section])
+
+    def test_the_closest_folder_wins_over_a_vendor_folder(self):
+        for b in ({"DisplayName": "Foo B", "UninstallString": r"C:\Program Files\Foo\B\uninstall.exe"}, None):
+            self.vendor(b_values=b)
+            for pid, key in (("foo-a", "FooA"), ("foo-b", "FooB")):
+                e, how = self.cli._program_uninstall_entry(self.prefix, self.prog(pid))
+                self.assertEqual((e and e["key"]), key, how)
+        rc, out, runs = self.remove("foo-b", uninstaller=lambda c: shutil.rmtree(
+            os.path.join(self.dc, "Program Files", "Foo", "B")))
+        self.assertEqual((rc, runs), (self.cli.EX_OK, [[r"C:\Program Files\Foo\B\uninstall.exe"]]), out)
+
+    def test_an_add_on_in_the_programs_folder_does_not_take_its_place(self):
+        """An add-on's uninstaller may be closer to the program's exe than the folder the program recorded. The program's
+        entry has its icon as well, so it is the program's."""
+        self.vendor(a_values={"DisplayName": "Foo", "InstallLocation": "C:\\Program Files\\Foo",
+                              "DisplayIcon": r"C:\Program Files\Foo\A\a.exe,0",
+                              "UninstallString": r"C:\Program Files\Foo\uninstall.exe"},
+                    b_values={"DisplayName": "Add-on", "UninstallString": r"C:\Program Files\Foo\A\uninstall-add-on.exe"})
+        e, how = self.cli._program_uninstall_entry(self.prefix, self.prog("foo-a"))
+        self.assertEqual((e and e["key"], how), ("FooA", "install-location"))
+
+    def test_an_icon_and_a_folder_of_two_products_are_ambiguous(self):
+        """The program's icon is in one product's entry and the only folder around it in another's: either may be
+        right (a product in its vendor's folder; an add-on that shows its host's icon), so nothing is run."""
+        self.vendor(b_values={"DisplayName": "Foo B", "DisplayIcon": r"C:\Program Files\Foo\B\b.exe,0",
+                              "UninstallString": r"C:\ProgramData\Setup Files\FooB\uninstall.exe"})
+        rc, out, runs = self.remove("foo-b")
+        self.assertEqual((rc, runs), (self.cli.EX_FAIL, []))
+        self.assertEqual(out["candidates"], ["Foo A", "Foo B"])
+
+    def test_uninstalling_one_product_keeps_its_vendors_other_programs(self):
+        self.vendor()
+
+        def uninstall_a(_c):
+            shutil.rmtree(os.path.join(self.dc, "Program Files", "Foo", "A"))
+            self.write_reg([self.b_section])
+        rc, out, _runs = self.remove("foo-a", uninstaller=uninstall_a)
+        self.assertEqual(rc, self.cli.EX_OK, out)
+        self.assertEqual((out["removed"], out["left_in_place"]), (["foo-a"], []))
+        self.assertEqual([p["id"] for p in self.cli._load_programs(self.prefix)], ["foo-b"])
+        self.assertEqual(self.cli._forgotten_programs(self.prefix), [])
+        self.assertIn("Name=Foo B", self.entry("foo-b"))
+
+    def test_a_program_another_entry_may_claim_is_not_forgotten(self):
+        """Foo B's own entry cannot be told from Foo A's while both are there. Once Foo A is gone, Foo B's is left, so it
+        is still installed."""
+        self.vendor(b_values={"DisplayName": "Foo B", "DisplayIcon": r"C:\Program Files\Foo\B\b.exe,0",
+                              "UninstallString": r"C:\ProgramData\Setup Files\FooB\uninstall.exe"})
+
+        def uninstall_a(_c):
+            shutil.rmtree(os.path.join(self.dc, "Program Files", "Foo", "A"))
+            self.write_reg([self.b_section])
+        rc, out, _runs = self.remove("foo-a", uninstaller=uninstall_a)
+        self.assertEqual((rc, out["left_in_place"]), (self.cli.EX_OK, []), out)
+        self.assertEqual([p["id"] for p in self.cli._load_programs(self.prefix)], ["foo-b"])
+        self.assertEqual(self.cli._forgotten_programs(self.prefix), [])
+
     # --- the command ---------------------------------------------------------------------------------------------
 
     def remove(self, *extra, uninstaller=None, procs=None, win_exe=""):
