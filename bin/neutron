@@ -19,6 +19,7 @@
 # stdout only. In --json mode, stdout carries exactly one JSON object.
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -8283,6 +8284,15 @@ def cmd_prefix_provision(args):
     reg_set(wine, prefix, r"HKCU\Software\Wine\Drivers", "Graphics", "REG_SZ", _gfx)
     steps.append({"step": "graphics", "ok": True, "driver": _gfx})
 
+    # What a killed `programs dotnet` left: Windows XP or 7 as the prefix's version, and no Wine Mono. Before Mud Hut's
+    # `--microsoft-only` ends, too: Adobe's installer runs next, and needs Windows 10.
+    try:
+        undone = finish_interrupted_dotnet(wine, prefix)
+        if undone:
+            steps.append({"step": "dotnet_interrupted", "ok": True, "put_back": undone})
+    except Exception as e:
+        steps.append({"step": "dotnet_interrupted", "ok": False, "error": str(e)})
+
     # Microsoft's components BEFORE our DLLs: the ucrtbase shim forwards to ucrtbase_orig.dll.
     event(args, event="progress", stage="microsoft", pct=40,
           msg="installing Microsoft's VC++ runtimes, UCRT, d3dcompiler, GDI+ and core fonts")
@@ -10540,6 +10550,14 @@ def cmd_launch(args):
     # optional positional (a .desktop file association passes a Linux %f path).
     project = args.project or getattr(args, "project_file", None)
     project = _project_arg(project)
+
+    # A `programs dotnet` that was killed left the prefix as Windows XP or 7 and without Wine Mono. Best-effort; never
+    # blocks.
+    try:
+        if finish_interrupted_dotnet(wine, prefix):
+            log("an interrupted `programs dotnet` was undone: Windows version and Wine Mono put back")
+    except Exception as e:
+        log("an interrupted `programs dotnet` could not be undone (%s)" % e)
 
     # The display fix (DS.DisableDirectXDisplay) for Premiere, After Effects and Media Encoder,
     # applied before every launch exactly as Collider does. Best-effort; never blocks.
@@ -16660,9 +16678,113 @@ def add_dotnet48_winrt(wine, prefix, args):
         shutil.rmtree(unpacked, ignore_errors=True)
 
 
+# The .NET install takes minutes, and in between the prefix has no Wine Mono and says it is Windows XP or 7. A run that is
+# cut short puts both back; one that is killed (a power cut, a closed session) cannot. So the prefix's own Windows version
+# is written to this file first ({"windows_version": "win10" or null for Wine's default}), and while the file is there
+# the next `programs dotnet`, provision or launch puts things back (finish_interrupted_dotnet). The running install holds a
+# lock on it.
+DOTNET_PENDING = "neutron-dotnet-pending.json"
+# A disk with less than this cannot take the two installers (120 MB), what they unpack and the framework itself.
+DOTNET_FREE_SPACE = 1 << 30
+
+
+def _wine_windows_version(prefix):
+    """The Windows version set for the whole prefix (HKCU\\Software\\Wine "Version"), None for Wine's default."""
+    try:
+        with open(os.path.join(prefix, "user.reg"), encoding="utf-8", errors="replace") as f:
+            inside = False
+            for line in f:
+                if line.startswith("["):
+                    inside = line.startswith("[Software\\\\Wine]")
+                elif inside and line.startswith('"Version"='):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def _set_wine_windows_version(wine, prefix, version):
+    return reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": version}}, tag="neutron-dotnet")
+
+
+def _open_dotnet_pending(prefix, create=False):
+    """(the DOTNET_PENDING file, locked, and what is in it); (None, None) when there is none or a running install has
+    it."""
+    import fcntl
+    path = os.path.join(prefix, DOTNET_PENDING)
+    try:
+        f = os.fdopen(os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), 0o644), "r+")
+    except FileNotFoundError:
+        return None, None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.exists(path) or not os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+            raise OSError("another run just finished")
+    except OSError:
+        f.close()
+        return None, None
+    try:
+        d = json.load(f)
+    except ValueError:                          # empty: just made, or cut off before anything was changed
+        d = {}
+    return f, d if isinstance(d, dict) else {}
+
+
+def _close_dotnet_pending(prefix, f, done):
+    """Let go of the file; `done`: everything it stands for is back, so it goes."""
+    if done:
+        os.remove(os.path.join(prefix, DOTNET_PENDING))
+    f.close()
+
+
+def finish_interrupted_dotnet(wine, prefix):
+    """Put back what a `programs dotnet` that was killed left behind: the prefix's Windows version, and Wine Mono unless
+    the framework got in. Returns {"windows_version", "mono"}, or None when there is nothing to do."""
+    f, d = _open_dotnet_pending(prefix)
+    if not f:
+        return None
+    done = False
+    try:
+        out = None
+        if "windows_version" in d:
+            back = _set_wine_windows_version(wine, prefix, d["windows_version"])
+            out = {"windows_version": d["windows_version"],
+                   "mono": None if dotnet48_installed(prefix) else _restore_wine_mono(wine, prefix)}
+            done = bool(back)
+        else:
+            done = True
+        return out
+    finally:
+        _close_dotnet_pending(prefix, f, done)
+
+
+@contextlib.contextmanager
+def _signals_as_exit():
+    """SIGTERM and SIGHUP (the terminal closed, the session ending) as SystemExit inside the block, once, so that what it
+    changed is put back."""
+    saved = {}
+
+    def stop(num, _frame):
+        for s in saved:
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(128 + num)
+    try:
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(s) != signal.SIG_IGN:           # nohup stays nohup
+                saved[s] = signal.signal(s, stop)
+    except ValueError:                                          # not the main thread
+        pass
+    try:
+        yield
+    finally:
+        for s, was in saved.items():
+            signal.signal(s, was)
+
+
 def install_dotnet48(wine, prefix, args):
     """Add Microsoft's .NET Framework 4.8 to a prefix (see DOTNET_DOWNLOADS). Idempotent. Returns a result dict."""
     if dotnet48_installed(prefix):
+        finish_interrupted_dotnet(wine, prefix)
         # A prefix that got .NET 4.8 before Neutron added its Windows 10 parts gets them now (re-running the command).
         winrt = add_dotnet48_winrt(wine, prefix, args)
         out = {"ok": winrt["ok"], "status": "present" if winrt["status"] == "present" else
@@ -16675,29 +16797,62 @@ def install_dotnet48(wine, prefix, args):
     why = _fetch_dotnet(args.json)
     if why:
         return {"ok": False, "status": "download-failed", "reason": why}
+    free = shutil.disk_usage(prefix).free
+    if free < DOTNET_FREE_SPACE:
+        return {"ok": False, "status": "failed", "reason": "there is not enough free disk space for .NET Framework 4.8: "
+                "it needs about %.0f GB and %.1f GB is free. Nothing was changed."
+                % (DOTNET_FREE_SPACE / (1 << 30), free / (1 << 30))}
+    pending, left = _open_dotnet_pending(prefix, create=True)
+    if not pending:
+        return {"ok": False, "status": "failed", "reason": ".NET Framework is already being added to this prefix. Wait "
+                                                           "for that to finish."}
+    done = False
+    try:
+        # What an interrupted run wrote down is the prefix's own version; the registry may still say Windows XP or 7.
+        version = left["windows_version"] if "windows_version" in left else _wine_windows_version(prefix)
+        pending.seek(0)
+        json.dump({"windows_version": version}, pending)
+        pending.truncate()
+        pending.flush()
+        os.fsync(pending.fileno())
+        with _signals_as_exit():
+            try:
+                out = _replace_mono_with_dotnet48(wine, prefix, args, version)
+            except BaseException:
+                # Ctrl+C, a closed terminal, a full disk: the prefix is not left without either .NET, or as Windows XP.
+                try:
+                    back = _set_wine_windows_version(wine, prefix, version)
+                    mono = None if dotnet48_installed(prefix, wine) else _restore_wine_mono(wine, prefix)
+                    done = back
+                    if mono:
+                        log(".NET Framework 4.8 was not added; %s" % _mono_back_text(prefix, mono))
+                except Exception as e:
+                    try:
+                        log("could not put everything back (%s); the next launch does" % e)
+                    except OSError:                             # the terminal is gone
+                        pass
+                raise
+        done = out.pop("_version_back", True)
+        return out
+    finally:
+        _close_dotnet_pending(prefix, pending, done)
+
+
+def _replace_mono_with_dotnet48(wine, prefix, args, old_version):
+    """install_dotnet48's work: Wine Mono out, Microsoft's installers in. `old_version`: the prefix's own Windows version,
+    set again at the end."""
     event(args, event="progress", stage="mono", pct=10, msg="taking Wine Mono out of the prefix")
     mono = _remove_wine_mono(wine, prefix)
     if _wine_mono_entries(wine, prefix):
         # Microsoft's installers take Mono's NDP keys for an installed .NET and exit 0 having done nothing.
         return {"ok": False, "status": "failed", "removed": mono, "restored": _restore_wine_mono(wine, prefix),
                 "reason": "Wine Mono could not be taken out of the prefix, so .NET Framework was not installed"}
-    old_version = None
-    try:
-        with open(os.path.join(prefix, "user.reg"), encoding="utf-8", errors="replace") as f:
-            inside = False
-            for line in f:
-                if line.startswith("["):
-                    inside = line.startswith("[Software\\\\Wine]")
-                elif inside and line.startswith('"Version"='):
-                    old_version = line.split("=", 1)[1].strip().strip('"')
-    except OSError:
-        pass
     codes = {}
     tmp = os.path.join(prefix, "drive_c", "windows", "temp")
     os.makedirs(tmp, exist_ok=True)
     try:
         for n, (key, url, sha, _size, iargs, winver) in enumerate(DOTNET_DOWNLOADS):
-            reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": winver}}, tag="neutron-dotnet")
+            _set_wine_windows_version(wine, prefix, winver)
             event(args, event="progress", stage=key, pct=15 + 40 * n,
                   msg="installing Microsoft .NET Framework %s" % ("4.0" if key == "dotnet40" else "4.8"))
             exe = os.path.join(tmp, os.path.basename(url))
@@ -16713,13 +16868,13 @@ def install_dotnet48(wine, prefix, args):
                 reg_import(wine, prefix, {**DOTNET_REG, "HKEY_LOCAL_MACHINE\\" + DOTNET_NDP_KEY:
                                           {"Install": 1, "Version": "4.0.30319"}}, tag="neutron-dotnet")
     finally:
-        reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine": {"Version": old_version}}, tag="neutron-dotnet")
+        back = _set_wine_windows_version(wine, prefix, old_version)
     reg_import(wine, prefix, DOTNET_REG, tag="neutron-dotnet")
     wineserver_wait(wine, prefix, timeout=60)
     regasm = [s for s in ("Framework", "Framework64")
               if os.path.isfile(os.path.join(prefix, "drive_c", "windows", "Microsoft.NET", s, "v4.0.30319", "RegAsm.exe"))]
     ok = dotnet48_installed(prefix, wine) and len(regasm) == 2      # live: system.reg lags the server
-    out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono,
+    out = {"ok": ok, "status": "installed" if ok else "failed", "exit_codes": codes, "removed": mono, "_version_back": back,
            "release": _reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release")}
     if ok:
         winrt = add_dotnet48_winrt(wine, prefix, args)
