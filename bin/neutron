@@ -1984,15 +1984,19 @@ def collider_selected_prefix():
     pre-filled with that path. Testers following our own documented command --
     `neutron launch premiere > pp.log` -- got `invalid prefix` and could produce no log at all, so
     a build-test bug went two rounds with no diagnostics (2026-08-08). Removed for good 2026-08-25."""
+    sel = _collider_selection()
+    return sel if sel and os.path.isdir(os.path.join(sel, "drive_c")) else None
+
+
+def _collider_selection():
+    """What Collider's config.json names as the selected prefix, whether or not it is there now, or None."""
     try:
         with open(os.path.join(collider_config_dir(), "config.json"),
                   encoding="utf-8") as f:
             sel = json.load(f).get("selected_prefix")
-        if sel and os.path.isdir(os.path.join(sel, "drive_c")):
-            return sel
+        return sel if isinstance(sel, str) and sel else None
     except Exception:
-        pass
-    return None
+        return None
 
 
 # Directories never worth descending into looking for a prefix: huge, or guaranteed not to hold
@@ -2272,12 +2276,16 @@ def default_prefix():
     Ambiguity is not resolved by guessing: with several candidates and no selection, return None
     so the caller can fail with the list. A wrong prefix silently provisions or tears down the
     wrong installation.
+
+    ⛔ The same for a $WINEPREFIX or a Collider selection that is not there (a typo, a drive that is not
+    mounted): None, and bad_prefix_reason(None) names it. It used to go on to the next step, so
+    `WINEPREFIX=<typo> neutron teardown` closed the apps of another prefix.
     """
+    if _named_prefix_missing():
+        return None
     env = os.environ.get("WINEPREFIX")
     if env:
-        p = os.path.abspath(os.path.expanduser(env))
-        if os.path.isdir(os.path.join(p, "drive_c")):
-            return p
+        return os.path.abspath(os.path.expanduser(env))
     sel = collider_selected_prefix()
     if sel:
         return sel
@@ -2287,12 +2295,27 @@ def default_prefix():
     return None
 
 
+def _named_prefix_missing():
+    """(what names it, the path) of the prefix default_prefix() should use but that is not one now, else None."""
+    env = os.environ.get("WINEPREFIX")
+    if env:
+        return None if os.path.isdir(os.path.join(os.path.abspath(os.path.expanduser(env)), "drive_c")) \
+            else ("$WINEPREFIX", env)
+    sel = _collider_selection()
+    if sel and not os.path.isdir(os.path.join(sel, "drive_c")):
+        return "the prefix selected in Collider", sel
+    return None
+
+
 def bad_prefix_reason(given):
     """Why we have no prefix, and what the caller can do — never a bare "invalid prefix".
 
     A tester following our own documented command hit exactly that message, with no indication
     that a prefix even had to be chosen, and produced no diagnostics for two rounds. If we cannot
     resolve one, the error must carry the candidates. `given`: what the caller named, None when they named none."""
+    named = _named_prefix_missing() if given is None else None
+    if named:
+        given = named[1]
     if given is not None:
         if not given:
             why = "the prefix given is empty (an unset variable in the command?)"
@@ -2301,6 +2324,12 @@ def bad_prefix_reason(given):
             shown = given if p == given.rstrip("/") else "%s (%s)" % (given, p)
             why = ("%s is not a wine prefix: it has no drive_c" % shown if os.path.isdir(p) else
                    "%s is not a folder" % shown if os.path.lexists(p) else "there is no folder %s" % shown)
+        if named:
+            return {"reason": "%s cannot be used: %s. Nothing was started or changed." % (named[0], why),
+                    "hint": "if it is on another drive, connect the drive; else name the prefix you mean in the "
+                            "command, or %s. `neutron prefix list` shows yours"
+                            % ("unset WINEPREFIX" if named[0] == "$WINEPREFIX" else "select another one in Collider"),
+                    "candidates": discover_prefixes()[:10]}
         return {"reason": "invalid prefix: %s. Nothing was started or changed." % why,
                 "hint": "a prefix is the folder that holds drive_c; `neutron prefix list` shows yours"}
     found = discover_prefixes()
@@ -2339,7 +2368,7 @@ def _command_prefix(args, key="ok"):
     prefix = resolve_prefix(args.prefix)
     if prefix:
         return prefix
-    if args.prefix is not None:
+    if args.prefix is not None or _named_prefix_missing():
         die({key: False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
     die({key: False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
         EX_BADPREFIX, args.json)
@@ -8160,6 +8189,15 @@ def cmd_prefix_provision(args):
     prefix = resolve_prefix(args.path)
     if not prefix:
         die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
+    # ⛔ Provisioning makes a prefix Neutron's: `update` moves it from then on and `uninstall --delete-prefixes` deletes
+    # it. So a prefix nobody named, only found on the disk (~/.wine, a Lutris game), is never taken unasked.
+    if args.path is None and not os.environ.get("WINEPREFIX") and not collider_selected_prefix() \
+            and os.path.realpath(prefix) not in neutron_prefixes():
+        die({"ok": False, "reason": "%s is not one of Neutron's prefixes, so it is not changed without being named. "
+                                    "Nothing was started or changed." % prefix,
+             "hint": "to make it one of Neutron's, run `neutron prefix provision %s`: Neutron then sets it up and "
+                     "updates it with its own Wine" % _sh(prefix),
+             "candidates": [prefix]}, EX_BADPREFIX, args.json)
 
     wine, is_neutron = resolve_wine()
     if not wine:
@@ -10348,6 +10386,10 @@ def cmd_launch(args):
             EX_FAIL, args.json)
 
     if not prefix:
+        _named = _named_prefix_missing()
+        if _named:
+            die({"launched": False, "app": args.app, "tried": [_named[1]], **bad_prefix_reason(None)},
+                EX_BADPREFIX, args.json)
         _tried = [t for t in (collider_selected_prefix(),) if t]
         die({"launched": False, "tried": _tried,
              "reason": "no usable prefix (no drive_c). Tried: "

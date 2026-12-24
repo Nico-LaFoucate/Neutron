@@ -209,6 +209,77 @@ class GivenPrefix(unittest.TestCase):
         self.assertIn("refusing to guess", out["reason"])
         self.assertTrue(out["apps"])
 
+    # --- N11: a prefix named by $WINEPREFIX or selected in Collider is used or refused too --------------------------
+    NO_PREFIX_GIVEN = (["teardown"], ["prefix", "provision"], ["launch", "premiere"], ["programs", "list"],
+                       ["plugins", "list"], ["fonts", "repair"], ["prefix", "info"])
+
+    def refused(self, names):
+        for argv in self.NO_PREFIX_GIVEN:
+            with self.subTest(argv=argv):
+                self.started.clear()
+                rc, out = self.run_cli(argv)
+                self.assertEqual((rc, out["ok"]), (2, False), out)
+                for n in names:
+                    self.assertIn(n, out["reason"])
+                self.assertEqual(self.started, [])
+
+    def test_a_wineprefix_that_is_not_a_prefix_is_refused(self):
+        for what in ("missing", "folder", "file", "tilde"):
+            given = self.bad()[what]
+            self.env["WINEPREFIX"] = given
+            with self.subTest(given=what):
+                self.refused(["WINEPREFIX", given])
+        rc, out = self.run_cli(["apps"])                     # keeps its list, and says why nothing is installed
+        self.assertEqual((rc, out["prefix"]), (0, None))
+        self.assertIn("WINEPREFIX", out["reason"])
+        self.env["WINEPREFIX"] = self.other                  # one that is there is used, before Collider's
+        self.assertEqual(self.run_cli(["programs", "list"])[1]["prefix"], self.other)
+        self.env["WINEPREFIX"] = ""                          # empty is unset, as for Wine
+        self.assertEqual(self.run_cli(["programs", "list"])[1]["prefix"], self.selected)
+
+    def test_a_selected_prefix_that_is_gone_is_not_replaced_by_the_only_other_one(self):
+        shutil.move(self.selected, os.path.join(self.home, "Pictures of cats", "a", "b"))     # its drive is unplugged
+        self.assertEqual(self.cli.discover_prefixes(), [self.other])
+        self.refused(["Collider", self.selected])
+        self.env["WINEPREFIX"] = self.other                  # named: used, whatever Collider has selected
+        self.assertEqual(self.run_cli(["programs", "list"])[1]["prefix"], self.other)
+
+    # --- N12: provision never adopts a prefix it only found ---------------------------------------------------------
+    def only(self, *parts):
+        """A home whose one prefix is at `parts`, with nothing selected and nothing recorded."""
+        shutil.rmtree(os.path.join(self.home, "Neutron-Prefixes"))
+        os.remove(os.path.join(self.home, ".config", "collider", "config.json"))
+        os.remove(self.cli.NEUTRON_PREFIXES_JSON)
+        p = os.path.join(self.home, *parts)
+        os.makedirs(os.path.join(p, "drive_c"))
+        return p
+
+    def test_provision_does_not_adopt_a_foreign_prefix(self):
+        for parts in ((".wine",), ("Games", "some-game")):
+            with self.subTest(prefix=parts):
+                self.setUp()
+                p = self.only(*parts)
+                rc, out = self.run_cli(["prefix", "provision"])
+                self.assertEqual((rc, out["ok"], out["candidates"]), (2, False, [p]), out)
+                self.assertIn(p, out["hint"])
+                self.assertEqual(self.started, [])
+                self.assertFalse(os.path.exists(self.cli.NEUTRON_PREFIXES_JSON))
+
+    def test_provision_still_takes_a_prefix_that_is_neutrons_or_was_named(self):
+        p = self.only(".wine")
+        for how in ("path", "WINEPREFIX", "recorded"):
+            with self.subTest(how=how):
+                self.started.clear()
+                if how == "WINEPREFIX":
+                    self.env["WINEPREFIX"] = p
+                else:
+                    self.env.pop("WINEPREFIX", None)
+                if how == "recorded":
+                    self.assertEqual(self.cli.neutron_prefixes(), [p])      # the runs above recorded it
+                rc, out = self.run_cli(["prefix", "provision"] + ([p] if how == "path" else []))
+                self.assertNotEqual(rc, 2, out)
+                self.assertTrue(self.started, "provision did not start")
+
 
 if __name__ == "__main__":
     unittest.main()
