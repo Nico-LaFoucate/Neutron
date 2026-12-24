@@ -10747,7 +10747,9 @@ def cmd_launch(args):
     cmd, console = _launch_command(wine, prefix, exe, (program["args"] if program else []) + ([project] if project else []),
                                    cwd, env, console=stream)
 
-    log(f"launching: {profile['name']} -> {wine} {exe} {project or ''}")
+    # A link from the browser by its scheme only: a sign-in's reply carries a one-time code, and this goes to the journal.
+    _link = _url_scheme(project)
+    log(f"launching: {profile['name']} -> {wine} {exe} {_link + ': link' if _link else project or ''}")
     if console:
         log("a console program: it opens in a console window of its own, as from the Windows Start menu "
             "(NEUTRON_CUI_CONSOLE=0: no window)")
@@ -17386,14 +17388,36 @@ def _report_identity():
             [n for n in names if len(n) >= 3], os.uname().nodename)
 
 
-_SECRET_KEYS = (r"access_token|refresh_token|id_token|device_token|client_secret|authorization"
-                r"|password|passwd|api[_-]?key|session[_-]?id")
+# How sign-in secrets look in a log. Between a key and its value: a quote after the key and spaces; the quotes can be
+# single, or escaped (JSON logged inside a string). [ \t], never \s: a rule stays on its line.
+_SECRET_SEP = r"""\\*["']?[ \t]*[:=][ \t]*"""
+_SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
+    # The query and fragment of any link, a program's own scheme too (cavalry://auth/callback?code=...). First, while no
+    # placeholder is in the way.
+    (r"""(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:(?:\\*/){2}[^\s"'<>?#]*[?#])[^\s"'<>]+""", r"\1<query removed>"),
+    (r"""([?&#](?:code|state)=)[^\s"'<>&]+""", r"\1<redacted>"),
+    (r"\beyJ[\w-]{8,}(?:\.[\w-]*)*", "<token>"),                      # a JWT, also one that was cut short
+    (r"""\bBearer\s+[^\s"'\\<>,;]+""", "Bearer <token>"),
+    # Headers whose whole value is the secret: to the end of the line.
+    (r"""(authorization%s)(?![ \t]*\\*["']?Bearer <token>)[^\n]+""" % _SECRET_SEP, r"\1<redacted>"),
+    (r"(cookies?2?%s)[^\n]+" % _SECRET_SEP, r"\1<redacted>"),
+    # Any ...token but .NET's PublicKeyToken, which names an assembly. A quoted value goes up to its closing quote.
+    (r"""(?P<k>(?:(?<![\w-])(?!public_?key_?token)[\w-]*token|client[_-]?secret|password|passwd|api[_-]?key"""
+     r"""|session[_-]?id)%s)"""
+     r"""(?:(?P<e>\\*)(?P<q>["'])(?:(?!(?P=e)(?P=q))(?:\\[^\n]|[^\\\n]))+|(?:\\(?!["'])|[^\s"',&;\\])+)""" % _SECRET_SEP,
+     r"\g<k>\g<e>\g<q><redacted>"),
+    # A sign-in code is long and mixes letters and digits; an exit or error code (0xc0000005, ENOENT) stays readable.
+    (r"""((?<![a-z0-9])(?:auth(?:orization)?[_-]?)?code%s\\*["']?)(?=[^\s"']*[a-z])(?=[^\s"']*[0-9])[\w.~+/=%%-]{20,}"""
+     % _SECRET_SEP, r"\1<redacted>"),
+)]
 
 
 def redact(text, ident=None):
     """`text` with the user's home folder as ~, and their user name, full name, computer name, email
     addresses, sign-in tokens and URL queries replaced by placeholders."""
     homes, user, names, host = ident or _report_identity()
+    for rx, to in _SECRET_RULES:
+        text = rx.sub(to, text)
     for h in homes:
         text = text.replace(h, "~")
     if user:
@@ -17405,10 +17429,6 @@ def redact(text, ident=None):
     if len(host) >= 3:
         text = re.sub(r"\b%s\b" % re.escape(host), "<computer>", text, flags=re.I)
     text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<email>", text)
-    text = re.sub(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*", "<token>", text)
-    text = re.sub(r"(?i)\bBearer\s+[\w.~+/=-]+", "Bearer <token>", text)
-    text = re.sub(r"(?i)(\"?(?:%s)\"?\s*[:=]\s*\"?)[^\"\s,&;]+" % _SECRET_KEYS, r"\1<redacted>", text)
-    text = re.sub(r"(https?://[^\s\"'<>?#]+)\?[^\s\"'<>]+", r"\1?<query removed>", text)
     text = re.sub(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", "<mac>", text)
     return text
 
@@ -17701,8 +17721,9 @@ def _log_header(path, max_lines=20, width=2000):
     return []
 
 
-def _tail_lines(path, n, width=500):
-    """The last `n` lines of a file without reading all of it (single logs reach 137 MB)."""
+def _tail_lines(path, n, width=500, clean=None):
+    """The last `n` lines of a file without reading all of it (single logs reach 137 MB). `clean` (redact) sees more of a
+    long line than the `width` that is kept: a token or name cut in two is no longer recognized."""
     with open(path, "rb") as f:
         f.seek(0, 2)
         size = f.tell()
@@ -17713,6 +17734,8 @@ def _tail_lines(path, n, width=500):
             f.seek(size)
             data = f.read(step) + data
     lines = data.decode("utf-8", "replace").splitlines()[-n:]
+    if clean:
+        lines = [clean(l[:4 * width]) if len(l) > width else l for l in lines]
     return [l if len(l) <= width else l[:width] + " …" for l in lines]
 
 
@@ -17757,7 +17780,7 @@ def cmd_report(args):
                                                   _latest_launch(args.app, args.prefix and prefixes[0]))
     if log and os.path.isfile(log):
         try:
-            tail = _tail_lines(log, args.lines)
+            tail = _tail_lines(log, args.lines, clean=lambda l: redact(l, ident))
             # The header says which runtime, GPUs and settings the session ran with; a short log's tail has it already.
             header = [] if LOG_HEADER_END in tail else _log_header(log)
             mtime = os.path.getmtime(log)
