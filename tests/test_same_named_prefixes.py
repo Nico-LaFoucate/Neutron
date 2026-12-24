@@ -121,6 +121,34 @@ class SameNamedPrefixes(unittest.TestCase):
             self.provision(p)
         self.assertEqual((len(self.entries(a)), len(self.entries(b))), (4, 3), self.entries())
 
+    def test_a_program_whose_entry_gets_a_new_name_keeps_its_links_and_its_runtime(self):
+        """The default of a scheme named the entry that goes; it is the new entry's from then on, not nobody's. And an
+        entry re-made on its own (the scheme watch) keeps the runtime the old one pinned."""
+        a, b = self.prefix("Neutron-Prefixes", "Adobe"), self.prefix("ssd", "Adobe")
+        with mock.patch.object(self.cli, "_prefix_slug", self.cli._prefix_name_slug):
+            self.provision(self.prefix("Neutron-Prefixes", "Adobe"))
+        with open(os.path.join(b, "user.reg"), "a") as f:
+            f.write('[Software\\\\Classes\\\\foolink] 1\n"URL Protocol"=""\n\n'
+                    '[Software\\\\Classes\\\\foolink\\\\shell\\\\open\\\\command] 1\n@="C:\\\\Foo\\\\foo.exe %1"\n\n')
+        self.assertEqual(self.cli._program_entry_pin(b, "foo"), None)       # `a`'s entry is not b's
+        entry = os.path.join(self.cli.APPS_DIR, "neutron-program-foo-adobe.desktop")
+        with open(entry) as f:
+            text = f.read().replace(a, b).replace("11.10-256", "11.10-200")
+        with open(entry, "w") as f:
+            f.write(text)
+        mimeapps = os.path.join(self.cli.CONFIG_HOME, "mimeapps.list")
+        os.makedirs(os.path.dirname(mimeapps), exist_ok=True)
+        with open(mimeapps, "w") as f:
+            f.write("[Default Applications]\nx-scheme-handler/foolink=neutron-program-foo-adobe.desktop\n")
+        self.assertEqual(self.cli._program_entry_pin(b, "foo"), "11.10-200")
+        self.provision(b)
+        new = "neutron-program-foo-%s.desktop" % self.cli._prefix_slug(b)
+        self.assertNotEqual(new, os.path.basename(entry))
+        self.assertIn(new, self.entries(b))
+        self.assertFalse(os.path.exists(entry))
+        with open(mimeapps) as f:
+            self.assertIn("x-scheme-handler/foolink=%s\n" % new, f.read())
+
     def test_a_prefix_moved_elsewhere_keeps_its_entries(self):
         a = self.prefix("Neutron-Prefixes", "Adobe")
         self.provision(a)

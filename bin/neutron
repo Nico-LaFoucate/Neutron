@@ -16069,7 +16069,7 @@ def register_prefix_link_entry(prefix, pinned_version, classes=None, taken=None)
             "NoDisplay=true\n"
             "MimeType=%s\n"
             "StartupNotify=false\n"
-            % (os.path.basename(os.path.normpath(prefix)),
+            % (_prefix_label(prefix),
                desktop_exec_arg("PATH=" + menu_path("%s/.local/bin" % HOME)),
                desktop_exec_arg("NEUTRON_WINE_VERSION=%s" % (pinned_version or _menu_runtime_version())),
                desktop_exec_arg(prefix), COLLIDER_ICON, "".join(m + ";" for m in mimes)))
@@ -16175,11 +16175,6 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                             "mime": mimes})
         except OSError as e:
             log("desktop entry: %s failed: %s" % (prog["name"], e))
-    # The default handler of each URL scheme, where no live entry is the default already (a user's own choice, or the
-    # same program in another prefix, stays). The rule of the apps' file types: repair_mime_defaults.
-    if any(w["mime"] for w in written):
-        repair_mime_defaults(APPS_DIR, [{"app": "program-" + w["program"], "file": w["file"], "mime": w["mime"]}
-                                        for w in written if w["mime"]])
     # Entries for this prefix's programs that are no longer recorded (uninstalled) are ours to remove.
     want = os.path.realpath(prefix)
     live = {w["file"] for w in written}
@@ -16195,6 +16190,13 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
             log("desktop entry: removing %s failed: %s" % (entry, e))
     if gone_entries:
         _drop_mime_defaults(gone_entries)
+    # The default handler of each URL scheme, where no live entry is the default already (a user's own choice, or the
+    # same program in another prefix, stays). The rule of the apps' file types: repair_mime_defaults.
+    # After the entries that go: a scheme whose default was one of them (a program under its old entry name) gets the
+    # new entry.
+    if any(w["mime"] for w in written):
+        repair_mime_defaults(APPS_DIR, [{"app": "program-" + w["program"], "file": w["file"], "mime": w["mime"]}
+                                        for w in written if w["mime"]])
     if len(keep) != len(recorded):
         _save_programs(prefix, keep)
     # Every other scheme registered in the prefix: its link entry (_LINK_ENTRY).
@@ -16299,8 +16301,14 @@ def _program_entry_schemes(prefix, prog_id):
 
 def _program_entry_pin(prefix, prog_id):
     """The runtime a program's menu entry pins (NEUTRON_WINE_VERSION in its Exec line), or None."""
+    path = _program_entry_path(prefix, prog_id)
+    if not os.path.isfile(path):
+        # Its entry from before the prefix's id got the hash (_prefix_slug), if it is this prefix's.
+        old = os.path.join(APPS_DIR, "neutron-program-%s-%s.desktop" % (prog_id, _prefix_name_slug(prefix)))
+        if os.path.realpath(prefix) in (os.path.realpath(p) for p in _exec_prefixes(old)):
+            path = old
     try:
-        with open(_program_entry_path(prefix, prog_id)) as f:
+        with open(path) as f:
             m = re.search(r"NEUTRON_WINE_VERSION=([^\s'\"]+)", f.read())
     except OSError:
         return None
