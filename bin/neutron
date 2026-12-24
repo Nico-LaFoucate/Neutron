@@ -16286,6 +16286,14 @@ def _start_program_scheme_watch(prefix, prog_id, pid):
         null = os.open(os.devnull, os.O_RDWR)
         for i in (0, 1, 2):
             os.dup2(null, i)
+        # Nothing else the launch had open. `launch --console` holds the reading end of the program's output pipe: kept
+        # here, it stays open with nobody reading after Ctrl+C, and the program hangs at its next write into a full pipe.
+        for n in [int(n) for n in os.listdir("/proc/self/fd")]:
+            if n > 2 and n != fd:
+                try:
+                    os.close(n)
+                except OSError:                             # the listing's own, closed by now
+                    pass
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         watch_program_schemes(prefix, prog_id, pid)
     except BaseException:
