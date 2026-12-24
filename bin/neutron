@@ -16504,14 +16504,37 @@ def _remove_wine_mono(wine, prefix):
 
 def _restore_wine_mono(wine, prefix):
     """Undo _remove_wine_mono after a .NET install that did not finish: Wine's own mscoree back where Microsoft's is
-    missing, then Wine Mono, as provision installs it."""
+    missing, the registry values that ask for Microsoft's out again (`mscoree=native` keeps Wine's, and with it Wine
+    Mono, from loading), then Wine Mono, as provision installs it. Returns install_mono_gecko's answer for Mono."""
     rt = os.path.dirname(os.path.dirname(os.path.realpath(wine)))
+    wines = False
     for scope, pedir in (("system32", "x86_64-windows"), ("syswow64", "i386-windows")):
         dst = os.path.join(prefix, "drive_c", "windows", scope, "mscoree.dll")
         src = os.path.join(rt, "lib", "wine", pedir, "mscoree.dll")
         if not os.path.isfile(dst) and os.path.isfile(src):
             shutil.copyfile(src, dst)
-    return install_mono_gecko(wine, prefix).get("mono")
+        wines = wines or _is_wine_builtin(dst)
+    if wines:
+        reg_import(wine, prefix, {key: dict.fromkeys(values) for key, values in DOTNET_REG.items()}, tag="neutron-dotnet")
+    mono = install_mono_gecko(wine, prefix).get("mono")
+    if wines and not _mono_is_back(mono):
+        # Mono's own installer writes these; without it they claim a .NET Framework that is not there.
+        reg_import(wine, prefix, {"HKEY_LOCAL_MACHINE\\" + DOTNET_NDP_KEY: {"Install": None, "Version": None}},
+                   tag="neutron-dotnet")
+    return mono
+
+
+def _mono_back_text(prefix, mono):
+    """What to tell the user about Wine Mono after a .NET install that did not finish."""
+    if _mono_is_back(mono):
+        return "Wine Mono is back in the prefix"
+    return ("Wine Mono could not be put back, so .NET programs do not run in this prefix. `neutron prefix provision %s` "
+            "puts it back." % _sh(prefix))
+
+
+def _mono_is_back(mono):
+    """Whether _restore_wine_mono's answer says Wine Mono is in the prefix again."""
+    return (mono or {}).get("status") in ("installed", "present")
 
 
 def _cab_read_stored(path, members):
@@ -16708,8 +16731,8 @@ def install_dotnet48(wine, prefix, args):
         return out
     if not ok:
         out["restored"] = _restore_wine_mono(wine, prefix)
-        out["reason"] = ("Microsoft's .NET Framework installer did not finish (exit codes %s); Wine Mono is back in the "
-                         "prefix" % ", ".join("%s %s" % kv for kv in codes.items()))
+        out["reason"] = "Microsoft's .NET Framework installer did not finish (exit codes %s); %s" % (
+            ", ".join("%s %s" % kv for kv in codes.items()), _mono_back_text(prefix, out["restored"]))
     return out
 
 

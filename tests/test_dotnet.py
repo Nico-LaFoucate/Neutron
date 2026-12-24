@@ -130,8 +130,11 @@ class DotnetTest(unittest.TestCase):
 
     # --- the install ------------------------------------------------------------------------------------------
 
-    def run_dotnet(self, running=(), finish=True, mono_left=()):
+    def run_dotnet(self, running=(), finish=True, mono_left=(), restore=None, wine_run=None):
+        """`neutron --json programs dotnet` with Wine replaced. `restore`: stands in for _restore_wine_mono (default: Mono
+        is back); `wine_run`: called with each installer's name first. An exception that leaves the CLI is raised."""
         regs, runs, restored = [], [], []
+        self.regs, before_run = regs, wine_run
         self.restored = restored
 
         def reg_import(wine, prefix, sections, tag="neutron"):
@@ -140,6 +143,8 @@ class DotnetTest(unittest.TestCase):
 
         def wine_run(wine, prefix, argv, timeout=120, overrides=None):
             runs.append((os.path.basename(argv[0]), tuple(argv[1:]), overrides))
+            if before_run:
+                before_run(os.path.basename(argv[0]))
             if finish and os.path.basename(argv[0]).startswith("ndp48"):
                 self.reg(528049)
                 self.mscoree(wine=False)
@@ -156,7 +161,8 @@ class DotnetTest(unittest.TestCase):
              mock.patch.object(self.cli, "_ms_cached", side_effect=lambda sha: self.file("cache/" + sha, b"MZ")), \
              mock.patch.object(self.cli, "_remove_wine_mono", return_value=["Wine Mono Windows Support"]), \
              mock.patch.object(self.cli, "_wine_mono_entries", return_value=list(mono_left)), \
-             mock.patch.object(self.cli, "_restore_wine_mono", side_effect=lambda w, p: restored.append(p) or {"status": "installed"}), \
+             mock.patch.object(self.cli, "_restore_wine_mono", side_effect=lambda w, p: restored.append(p) or (
+                 restore(w, p) if restore else {"status": "installed"})), \
              mock.patch.object(self.cli, "_wine_run", side_effect=wine_run), \
              mock.patch.object(self.cli, "reg_import", side_effect=reg_import), \
              mock.patch.object(self.cli, "wineserver_wait"), \
@@ -193,6 +199,47 @@ class DotnetTest(unittest.TestCase):
         self.assertEqual((rc, result["ok"], result["status"]), (self.cli.EX_FAIL, False, "failed"))
         self.assertIn("Wine Mono is back", result["reason"])
         self.assertEqual(self.restored, [self.prefix])
+
+    OVERRIDES = r"HKEY_CURRENT_USER\Software\Wine\DllOverrides"
+
+    def restore_with(self, status):
+        """The real _restore_wine_mono with Mono's installer answering `status`; the registry as it is when it runs."""
+        real = self.cli._restore_wine_mono
+
+        def mono(_wine, _prefix):
+            self.at_mono = [s[self.OVERRIDES] for s in self.regs if self.OVERRIDES in s][-1]
+            return {"mono": {"status": status}}
+
+        def restore(wine, prefix):
+            with mock.patch.object(self.cli, "install_mono_gecko", side_effect=mono):
+                return real(wine, prefix)
+        return restore
+
+    def test_a_failed_install_takes_out_what_asked_for_microsofts_mscoree(self):
+        """`mscoree=native` with Wine's own mscoree in place keeps Wine Mono from loading (N31)."""
+        rc, result, regs, _runs = self.run_dotnet(finish=False, restore=self.restore_with("installed"))
+        self.assertEqual((rc, result["ok"]), (self.cli.EX_FAIL, False))
+        self.assertEqual(self.at_mono, {"mscoree": None})                  # before Mono's installer runs
+        self.assertEqual([s[self.OVERRIDES] for s in regs if self.OVERRIDES in s][-1], {"mscoree": None})
+        for key in (r"HKEY_LOCAL_MACHINE\Software\Microsoft\.NETFramework",
+                    r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\.NETFramework"):
+            self.assertEqual([s[key] for s in regs if key in s][-1], {"OnlyUseLatestCLR": None})
+        self.assertIn("Wine Mono is back", result["reason"])
+
+    def test_microsofts_mscoree_from_the_4_0_step_keeps_its_override(self):
+        rc, _result, regs, _runs = self.run_dotnet(finish=False, restore=self.restore_with("installed"),
+                                                   wine_run=lambda _name: self.mscoree(wine=False))
+        self.assertEqual(rc, self.cli.EX_FAIL)
+        self.assertEqual([s[self.OVERRIDES] for s in regs if self.OVERRIDES in s][-1], {"mscoree": "native"})
+
+    def test_mono_is_not_called_back_when_it_is_not(self):
+        for status in ("error", "no-source", "ran"):
+            _rc, result, regs, _runs = self.run_dotnet(finish=False, restore=self.restore_with(status))
+            self.assertNotIn("Mono is back", result["reason"])
+            self.assertIn("neutron prefix provision", result["reason"])
+            # nothing claims a .NET Framework that is not there
+            ndp = "HKEY_LOCAL_MACHINE\\" + self.cli.DOTNET_NDP_KEY
+            self.assertEqual([s[ndp] for s in regs if ndp in s][-1], {"Install": None, "Version": None})
 
     def test_mono_still_listed_stops_before_microsofts_installers(self):
         # They take Mono's NDP keys for an installed .NET and exit 0 having done nothing (lab, 11-03).
