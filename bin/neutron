@@ -6139,6 +6139,16 @@ def _proc_win_exe(pid):
     return first
 
 
+def _c_path(path):
+    """`path` below the C: drive, lower case with forward slashes, whether it is written as Windows does (C:\\...) or as
+    the Linux file under drive_c (`wine <file>` keeps the path it was given). Anything elsewhere comes back whole."""
+    low = path.replace("\\", "/").lower()
+    if "/drive_c/" in low:
+        return low.rsplit("/drive_c/", 1)[1]
+    low = low[len("//?/"):] if low.startswith("//?/") else low
+    return low[len("c:/"):] if low.startswith("c:/") else low
+
+
 def _proc_mapped_image(pid, name):
     """The Windows path (C:/..., forward slashes) of the drive_c file named `name` (".exe" implied) that process `pid`
     maps, else None. Wine maps a program's own exe image from its file."""
@@ -11920,8 +11930,8 @@ def _remove_gone_app_entries(prefix, apps_dir, icon_dir, written):
     return out
 
 
-def _app_running_pid(exe, prefix=None):
-    """PID of a live process running `exe` IN THIS PREFIX, or None.
+def _app_running_pid(exe, prefix):
+    """PID of a live process running `exe` (its Linux path under drive_c) IN THIS PREFIX, or None.
 
     🚨 2026-09-18: `prefix` used to not exist and the docstring lied. The scan matched the exe
     path only, so with the same app installed in two prefixes it returned the OTHER prefix's pid.
@@ -11932,49 +11942,24 @@ def _app_running_pid(exe, prefix=None):
     wrong process. Windows does not group two installs by filename either; two exes at two paths
     are two programs.
 
-    Pass the prefix and a candidate must ALSO carry `WINEPREFIX=<prefix>` in its environ, compared
-    against whole NUL-separated entries -- a substring test makes ~/mudhut-accc match
-    ~/mudhut-accc2. Omitting `prefix` keeps the old, prefix-blind behaviour for any caller that
-    genuinely wants it.
-
-    ⛔ Matches on /proc/<pid>/exe and the FULL windows path in the cmdline — never a loose
-    substring of the app NAME. A cmdline match on something like "premiere" also matches the
-    grep, the launcher, and this very process; that trap has cost real time before. Skips our
-    own pid.
-    """
-    if not exe:
+    ⛔ 2026-12-23: the same inside one prefix. Only the file name was compared, so Lightroom Classic
+    (`Adobe Lightroom Classic\\Lightroom.exe`) showed as Lightroom (`Adobe Lightroom CC\\lightroom.exe`) too,
+    and an open Photoshop 2025 as the installed 2026: Force quit on one card closed the other app. The
+    whole path below C: is compared now, of the program itself and never of its arguments (a crash
+    reporter is given the app's path)."""
+    if not exe or not prefix:
         return None
-    want = os.path.basename(exe).lower()
-    me = os.getpid()
-    want_env = ("WINEPREFIX=" + prefix.rstrip("/")) if prefix else None
-    try:
-        pids = [d for d in os.listdir("/proc") if d.isdigit()]
-    except OSError:
-        return None
-    for d in pids:
-        pid = int(d)
-        if pid == me:
+    want = _c_path(exe)
+    for pid, comm, is_app in _prefix_procs(prefix):
+        if not is_app:
             continue
-        parts = _proc_read(pid, "cmdline").split(b"\0")      # a zombie leader's through a live thread
-        # argv[0] is the wine loader; the windows exe path is a later argument. Require the
-        # BASENAME to match a full path component, not appear anywhere in the string.
-        for a in parts:
-            try:
-                t = a.decode("utf-8", "replace").lower()
-            except Exception:
-                continue
-            if t.endswith(want) and ("\\" in t or "/" in t):
-                if want_env is not None and not _proc_has_env(pid, want_env):
-                    break          # right exe, wrong prefix -- not ours
-                return pid
+        if _c_path(_proc_win_exe(pid)) == want:
+            return pid
+        # Just started: Wine's loader has not put the program's path in the place of its own yet.
+        argv = _proc_read(pid, "cmdline").decode("utf-8", "replace").split("\0")
+        if _WINE_LOADER_RE.fullmatch(os.path.basename(argv[0])) and len(argv) > 1 and _c_path(argv[1]) == want:
+            return pid
     return None
-
-
-def _proc_has_env(pid, want_env):
-    """True if /proc/<pid>/environ contains exactly `want_env` as one NUL-separated entry (a zombie leader's through
-    a live thread, _proc_read)."""
-    w = want_env.encode("utf-8", "replace")
-    return any(e == w for e in _proc_read(pid, "environ").split(b"\0"))
 
 
 def cmd_apps(args):
@@ -11997,6 +11982,7 @@ def cmd_apps(args):
     for app_id, p in APP_PROFILES.items():
         exe = _resolve_app_exe(prefix, p["exe"]) if prefix else ""
         installed = bool(exe) and os.path.isfile(exe)
+        pid = _app_running_pid(exe, prefix) if installed else None
         apps.append({
             "id": app_id,
             "name": p["name"],
@@ -12008,8 +11994,8 @@ def cmd_apps(args):
             # Collider adopts these so an app launched from the APPLICATION MENU still shows as
             # Running in the GUI and can be force-quit there. Without it a menu launch is
             # invisible to Collider and clicking Launch would start a SECOND copy.
-            "running": bool(_app_running_pid(exe, prefix)) if installed else False,
-            "pid": _app_running_pid(exe, prefix) if installed else None,
+            "running": bool(pid),
+            "pid": pid,
             "icon": _app_icon(exe) if installed else None,   # real logo (lowest-ID group); None -> monogram
         })
     # Installed first, then alphabetical — a stable order for the widget grid.

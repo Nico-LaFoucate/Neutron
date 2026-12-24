@@ -6,6 +6,8 @@
     `prefix remove` moved such a prefix under a running app.
   * Only Wine's processes: a browser, viewer or editor an app opened inherits the app's WINEPREFIX, and the full
     teardown killed it.
+  * `apps` tells two apps with one file name apart: Lightroom and Lightroom Classic are both Lightroom.exe, and so are
+    two years of Photoshop. Collider's Force quit on one card closed the other app.
 
 Nothing here starts wine: the "processes" are `sleep` children with a chosen WINEPREFIX and argv[0], as in
 test_identity.py.
@@ -139,6 +141,65 @@ class NativePrograms(Case):
         self.assertEqual(out["killed"], 1)
         self.assertEqual(helper.wait(timeout=5), -9)
         self.assertIsNone(browser.poll(), "teardown killed a Linux program that only inherited WINEPREFIX")
+
+
+CLASSIC = ADOBE + "Adobe Lightroom Classic\\Lightroom.exe"
+LIGHTROOM = ADOBE + "Adobe Lightroom CC\\lightroom.exe"
+
+
+class AppsRunning(Case):
+    """`neutron apps` (what Collider's cards show and act on) names the process of exactly that installed copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.prefix = os.path.join(self.tmp, "pfx")
+
+    def running(self, prefix=None):
+        _rc, out = _json(N.cmd_apps, prefix=prefix or self.prefix)
+        return {a["id"]: a["pid"] for a in out["apps"] if a["running"] or a["pid"]}
+
+    def test_lightroom_and_lightroom_classic(self):
+        _install(self.prefix, CLASSIC)
+        _install(self.prefix, LIGHTROOM)
+        classic = _spawn(self, self.prefix, CLASSIC)
+        self.assertEqual(self.running(), {"lightroom": classic})
+        lightroom = _spawn(self, self.prefix, LIGHTROOM)
+        self.assertEqual(self.running(), {"lightroom": classic, "lightroomcc": lightroom})
+
+    def test_the_other_lightroom_alone(self):
+        _install(self.prefix, CLASSIC)
+        _install(self.prefix, LIGHTROOM)
+        lightroom = _spawn(self, self.prefix, LIGHTROOM)
+        self.assertEqual(self.running(), {"lightroomcc": lightroom})
+
+    def test_an_older_year_is_not_the_newest_one(self):
+        old = PHOTOSHOP.replace("2026", "2025")
+        _install(self.prefix, PHOTOSHOP)
+        _install(self.prefix, old)
+        _spawn(self, self.prefix, old)
+        self.assertEqual(self.running(), {})
+        new = _spawn(self, self.prefix, PHOTOSHOP)
+        self.assertEqual(self.running(), {"photoshop": new})
+
+    def test_however_the_program_was_named(self):
+        linux_path = _install(self.prefix, PHOTOSHOP)
+        for argv0 in (linux_path, PHOTOSHOP.upper(), PHOTOSHOP.replace("\\", "/"), "\\\\?\\" + PHOTOSHOP):
+            with self.subTest(argv0):
+                p = subprocess.Popen([argv0, "60"], executable="/usr/bin/sleep",
+                                     env=dict(os.environ, WINEPREFIX=self.prefix))
+                try:
+                    self.assertEqual(self.running(), {"photoshop": p.pid})
+                finally:
+                    p.kill()
+                    p.wait()
+
+    def test_a_helper_given_the_apps_path_is_not_the_app(self):
+        _install(self.prefix, PHOTOSHOP)
+        p = subprocess.Popen([ADOBE + "Adobe Photoshop 2026\\Crash Processor.exe", "-c", "sleep 60; true", PHOTOSHOP],
+                             executable="/bin/sh", env=dict(os.environ, WINEPREFIX=self.prefix), start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(os.killpg, p.pid, 9)
+        self.assertEqual(self.running(), {})
 
 
 if __name__ == "__main__":
