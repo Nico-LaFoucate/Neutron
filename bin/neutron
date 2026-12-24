@@ -1205,7 +1205,7 @@ def _resolve_app_exe(prefix, exe_rel):
     pat_rel = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '*', exe_rel, count=1)
     if pat_rel == exe_rel:
         return literal  # no version segment to generalize
-    hits = [h for h in glob.glob(os.path.join(prefix, pat_rel)) if os.path.isfile(h)]
+    hits = [h for h in glob.glob(os.path.join(glob.escape(prefix), pat_rel)) if os.path.isfile(h)]
     if not hits:
         return literal
     def _year(h):
@@ -1252,7 +1252,7 @@ def _app_exe_variants(prefix, exe_rel):
         out.append(literal)
     pat_rel = re.sub(r'(?<!\d)(?:19|20)\d{2}(?!\d)', '*', exe_rel, count=1)
     if pat_rel != exe_rel:
-        out += [h for h in sorted(glob.glob(os.path.join(prefix, pat_rel)))
+        out += [h for h in sorted(glob.glob(os.path.join(glob.escape(prefix), pat_rel)))
                 if os.path.isfile(h) and h not in out]
     return out
 
@@ -1984,15 +1984,19 @@ def collider_selected_prefix():
     pre-filled with that path. Testers following our own documented command --
     `neutron launch premiere > pp.log` -- got `invalid prefix` and could produce no log at all, so
     a build-test bug went two rounds with no diagnostics (2026-08-08). Removed for good 2026-08-25."""
+    sel = _collider_selection()
+    return sel if sel and os.path.isdir(os.path.join(sel, "drive_c")) else None
+
+
+def _collider_selection():
+    """What Collider's config.json names as the selected prefix, whether or not it is there now, or None."""
     try:
         with open(os.path.join(collider_config_dir(), "config.json"),
                   encoding="utf-8") as f:
             sel = json.load(f).get("selected_prefix")
-        if sel and os.path.isdir(os.path.join(sel, "drive_c")):
-            return sel
+        return sel if isinstance(sel, str) and sel else None
     except Exception:
-        pass
-    return None
+        return None
 
 
 # Directories never worth descending into looking for a prefix: huge, or guaranteed not to hold
@@ -2166,6 +2170,25 @@ def _exec_prefixes(entry_path):
     return out
 
 
+def _named_prefixes():
+    """Every prefix the record or a Neutron menu entry names, there or not."""
+    out = []
+    cands = list(_recorded_prefixes())
+    for entry in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
+        cands += _exec_prefixes(entry)
+    for p in cands:
+        r = os.path.realpath(p)
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def _prefixes_not_there():
+    """Neutron's prefixes that are not there now: their drive is not connected, or they were deleted by hand. The two
+    look the same, so what such a prefix needs is kept."""
+    return [p for p in _named_prefixes() if not os.path.isdir(os.path.join(p, "drive_c"))]
+
+
 def neutron_prefixes():
     """Neutron's own prefixes: the ones `prefix provision` recorded, plus any prefix a Neutron menu
     entry launches (prefixes provisioned before the record existed).
@@ -2174,16 +2197,7 @@ def neutron_prefixes():
     discovery returns every directory holding a `drive_c`, which on a real machine includes
     `~/.wine`, Proton/umu and Lutris prefixes, and copies kept as backups. `update` once
     re-provisioned all of them with neutron-wine, and uninstall would have deleted them."""
-    out, seen = [], set()
-    cands = list(_recorded_prefixes())
-    for entry in sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))):
-        cands += _exec_prefixes(entry)
-    for p in cands:
-        r = os.path.realpath(p)
-        if r not in seen and os.path.isdir(os.path.join(r, "drive_c")):
-            seen.add(r)
-            out.append(r)
-    return out
+    return [p for p in _named_prefixes() if os.path.isdir(os.path.join(p, "drive_c"))]
 
 
 def mudhut_busy(prefix):
@@ -2252,6 +2266,27 @@ def _mudhut_at_work():
     return False
 
 
+def _called_by_mudhut(prefix):
+    """True when Mud Hut started this command as a part of its job in `prefix`: one of the processes that started this
+    one is named mudhut, or has the lock mudhut_busy() looks at open."""
+    lock = os.path.realpath(os.path.join(prefix, ".mudhut", "lock"))
+    for pid in _self_and_ancestors() - {os.getpid()}:
+        try:
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() == "mudhut":
+                    return True
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == lock:
+                    return True
+            except OSError:
+                continue                # closed since it was listed; the lock can be a later one
+    return False
+
+
 def _mudhut_busy_sentence(info, then="open the app again"):
     """'Adobe apps in this prefix are being updated (Photoshop). ...' for launch's refusal, and with another `then` for
     a command that opens nothing."""
@@ -2259,6 +2294,78 @@ def _mudhut_busy_sentence(info, then="open the app again"):
     what = {"install": "installed", "rollback": "put back to an earlier version"}.get(info.get("command"), "updated")
     return ("Adobe apps in this prefix are being %s%s. Wait for that to finish, then %s."
             % (what, " (%s)" % ", ".join(names) if names else "", then))
+
+
+# One provision per prefix, and one setup, update or runtime install at a time: a lock (flock) on the folder itself, so
+# there is no lock file to clean up and it moves with the prefix. The kernel drops it when the process ends, however it
+# ends, and nothing the process starts inherits it. Two provisions at once used to close each other's Wine session.
+_HELD_LOCKS = {}            # real path of the folder -> the open descriptor, kept until this process ends
+BUSY_PROVISION = "Neutron, setting this prefix up"
+
+
+def _lock_folder(path, wait=1.0):
+    """Lock `path` for the rest of this process; False when another process still holds it after `wait` seconds (a
+    moment by default: _locked_elsewhere() takes the lock while it looks). True as well when the folder cannot be locked
+    at all (a network file system without locks): then nothing is guarded, as before."""
+    import fcntl
+    real = os.path.realpath(path)
+    if real in _HELD_LOCKS:
+        return True
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return True
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _HELD_LOCKS[real] = fd
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return False
+            time.sleep(0.1)
+        except OSError:
+            os.close(fd)
+            return True
+
+
+def _locked_elsewhere(path):
+    """True while another process holds _lock_folder(path)."""
+    import fcntl
+    real = os.path.realpath(path)
+    if real in _HELD_LOCKS:
+        return False
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)                    # drops the lock taken to look
+
+
+def _refuse_while_set_up(prefix, as_json):
+    """Dies while another process provisions this prefix: for the commands that install into it or remove it."""
+    if _locked_elsewhere(prefix):
+        die({"ok": False, "prefix": prefix,
+             "reason": "this prefix is being set up by another Neutron command. Wait for it to finish, then try again. "
+                       "Nothing was changed."}, EX_RUNNING, as_json)
+
+
+def _lock_setup(as_json):
+    """One setup, update or runtime install at a time; dies when another one is running."""
+    os.makedirs(NEUTRON_DATA_DIR, exist_ok=True)
+    if not _lock_folder(NEUTRON_DATA_DIR):
+        die({"ok": False, "reason": "Another Neutron setup or update is running. Wait for it to finish, then try again. "
+                                    "Nothing was changed."}, EX_RUNNING, as_json)
 
 
 def cmd_prefix_list(args):
@@ -2309,12 +2416,16 @@ def default_prefix():
     Ambiguity is not resolved by guessing: with several candidates and no selection, return None
     so the caller can fail with the list. A wrong prefix silently provisions or tears down the
     wrong installation.
+
+    ⛔ The same for a $WINEPREFIX or a Collider selection that is not there (a typo, a drive that is not
+    mounted): None, and bad_prefix_reason(None) names it. It used to go on to the next step, so
+    `WINEPREFIX=<typo> neutron teardown` closed the apps of another prefix.
     """
+    if _named_prefix_missing():
+        return None
     env = os.environ.get("WINEPREFIX")
     if env:
-        p = os.path.abspath(os.path.expanduser(env))
-        if os.path.isdir(os.path.join(p, "drive_c")):
-            return p
+        return os.path.abspath(os.path.expanduser(env))
     sel = collider_selected_prefix()
     if sel:
         return sel
@@ -2324,12 +2435,27 @@ def default_prefix():
     return None
 
 
+def _named_prefix_missing():
+    """(what names it, the path) of the prefix default_prefix() should use but that is not one now, else None."""
+    env = os.environ.get("WINEPREFIX")
+    if env:
+        return None if os.path.isdir(os.path.join(os.path.abspath(os.path.expanduser(env)), "drive_c")) \
+            else ("$WINEPREFIX", env)
+    sel = _collider_selection()
+    if sel and not os.path.isdir(os.path.join(sel, "drive_c")):
+        return "the prefix selected in Collider", sel
+    return None
+
+
 def bad_prefix_reason(given):
     """Why we have no prefix, and what the caller can do — never a bare "invalid prefix".
 
     A tester following our own documented command hit exactly that message, with no indication
     that a prefix even had to be chosen, and produced no diagnostics for two rounds. If we cannot
     resolve one, the error must carry the candidates. `given`: what the caller named, None when they named none."""
+    named = _named_prefix_missing() if given is None else None
+    if named:
+        given = named[1]
     if given is not None:
         if not given:
             why = "the prefix given is empty (an unset variable in the command?)"
@@ -2338,6 +2464,12 @@ def bad_prefix_reason(given):
             shown = given if p == given.rstrip("/") else "%s (%s)" % (given, p)
             why = ("%s is not a wine prefix: it has no drive_c" % shown if os.path.isdir(p) else
                    "%s is not a folder" % shown if os.path.lexists(p) else "there is no folder %s" % shown)
+        if named:
+            return {"reason": "%s cannot be used: %s. Nothing was started or changed." % (named[0], why),
+                    "hint": "if it is on another drive, connect the drive; else name the prefix you mean in the "
+                            "command, or %s. `neutron prefix list` shows yours"
+                            % ("unset WINEPREFIX" if named[0] == "$WINEPREFIX" else "select another one in Collider"),
+                    "candidates": discover_prefixes()[:10]}
         return {"reason": "invalid prefix: %s. Nothing was started or changed." % why,
                 "hint": "a prefix is the folder that holds drive_c; `neutron prefix list` shows yours"}
     found = discover_prefixes()
@@ -2376,7 +2508,7 @@ def _command_prefix(args, key="ok"):
     prefix = resolve_prefix(args.prefix)
     if prefix:
         return prefix
-    if args.prefix is not None:
+    if args.prefix is not None or _named_prefix_missing():
         die({key: False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
     die({key: False, "reason": "no usable prefix (no drive_c). Pass --prefix, or select one in Collider."},
         EX_BADPREFIX, args.json)
@@ -2420,7 +2552,7 @@ def find_debug_database(prefix, user):
     base = os.path.join(
         prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe"
     )
-    hits = glob.glob(os.path.join(base, "Premiere Pro", "*", "Debug Database.txt"))
+    hits = glob.glob(os.path.join(glob.escape(base), "Premiere Pro", "*", "Debug Database.txt"))
     # Exclude non-live copies defensively (glob above already avoids .bak,
     # but be explicit in case of odd layouts).
     hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
@@ -2457,8 +2589,8 @@ def find_debug_databases(prefix, user):
     appsdir = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
     out = []
     for label, subdir, instglob in DISPLAY_FIX_APPS:
-        installed = bool(glob.glob(os.path.join(appsdir, instglob)))
-        hits = glob.glob(os.path.join(base, subdir, "*", "Debug Database.txt"))
+        installed = bool(glob.glob(os.path.join(glob.escape(appsdir), instglob)))
+        hits = glob.glob(os.path.join(glob.escape(base), subdir, "*", "Debug Database.txt"))
         hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
 
         # 🚨 Pick the REAL database, not the highest version number.
@@ -2510,7 +2642,7 @@ def _display_fix_pref_dir(prefix, user, label):
         return None
     _, subdir, instglob = entry
     base = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe", subdir)
-    existing = [d for d in glob.glob(os.path.join(base, "*")) if os.path.isdir(d)]
+    existing = [d for d in glob.glob(os.path.join(glob.escape(base), "*")) if os.path.isdir(d)]
     if existing:
         def vkey(p):
             try:
@@ -2519,7 +2651,7 @@ def _display_fix_pref_dir(prefix, user, label):
                 return (0,)
         existing.sort(key=vkey, reverse=True)
         return existing[0]
-    inst = glob.glob(os.path.join(prefix, "drive_c", "Program Files", "Adobe", instglob))
+    inst = glob.glob(os.path.join(glob.escape(prefix), "drive_c", "Program Files", "Adobe", instglob))
     for d in inst:
         m = re.search(r"\b(20\d\d)\b", os.path.basename(d))
         if m:
@@ -6826,7 +6958,7 @@ def _apply_display_fix_apps(prefix, user, running):
         # version (PREMIERE_DIRECTX_DISPLAY_FROM), so every one is set, not only the highest.
         dbgs = [dbg] if dbg else []
         if label == "premiere" and dbg:
-            dbgs = sorted(h for h in glob.glob(os.path.join(os.path.dirname(os.path.dirname(dbg)), "*",
+            dbgs = sorted(h for h in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(dbg))), "*",
                                                             "Debug Database.txt"))
                           if ".bak" not in h and "Team Projects" not in h)
         if dbgs:
@@ -7036,7 +7168,7 @@ def ensure_photoshop_wintab(prefix):
     appsdir = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
     roaming = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe")
     done = []
-    for inst in sorted(glob.glob(os.path.join(appsdir, "Adobe Photoshop *"))):
+    for inst in sorted(glob.glob(os.path.join(glob.escape(appsdir), "Adobe Photoshop *"))):
         if not os.path.isfile(os.path.join(inst, "Photoshop.exe")):
             continue
         name = os.path.basename(inst)                       # "Adobe Photoshop 2026"
@@ -7861,6 +7993,19 @@ def _run_ms_installer(wine, prefix, key, args=("/q",)):
     return r.returncode
 
 
+def _copy_into_place(src, dst):
+    """Copy `src` over `dst` by a rename, so a program that has the old file open keeps it whole, and an interrupted copy
+    leaves the old file."""
+    tmp = f"{dst}.neutron-{os.getpid()}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:                       # Ctrl+C too: nothing half-copied stays in system32
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def install_microsoft(wine, prefix, as_json=True, vc2013=False):
     """Install the Microsoft components into a prefix. Idempotent; downloads anything not yet
     cached. VC++ 2015-2022 runs through Microsoft's own installer (Adobe's installers look for
@@ -7912,7 +8057,7 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             done.setdefault("kept_existing", []).append(f"{pdir}/{name}")
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(_ms_cached(sha), dst)
+        _copy_into_place(_ms_cached(sha), dst)
         done["copied"] += 1
         fonts_copied = fonts_copied or pdir == "Fonts"
     if fonts_copied:
@@ -7925,19 +8070,20 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             p = os.path.join(win, scope, n)
             src = os.path.join(rt_root, "lib", "wine", pedir, n)
             if os.path.isfile(p) and not _is_wine_builtin(p) and os.path.isfile(src):
-                shutil.copyfile(src, p)
+                _copy_into_place(src, p)
                 done["restored_wine_builtins"].append(f"{scope}/{n}")
 
     overrides = dict(MS_OVERRIDES)
     if any(k.startswith("vc2013") for k in done["installers"]):
         overrides.update(MS_OVERRIDES_VC2013)
-    reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": overrides},
-               tag="neutron-microsoft")
+    reg_ok = reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": overrides},
+                        tag="neutron-microsoft")
     if vc14_left:
         return {"step": "microsoft", "ok": False, "overrides": len(overrides), **done,
                 "vc14_missing": vc14_left, "detail": vc14_problem(prefix, vc14_left),
                 "downloaded": fetched["fetched"]}
-    return {"step": "microsoft", "ok": True, "overrides": len(overrides), **done,
+    return {"step": "microsoft", "ok": reg_ok, "overrides": len(overrides), **done,
+            **({} if reg_ok else {"detail": "the DLL overrides could not be written to the registry"}),
             "downloaded": fetched["fetched"]}
 
 
@@ -8304,7 +8450,11 @@ def stage_natives(wine, prefix):
         with open(os.path.join(rt, "share", "neutron", "natives.json")) as f:
             natives = json.load(f)
     except (OSError, ValueError):
+        # `predates`: a whole runtime from before natives.json. Its prefixes always kept the DLLs they have, and Mud Hut
+        # provisions with the prefix's own runtime, so this alone is no failed provision (PROVISION_REQUIRED).
         return {"step": "natives", "ok": False,
+                "predates": not os.path.lexists(os.path.join(rt, "share", "neutron", "natives.json"))
+                and not _runtime_damage(rt),
                 "detail": f"{os.path.basename(rt)} predates the runtime-bundled DLLs (no "
                           "share/neutron/natives.json), so the prefix keeps the DLLs it has; "
                           "`neutron update` installs a current runtime"}
@@ -8333,7 +8483,7 @@ def stage_natives(wine, prefix):
             continue
         else:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(os.path.join(rt, row["file"]), dst)
+            _copy_into_place(os.path.join(rt, row["file"]), dst)
             staged.append(name)
         overrides.update(row["override"])
         record[name] = {"path": name, "sha256": row["sha256"], "override": dict(row["override"])}
@@ -8377,18 +8527,22 @@ def stage_natives(wine, prefix):
         for e in gone:                            # the overrides are still there: try again next time
             record.setdefault(e["path"], e)
     _write_natives_record(prefix, os.path.basename(rt), record)
-    step = {"step": "natives", "ok": not waiting and not broken, "staged": staged,
+    step = {"step": "natives", "ok": not waiting and not broken and reg_ok, "staged": staged,
             "unchanged": unchanged, "overrides": len(overrides), "removed": removed,
             "overrides_removed": drop if reg_ok else []}
     details = []
     if waiting:
         details.append("not staged: " + ", ".join(waiting))
     if broken:
+        ver = _runtime_version_of(wine)
         details = [f"{os.path.basename(rt)} is damaged ({', '.join(broken)} does not match "
-                   "its checksum); reinstall it with `neutron update`"]
+                   "its checksum); reinstall it with `neutron "
+                   + (f"runtime install --version {ver}`" if ver else "update`")]
     if kept:
         step["kept"] = kept
         details.append("left in place because it changed after Neutron staged it: " + ", ".join(kept))
+    if not reg_ok:
+        details.append("the DLL overrides could not be written to the registry")
     if details:
         step["detail"] = "; ".join(details)
     return step
@@ -8427,6 +8581,35 @@ def _end_provision_session(wine, prefix, token):
                                                                        if left else {})}
 
 
+# The provision steps without which the apps do not start or run wrong. One that failed makes the provision fail; any
+# other failed step (WebView2, the theme, Mono) is only named. "init" is Wine's own update of the prefix.
+PROVISION_REQUIRED = ("init", "microsoft", "natives", "ms_core_fonts")
+# In the prefix from the start of a full provision until one ended with every required step done, so that `update`
+# provisions it again: a cut-off provision already has the new runtime's stamp and menu entries.
+PROVISION_INCOMPLETE = ".neutron-provision-incomplete"
+
+
+def _provision_incomplete(prefix):
+    return os.path.lexists(os.path.join(prefix, PROVISION_INCOMPLETE))
+
+
+def _mark_provision_incomplete(prefix, incomplete):
+    path = os.path.join(prefix, PROVISION_INCOMPLETE)
+    try:
+        if incomplete:
+            open(path, "w").close()
+        elif os.path.lexists(path):
+            os.remove(path)
+    except OSError as e:
+        log(f"could not update {path}: {e}")
+
+
+def _failed_steps(steps):
+    """[{"step", "detail"}] of the provision steps that did not work."""
+    return [{"step": st["step"], "detail": str(st.get("detail") or st.get("error") or "failed")}
+            for st in steps if st.get("ok") is False]
+
+
 def cmd_prefix_provision(args):
     """Make a (possibly freshly-staged) prefix Neutron-ready. Idempotent. This is
     the single source of truth for the provisioning recipe — Mud Hut calls it
@@ -8443,10 +8626,37 @@ def cmd_prefix_provision(args):
     prefix = resolve_prefix(args.path)
     if not prefix:
         die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
+    # ⛔ Provisioning makes a prefix Neutron's: `update` moves it from then on and `uninstall --delete-prefixes` deletes
+    # it. So a prefix nobody named, only found on the disk (~/.wine, a Lutris game), is never taken unasked.
+    if args.path is None and not os.environ.get("WINEPREFIX") and not collider_selected_prefix() \
+            and os.path.realpath(prefix) not in neutron_prefixes():
+        die({"ok": False, "reason": "%s is not one of Neutron's prefixes, so it is not changed without being named. "
+                                    "Nothing was started or changed." % prefix,
+             "hint": "to make it one of Neutron's, run `neutron prefix provision %s`: Neutron then sets it up and "
+                     "updates it with its own Wine" % _sh(prefix),
+             "candidates": [prefix]}, EX_BADPREFIX, args.json)
 
     wine, is_neutron = resolve_wine()
     if not wine:
         die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
+    # ⛔ Never under an open app or beside a running install: provisioning replaces the DLLs they use and restarts the
+    # Wine session. `update` skips such a prefix for the same reason. Mud Hut's own call passes (it made sure that nothing
+    # is open, and its lock is what mudhut_busy sees); when another provision runs it waits, so its job can finish.
+    by_mudhut = _called_by_mudhut(prefix)
+    if not _lock_folder(prefix, wait=600 if by_mudhut else 1.0):
+        die({"ok": False, "prefix": prefix,
+             "reason": "this prefix is already being set up by another Neutron command. Wait for it to finish, then try "
+                       "again. Nothing was changed."}, EX_RUNNING, args.json)
+    running = [] if by_mudhut else _busy_for_provision(prefix)
+    if running:
+        why = ("Mud Hut is working in this prefix. Wait for it to finish, then try again."
+               if running[0].startswith("Mud Hut ") else
+               "close %s first: this replaces files that everything open in the prefix uses."
+               % ", ".join(_busy_names(running)))
+        if set(running) <= set(_third_party_names(prefix)):      # nothing with a document in it: maybe no window at all
+            why += " If it has no window, `neutron teardown --prefix %s` closes it." % _sh(prefix)
+        die({"ok": False, "prefix": prefix, "running": running, "reason": why + " Nothing was changed."},
+            EX_RUNNING, args.json)
     remember_prefix(prefix)
 
     steps = []
@@ -8455,8 +8665,9 @@ def cmd_prefix_provision(args):
     # Photoshop; CCXProcess and node, which the apps start) outlive the app, so the prefix's wine
     # session never ends and every wineserver_wait below sat out its 240 s behind them (release
     # test, 2026-10-07: 495 s instead of 27). With no Adobe app open, close the session first;
-    # with one open, leave it alone. A third-party program the user still runs (the Mister Horse Product Manager,
-    # installing a pack) keeps the session too: closing it is the same wineserver -k as the last app's teardown.
+    # with one open (only Mud Hut's call gets here then), leave it alone. A third-party program the user still runs (the
+    # Mister Horse Product Manager, installing a pack) keeps the session too: closing it is the same wineserver -k as the
+    # last app's teardown.
     leftover = [_proc_win_exe(pid).rsplit("/", 1)[-1] or c
                 for pid, c, is_app in _prefix_procs(prefix) if is_app]
     if leftover and not (_running_app_ids(prefix) or _running_program_ids(prefix) or _third_party_names(prefix)):
@@ -8481,6 +8692,9 @@ def cmd_prefix_provision(args):
     wineboot_rc = None
     wineboot_error = None
     wineboot_log = None
+    full = not getattr(args, "microsoft_only", False)
+    if full and not fresh:
+        _mark_provision_incomplete(prefix, True)
     try:
         env = dict(os.environ)
         env["WINEPREFIX"] = prefix
@@ -8520,7 +8734,12 @@ def cmd_prefix_provision(args):
         wineboot_error = str(e)
         log(f"wineboot failed: {e}")
     steps.append({"step": "init", "skipped": False, "fresh": fresh,
-                  "ok": os.path.isfile(sysreg)})
+                  "ok": os.path.isfile(sysreg) and not wineboot_error and not wineboot_rc})
+    if not steps[-1]["ok"]:
+        steps[-1]["detail"] = "Wine did not finish setting up the prefix (wineboot %s); its output is in %s" % (
+            "ran longer than 4 minutes" if wineboot_error and "timed out" in wineboot_error else
+            "failed: " + wineboot_error if wineboot_error else
+            "exited with %s" % wineboot_rc if wineboot_rc else "wrote no registry", wineboot_log)
     # GitHub Neutron#29: when Wine cannot start, wineboot writes no registry, and every later step still ran
     # (Microsoft's DLLs, fonts, WebView2, desktop entries, DXVK configs), so provision reported ok into a prefix
     # with no system.reg, user.reg or .update-timestamp. Mud Hut and Collider then took it for a working prefix
@@ -8529,7 +8748,6 @@ def cmd_prefix_provision(args):
     if not os.path.isfile(sysreg) and wineboot_error:
         # a slow first boot that ran past the timeout may still be writing: let the wineserver finish first
         registry_to_disk(wine, prefix, timeout=240)
-        steps[-1]["ok"] = os.path.isfile(sysreg)
     if not os.path.isfile(sysreg):
         tail = []
         try:
@@ -8545,6 +8763,8 @@ def cmd_prefix_provision(args):
              "wine_output": tail, "log": wineboot_log if tail or wineboot_rc is not None else None,
              "fix": "Run `WINEPREFIX=%s %s wineboot --init` to see Wine's full output." % (prefix, wine)},
             EX_FAIL, args.json)
+    if full:
+        _mark_provision_incomplete(prefix, True)
 
     # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Never x11
     # on a guess: Wayland unless the session itself is X11 (below). This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
@@ -8573,7 +8793,9 @@ def cmd_prefix_provision(args):
         st = _end_provision_session(wine, prefix, session_token)
         if st:
             steps.append(st)
-        ok = all(st.get("ok", True) for st in steps)
+        # Not on wineboot: Mud Hut stops an install when this fails, and the full provision it runs at the end runs
+        # wineboot again and reports it.
+        ok = all(st.get("ok", True) for st in steps if st["step"] != "init")
         emit({"ok": ok, "prefix": prefix, "steps": steps}, args.json,
              streaming=getattr(args, "progress", False))
         return EX_OK if ok else EX_FAIL
@@ -8992,15 +9214,22 @@ def cmd_prefix_provision(args):
     except Exception as e:
         log(f"post-update check skipped ({type(e).__name__}: {e})")
 
+    failed = _failed_steps(steps)
+    fine = {st["step"] for st in steps if st.get("predates")}
+    broken = [f for f in failed if f["step"] in PROVISION_REQUIRED and f["step"] not in fine]
+    _mark_provision_incomplete(prefix, bool(broken))
     emit({
-        "ok": True,
+        "ok": not broken,
+        **({"reason": "the prefix is not ready: " + "; ".join("%s: %s" % (f["step"], f["detail"]) for f in broken)
+                      + ". `neutron prefix provision %s` tries again." % _sh(prefix)} if broken else {}),
         "prefix": prefix,
         "neutron_wine": is_neutron,
         "runtime_bundle": runtime,
         "steps": steps,
+        "failed_steps": failed,
         "deferred": deferred,
     }, args.json, streaming=getattr(args, "progress", False))
-    return EX_OK
+    return EX_FAIL if broken else EX_OK
 
 
 # ---------------------------------------------------------------------------------------------
@@ -9246,6 +9475,7 @@ def cmd_prefix_remove(args):
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy, "remove the prefix")}, EX_RUNNING,
             args.json)
+    _refuse_while_set_up(prefix, args.json)
     open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
     if open_:
         die({"ok": False, "prefix": prefix, "running": open_,
@@ -9720,7 +9950,8 @@ def runtime_usage():
     """Every installed runtime and what still needs it: {version, path, bytes, used_by, running}.
 
     A runtime is kept when it is the newest installed (what a launch uses when nothing pins one),
-    when $NEUTRON_WINE_VERSION names it, when a Neutron menu entry pins it, when it is the newest
+    when $NEUTRON_WINE_VERSION names it, when a Neutron menu entry pins it (for a prefix whose drive is not
+    connected too), when it is the newest
     runtime a prefix's stamp matches (what Mud Hut and `prefix provision` pick for that prefix), or
     while anything runs from it. Folders that are not a released build are listed and never removed: a
     lab or test build's name (11.10-239sd, 11.10-gpufix; see RUNTIME_RELEASE_RE), or a release-shaped
@@ -9731,7 +9962,8 @@ def runtime_usage():
     versions = _installed_runtime_versions()
     menu, stamped = {}, {}
     seen = set()
-    for p in neutron_prefixes() + discover_prefixes():
+    away = _prefixes_not_there()
+    for p in neutron_prefixes() + discover_prefixes() + away:
         p = os.path.realpath(p)
         if p in seen:
             continue
@@ -9750,7 +9982,8 @@ def runtime_usage():
     if env:
         keep.setdefault(env, []).append("$NEUTRON_WINE_VERSION")
     for v, ps in menu.items():
-        keep.setdefault(v, []).append("menu entries for " + ", ".join(map(home, ps)))
+        keep.setdefault(v, []).append("menu entries for " + ", ".join(
+            home(p) + (" (not there now)" if p in away else "") for p in ps))
     for v, ps in stamped.items():
         keep.setdefault(v, []).append("prefix%s %s" % ("es" if len(ps) > 1 else "", ", ".join(map(home, ps))))
     out = []
@@ -9768,7 +10001,7 @@ def runtime_usage():
         if name.startswith(".dl-"):
             r["leftover_download"] = True       # an install that never finished (cmd_runtime_install)
             r["version"] = None
-            if time.time() - os.path.getmtime(path) < 86400:
+            if not name.startswith(".dl-pruned-") and time.time() - os.path.getmtime(path) < 86400:
                 r["used_by"].append("a download from the last 24 hours, maybe still running")
         elif not (ver and ver in versions) or _runtime_published(ver) is False:
             r["used_by"].append("not a released build; left alone")
@@ -9816,7 +10049,12 @@ def cmd_runtime_prune(args):
     unused = [r for r in rs if not r["used_by"]]
     plan = {"remove": [r["path"] for r in unused], "bytes": sum(r["bytes"] for r in unused),
             "kept": [{"version": r["version"] or r["name"], "used_by": r["used_by"]}
-                     for r in rs if r["used_by"]]}
+                     for r in rs if r["used_by"]],
+            "prefixes_not_there": _prefixes_not_there()}
+    unseen = [p for p in plan["prefixes_not_there"] if not _menu_pins(p)] if unused else []
+    if unseen and not args.json:
+        print("[neutron] Not there now, so the runtime it uses is not known: %s. If it is on a drive that is not "
+              "connected, `neutron update` moves it to the newest runtime once it is." % ", ".join(unseen))
     if not unused:
         emit({"ok": True, "removed": [], "freed_bytes": 0, **plan}, args.json) if args.json else \
             print("[neutron] Every installed runtime is in use; nothing to remove." if rs else
@@ -9831,19 +10069,26 @@ def cmd_runtime_prune(args):
         if input("[neutron] Remove them and free %s? [y/N] " % _gb(plan["bytes"])).strip().lower() \
                 not in ("y", "yes"):
             return EX_FAIL
+    _lock_setup(args.json)                      # not while an update has yet to move the prefixes to its runtime
     removed, failed, freed = [], [], 0
     for r in unused:
         if _processes_under(r["path"]):          # started since we looked
             failed.append("%s: in use" % r["path"])
             continue
+        doomed = r["path"]
         try:
-            shutil.rmtree(r["path"])
+            # Renamed first: an interrupted deletion leaves a folder the next prune removes, never a runtime with a part
+            # of its files.
+            if not r.get("leftover_download"):
+                doomed = os.path.join(NEUTRON_RUNTIMES_DIR, ".dl-pruned-%s-%d" % (r["name"], os.getpid()))
+                os.rename(r["path"], doomed)
+            shutil.rmtree(doomed)
             removed.append(r["path"])
             freed += r["bytes"]
         except OSError as e:
-            failed.append("%s: %s" % (r["path"], e))
+            failed.append("%s: %s" % (doomed, e))
     out = {"ok": not failed, "removed": removed, "failed": failed, "freed_bytes": freed,
-           "kept": plan["kept"]}
+           "kept": plan["kept"], "prefixes_not_there": plan["prefixes_not_there"]}
     if args.json:
         emit(out, True)
     else:
@@ -9994,6 +10239,52 @@ def _safe_extract(tar, path):
 RUNTIME_ORIGIN_FILE = ".neutron-origin.json"
 
 
+def _count_files(root):
+    """The files in a runtime, without the install record itself."""
+    return sum(len(files) for _d, _dirs, files in os.walk(root)) \
+        - os.path.lexists(os.path.join(root, RUNTIME_ORIGIN_FILE))
+
+
+def _runtime_origin(root):
+    try:
+        with open(os.path.join(root, RUNTIME_ORIGIN_FILE)) as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _runtime_damage(root):
+    """Why an installed runtime has to be installed again, in a few words, or None: files are missing against its install
+    record, or one of the DLLs provision copies into the prefixes does not match its checksum. A runtime installed before
+    the record had a file count is judged by _runtime_integrity_checks."""
+    try:
+        with open(os.path.join(root, "share", "neutron", "natives.json")) as f:
+            rows = json.load(f).get("files", [])
+        bad = [row["file"] for row in rows if _sha256_file(os.path.join(root, row["file"])) != row["sha256"]]
+        if bad:
+            return "%s does not match its checksum" % ", ".join(os.path.basename(b) for b in bad)
+    except FileNotFoundError:
+        pass                                     # counted below
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return "its natives.json cannot be read"
+    want = _runtime_origin(root).get("files")
+    if isinstance(want, int):
+        gone = want - _count_files(root)
+        return "%d of its files are missing" % gone if gone > 0 else None
+    bad = [name for name, ok, _detail in _runtime_integrity_checks(os.path.join(root, "bin", "wine")) if not ok]
+    return "files are missing (%s)" % ", ".join(bad) if bad else None
+
+
+def _sync_tree(path):
+    """Have everything written to `path`'s file system on the disk, so that a power loss after the rename that puts a
+    runtime in place cannot leave it with empty files."""
+    try:
+        subprocess.run(["sync", "-f", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"sync: {e}")
+
+
 def cmd_runtime_install(args):
     """Download + verify + unpack a neutron-wine release so `launch` runs the
     patched, Neutron-owned wine. Resolves the release manifest (download URL +
@@ -10057,13 +10348,21 @@ def cmd_runtime_install(args):
         return (os.path.isfile(os.path.join(d, "bin", "wine"))
                 or os.path.isfile(os.path.join(d, "bin", "wine64")))
 
-    if _has_wine(install_dir) and not args.force:
+    damage = _runtime_damage(install_dir) if _has_wine(install_dir) and not args.force else None
+    if damage:
+        if _processes_under(install_dir):
+            die({"ok": False, "version": version,
+                 "reason": f"{name} is damaged ({damage}) and in use; close the Adobe apps and other programs that run "
+                           "on it, then try again to install it anew"}, EX_RUNNING, args.json)
+        log(f"{name} is damaged ({damage}); installing it again")
+    elif _has_wine(install_dir) and not args.force:
         if getattr(args, "origin", None) == "published":
             # Installed earlier as a test build, now what the release channel installs (a lab copy
             # of a build that was then published): it counts as published from now on.
+            rec = _runtime_origin(install_dir)
             try:
                 with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
-                    json.dump({"version": version, "origin": "published"}, f)
+                    json.dump({**rec, "version": version, "origin": "published"}, f)
             except OSError:
                 pass
         emit({"ok": True, "status": "already-installed", "version": version,
@@ -10071,6 +10370,7 @@ def cmd_runtime_install(args):
              args.json)
         return EX_OK
 
+    _lock_setup(args.json)
     os.makedirs(dest_root, exist_ok=True)
     # Work on the target filesystem so the final move is a fast rename and a big
     # download can't overflow a small /tmp tmpfs.
@@ -10139,20 +10439,30 @@ def cmd_runtime_install(args):
             die({"ok": False,
                  "reason": f"archive root '{unpack_root}' has no bin/wine"},
                 EX_FAIL, args.json)
-        if os.path.isdir(install_dir):
-            shutil.rmtree(install_dir, ignore_errors=True)
-        shutil.move(unpacked, install_dir)
         # Where it came from, for `neutron update` (_runtime_published): from the release channel
         # (setup/update) or a release on GitHub = a published build; any other manifest's download
         # (a lab build's file://, someone's server) = a test build that update leaves alone.
         origin = getattr(args, "origin", None) or (
             "published" if art_url.startswith(f"https://github.com/{repo}/releases/download/")
             else "local")
+        # With the number of its files, which _runtime_damage compares.
         try:
-            with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
-                json.dump({"version": version, "origin": origin}, f)
+            with open(os.path.join(unpacked, RUNTIME_ORIGIN_FILE), "w") as f:
+                json.dump({"version": version, "origin": origin, "files": _count_files(unpacked)}, f)
         except OSError:
             pass
+        # In place by a rename, complete or not at all. The old folder is renamed away first (into `tmp`, deleted below)
+        # and back when the rename fails: deleting it in place could leave a part of it, and the new one went inside.
+        _sync_tree(unpacked)
+        old = os.path.join(tmp, "old") if os.path.lexists(install_dir) else None
+        if old:
+            os.rename(install_dir, old)
+        try:
+            os.rename(unpacked, install_dir)
+        except OSError:
+            if old:
+                os.rename(old, install_dir)
+            raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -10632,6 +10942,10 @@ def cmd_launch(args):
             EX_FAIL, args.json)
 
     if not prefix:
+        _named = _named_prefix_missing()
+        if _named:
+            die({"launched": False, "app": args.app, "tried": [_named[1]], **bad_prefix_reason(None)},
+                EX_BADPREFIX, args.json)
         _tried = [t for t in (collider_selected_prefix(),) if t]
         die({"launched": False, "tried": _tried,
              "reason": "no usable prefix (no drive_c). Tried: "
@@ -10650,6 +10964,11 @@ def cmd_launch(args):
     if _mh is not None:
         die({"launched": False, "app": args.app, "reason": _mudhut_busy_sentence(_mh),
              "update_in_progress": _mh}, EX_RUNNING, args.json)
+    # The same while `prefix provision` (or `update`) works in it: it replaces DLLs and restarts the Wine session.
+    if _locked_elsewhere(prefix):
+        die({"launched": False, "app": args.app,
+             "reason": "Neutron is updating this prefix: it is being set up for the installed Wine version. Wait for that "
+                       "to finish, then open the app again."}, EX_RUNNING, args.json)
 
     gpu_mode = "gpu"
     if args.software:
@@ -13928,7 +14247,7 @@ def plugin_dir(prefix, kind, app_id=None):
     if not (root and sub):
         return None
     if "*" in sub:
-        hits = sorted(glob.glob(os.path.join(root, *sub)))
+        hits = sorted(glob.glob(os.path.join(glob.escape(root), *sub)))
         return hits[0] if hits else None
     return os.path.join(root, *sub)
 
@@ -14076,7 +14395,7 @@ def uxp_migrate_to_user_folder(prefix):
         return moved
     drive = os.path.join(prefix, "drive_c")
     src_root, dest_root = os.path.join(drive, *PLUGIN_UXP_DIR), os.path.join(drive, "users", user, *PLUGIN_UXP_USER_DIR)
-    for d in sorted(glob.glob(os.path.join(src_root, "*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(src_root), "*"))):
         name = os.path.basename(d)
         m = _uxp_manifest(d) if not name.startswith(".") else None
         if not (m and m.get("id")):
@@ -14086,7 +14405,7 @@ def uxp_migrate_to_user_folder(prefix):
         listed = [ids for ids in listed if ids is not None]
         if not listed or any(m["id"] in ids for ids in listed):
             continue   # no registry yet (the folder still loads), or Adobe's own plugin
-        if glob.glob(os.path.join(dest_root, glob.escape(m["id"]) + "_*")):
+        if glob.glob(os.path.join(glob.escape(dest_root), glob.escape(m["id"]) + "_*")):
             continue   # a per-user copy exists (a newer `plugins install`): never two copies
         try:
             os.makedirs(dest_root, exist_ok=True)
@@ -14130,7 +14449,7 @@ def _install_ccx(prefix, path):
     # Two versions side by side would both load: the new one replaces every other version, by rename, so an app
     # that has the old one open keeps its files.
     replaced = False
-    for old in sorted(glob.glob(os.path.join(dest_root, glob.escape(pid) + "_*"))):
+    for old in sorted(glob.glob(os.path.join(glob.escape(dest_root), glob.escape(pid) + "_*"))):
         if _uxp_manifest(old) and _uxp_manifest(old).get("id") == pid:
             gone = os.path.join(dest_root, ".neutron-old-" + os.path.basename(old))
             shutil.rmtree(gone, ignore_errors=True)
@@ -14144,14 +14463,14 @@ def _install_ccx(prefix, path):
                APP_PROFILES[a]["name"] for a in installed)}
     # The other versions of this plugin an earlier Neutron put into the all-users folder, and any of its plugins the
     # app no longer reads there.
-    for old in sorted(glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, glob.escape(pid) + "_*"))):
+    for old in sorted(glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, glob.escape(pid) + "_*"))):
         if old != final and (_uxp_manifest(old) or {}).get("id") == pid and not any(
                 pid in (_uxp_registry_ids(r) or ()) for r in glob.glob(os.path.join(
-                    prefix, "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))):
+                    glob.escape(prefix), "drive_c", *PLUGIN_UXP_INFO_DIR, "*.json"))):
             shutil.rmtree(old, ignore_errors=True)
             out["replaced"] = True
     uxp_migrate_to_user_folder(prefix)
-    reg = [r for h in hosts for r in glob.glob(os.path.join(dest_root, "..", "..", "PluginsInfo", "v1",
+    reg = [r for h in hosts for r in glob.glob(os.path.join(glob.escape(dest_root), "..", "..", "PluginsInfo", "v1",
                                                            glob.escape(h) + ".json"))]
     if reg:
         out["note"] = ("Adobe's per-user plugin registry exists in this prefix (%s), and an app that has one loads only "
@@ -14372,6 +14691,7 @@ def cmd_plugins_install(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     if args.app and args.app not in APP_PROFILES:
         die({"ok": False, "reason": "unknown app %r; one of: %s" % (args.app, ", ".join(APP_PROFILES))},
             EX_FAIL, args.json)
@@ -14500,8 +14820,8 @@ def _listdir(d):
 def plugins_inventory(prefix):
     """What third-party plugins the prefix holds, by place."""
     inv = {"extensions": [], "uxp": [], "shared": [], "vst3": [], "programs": _installed_programs(prefix), "apps": {}}
-    for d in sorted(glob.glob(os.path.join(plugin_dir(prefix, "uxp"), "*")) +
-                    glob.glob(os.path.join(prefix, "drive_c", *PLUGIN_UXP_DIR, "*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(plugin_dir(prefix, "uxp")), "*")) +
+                    glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, "*"))):
         m = _uxp_manifest(d)
         if m and not os.path.basename(d).startswith("."):
             inv["uxp"].append({"id": m.get("id"), "name": m.get("name") or m.get("id"),
@@ -15215,7 +15535,7 @@ def _shortcut_dirs(prefix):
     dc = os.path.join(prefix, "drive_c")
     out = [(os.path.join(dc, "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"), True),
            (os.path.join(dc, "users", "Public", "Desktop"), False)]
-    for u in sorted(glob.glob(os.path.join(dc, "users", "*"))):
+    for u in sorted(glob.glob(os.path.join(glob.escape(dc), "users", "*"))):
         if os.path.basename(u) != "Public":
             out += [(os.path.join(u, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs"), True),
                     (os.path.join(u, "Desktop"), False)]
@@ -16839,6 +17159,7 @@ def cmd_programs_dotnet(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     running = _running_app_ids(prefix) + _running_program_ids(prefix)
     if running:
         die({"ok": False, "running": running, "reason": "close %s first: .NET is added to the whole prefix, under "
@@ -16873,6 +17194,7 @@ def cmd_programs_install(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     path = os.path.abspath(os.path.expanduser(args.file))
     if not os.path.isfile(path):
         die({"ok": False, "reason": "no such file: %s" % path}, EX_FAIL, args.json)
@@ -17247,6 +17569,7 @@ def cmd_programs_remove(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     now = _resolve_program_for_removal(prefix, args.name, args.json)
     pin = _program_entry_pin(prefix, now["id"])
     out = {"ok": False, "prefix": prefix, "program": now["id"], "name": now["name"]}
@@ -18820,6 +19143,7 @@ def cmd_setup(args, updating=False):
         die({"ok": False, "reason": "; ".join(problems + ([plan["how"]] if PACKAGED and plan.get("how") else [])),
              "warnings": warnings, "prereqs": plan, **({"installed_by": packaged_info()} if PACKAGED else {})},
             EX_DEP, args.json)
+    _lock_setup(args.json)
     for w in warnings:
         log("⚠️  " + w)
     src = os.path.abspath(args.from_dir) if getattr(args, "from_dir", None) else None
@@ -18971,7 +19295,15 @@ def cmd_setup(args, updating=False):
         step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
                                         if k not in ("step", "ok")})
     left = []
-    if updating and inst.get("neutron_wine"):
+    # `--runtime-version X` that could not get X (a typo, no network, a CLI too old for it) moves nothing: it used to put
+    # every prefix, test builds included, on the runtime recorded before.
+    asked = getattr(args, "runtime_version", None)
+    rt_step = next((s for s in steps if s["step"] == "neutron-wine"), {})
+    not_got = asked if asked and (not rt_step.get("ok") or rt_step.get("status") == "kept") else None
+    if updating and not_got:
+        steps.append({"step": "prefixes", "ok": True, "moved": [], "skipped": [], "failed": [], "left": [],
+                      "detail": f"every prefix stays where it is: neutron-wine {not_got} was not installed"})
+    elif updating and inst.get("neutron_wine"):
         event(args, event="progress", stage="prefixes", msg="update: moving prefixes to the new runtime")
         # Plain `update` leaves a prefix on a test build alone; `--runtime-version X` names the runtime to move
         # every prefix to, so it moves them all.
@@ -18981,15 +19313,23 @@ def cmd_setup(args, updating=False):
         left = steps[-1].get("left") or []
     # Prefixes an uninstall kept (or whose shared WebView2 copy is gone): provisioned again, without the user
     # running anything (_restore_kept_prefixes). Needs the runtime and the Microsoft files, installed above.
+    # The first setup writes down which ones wait for that, and they wait until it is done: that setup may get no
+    # runtime, find an app open, or run while a prefix's drive is not connected.
+    recorded = [os.path.realpath(p) for p in _recorded_prefixes()]
+    waiting = recorded if not updating and not inst.get("installed_at") else \
+        [p for p in inst.get("restore_pending") or [] if p in recorded]
     if inst.get("neutron_wine") and os.path.isfile(os.path.join(
             NEUTRON_RUNTIMES_DIR, f"neutron-wine-{inst['neutron_wine']}", "bin", "wine")):
         event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
         moved = next((s.get("moved") or [] for s in steps if s["step"] == "prefixes"), [])
         kept = _restore_kept_prefixes(inst["neutron_wine"], args.json,
-                                      after_uninstall=not updating and not inst.get("installed_at"),
-                                      done=moved)
+                                      waiting=waiting, done=moved)
         if kept:
             steps.append(kept)
+        waiting = [p for p in waiting if p not in moved + (kept or {}).get("restored", [])]
+    inst.pop("restore_pending", None)
+    if waiting:
+        inst["restore_pending"] = waiting
     # What this CLI adds to a prefix and an older CLI's update did not put there (post_update_work), for every prefix.
     # The Microsoft step above has filled the download cache, so this copies; a failure is this step's, the others stand.
     try:
@@ -19012,8 +19352,11 @@ def cmd_setup(args, updating=False):
     if needs_cli:
         out["needs_newer_cli"] = needs_cli
     if updating:
-        out["prefixes_on_older_runtimes"] = _prefixes_behind(inst.get("neutron_wine"),
-                                                             [x["prefix"] for x in left])
+        out["prefixes_on_older_runtimes"] = [] if not_got else _prefixes_behind(
+            inst.get("neutron_wine"), [x["prefix"] for x in left],
+            busy=next((s.get("skipped") or [] for s in steps if s["step"] == "prefixes"), []),
+            update="neutron update" + (" --runtime-version " + args.runtime_version
+                                       if getattr(args, "runtime_version", None) else ""))
         out["prefixes_left_on_test_builds"] = left
     if args.json:
         emit(out, True, streaming=getattr(args, "progress", False))
@@ -19025,6 +19368,10 @@ def cmd_setup(args, updating=False):
         if not out["ok"]:
             print("[neutron] " + setup_rerun_hint(updating))
         for p in out.get("prefixes_on_older_runtimes", []):
+            if p.get("running"):
+                print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}, because something is open in "
+                      f"it ({', '.join(_busy_names(p['running']))}); close it, then run: {p['command']}")
+                continue
             print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}; move it to "
                   f"{p['latest']} with: {p['command']}")
         for p in out.get("prefixes_left_on_test_builds", []):
@@ -19206,21 +19553,62 @@ def _move_to_latest_command(prefix, latest):
 
 def _busy_for_provision(prefix):
     """What runs in this prefix that a provision would disturb ([] when nothing): an Adobe app, a program, a
-    third-party program (a plugin's own app; provisioning would close its session), or Mud Hut updating Adobe apps
-    (provisioning would boot wine beside the installer)."""
+    third-party program (a plugin's own app; provisioning would close its session), Mud Hut updating Adobe apps
+    (provisioning would boot wine beside the installer), or another provision."""
     running = _running_app_ids(prefix) + _running_program_ids(prefix) + _third_party_names(prefix)
     if running:
         return running
     _mh = mudhut_busy(prefix)
-    return ["Mud Hut " + (_mh.get("command") or "update")] if _mh is not None else []
+    if _mh is not None:
+        return ["Mud Hut " + (_mh.get("command") or "update")]
+    return [BUSY_PROVISION] if _locked_elsewhere(prefix) else []
+
+
+_PROVISION_PROBLEMS = {}        # prefix -> what its last _provision_quietly could not do, for the step's detail
+
+
+def _busy_names(running):
+    """_busy_for_provision's list in the words a user knows: "photoshop" -> "Photoshop"."""
+    return [APP_PROFILES[a]["name"].replace(" (experimental)", "") if a in APP_PROFILES else a[len("program-"):]
+            if a.startswith("program-") else a for a in running]
 
 
 def _provision_quietly(prefix, version):
-    """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded."""
-    r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
-                        "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+    """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded. The steps
+    that failed go in _PROVISION_PROBLEMS, for a provision that succeeded without an optional one too."""
+    import tempfile
+    _PROVISION_PROBLEMS.pop(prefix, None)
+    with tempfile.TemporaryFile() as out:       # a file: Wine's processes outlive the child and would hold a pipe open
+        try:
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
+                                "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
+                               stdout=out, stderr=subprocess.DEVNULL, timeout=1800)
+        except subprocess.TimeoutExpired:       # the other prefixes and the rest of the update go on
+            _PROVISION_PROBLEMS[prefix] = "it did not finish in 30 minutes"
+            return False
+        out.seek(0)
+        text = out.read().decode("utf-8", "replace")
+    res = {}
+    for line in reversed(text.splitlines()):
+        try:
+            res = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if isinstance(res, dict):
+        why = "; ".join("%s: %s" % (f.get("step"), f.get("detail")) for f in res.get("failed_steps") or []) \
+            or (res.get("reason") if r.returncode else None)
+        if why:
+            _PROVISION_PROBLEMS[prefix] = why
     return r.returncode == 0
+
+
+def _provision_problems_detail(moved, failed, again):
+    """The sentences that name what _provision_quietly could not do in these prefixes, [] when nothing."""
+    out = ["could not finish %s (%s). %s" % (p, _PROVISION_PROBLEMS.get(p) or "`neutron prefix provision %s` shows why"
+                                             % _sh(p), again) for p in failed]
+    return out + ["%s is ready, but a part of it could not be set up (%s)." % (p, _PROVISION_PROBLEMS[p])
+                  for p in moved if _PROVISION_PROBLEMS.get(p)]
 
 
 def _runtime_prefix_is_on(prefix, default):
@@ -19235,7 +19623,7 @@ def _runtime_prefix_is_on(prefix, default):
     return pins[0] if pins else max(cands, key=_runtime_version_key)
 
 
-def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
+def _restore_kept_prefixes(version, as_json, waiting=(), done=()):
     """Setup and update bring back the prefixes an uninstall kept: `prefix provision` (what doctor tells the user to
     run) re-records the prefix, restages WebView2 and writes its menu entries and file types again.
       * a prefix whose links into Neutron's data folder dangle (_prefix_missing_shared): the shared WebView2 copy was
@@ -19243,21 +19631,20 @@ def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
         hand), so the prefix has no registered WebView2 and Adobe's sign-in window is blank. Found among the recorded
         prefixes and among every discovered one: an older uninstall deleted the record too, and only a prefix Neutron
         provisioned holds a link into its data folder;
-      * after_uninstall (the first setup with prefixes recorded: uninstall keeps the record of the prefixes it
-        keeps): every recorded prefix, whose menu entries that uninstall removed.
+      * `waiting`: the prefixes recorded at the first setup (uninstall keeps the record of the prefixes it keeps),
+        whose menu entries that uninstall removed, until a setup or update has restored them.
     `done` are prefixes this run provisioned already (update moved them). Each one is restored on the runtime it is
     on when that is installed (a prefix update leaves on a test build stays there), else on `version`, the runtime
     setup just installed. Returns a step, or None when no prefix needs it."""
     done = {os.path.realpath(p) for p in done}
     cands, seen = [], set()
-    recorded = neutron_prefixes()
-    for p in recorded + discover_prefixes():
+    for p in neutron_prefixes() + discover_prefixes():
         r = os.path.realpath(p)
         if r in seen or r in done:
             continue
         seen.add(r)
         missing = _prefix_missing_shared(r)
-        if missing or (after_uninstall and r in recorded):
+        if missing or r in waiting:
             cands.append((r, missing))
     if not cands:
         return None
@@ -19276,10 +19663,9 @@ def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
         step["detail"] = ("not restored while an app runs in them: "
                           + "; ".join(f'{x["prefix"]} ({", ".join(x["running"])})' for x in skipped)
                           + ". Close the apps and run `neutron setup` again.")
-    if failed:
-        step["detail"] = " ".join(filter(None, (step.get("detail"), "could not restore "
-                                                + ", ".join(failed) + ": run `neutron prefix provision "
-                                                "<prefix>` to see why.")))
+    problems = _provision_problems_detail(restored, failed, "Run `neutron prefix provision` with that path to try again.")
+    if problems:
+        step["detail"] = " ".join(filter(None, [step.get("detail"), *problems]))
     return step
 
 
@@ -19291,13 +19677,15 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     keep_test_builds (plain `update`, not `--runtime-version`): a prefix on a test build is left where
     it is and named with the command that moves it (_left_on_test_build).
     A prefix whose stamp already is the new runtime's is moved too when its menu entries pin another runtime
-    (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only."""
+    (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only.
+    One whose last provision did not finish (PROVISION_INCOMPLETE) is provisioned again."""
     moved, skipped, failed, left = [], [], [], []
     newest = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", "bin", "wine")
     for p in neutron_prefixes():
-        if not stamp_mismatch(p, newest) and not _pinned_elsewhere(p, version):
+        behind = stamp_mismatch(p, newest) or _pinned_elsewhere(p, version)
+        if not behind and not _provision_incomplete(p):
             continue
-        why = _left_on_test_build(p, version, online) if keep_test_builds else None
+        why = _left_on_test_build(p, version, online) if keep_test_builds and behind else None
         if why:
             left.append({"prefix": p, **why, "latest": version,
                          "command": _move_to_latest_command(p, version)})
@@ -19319,12 +19707,13 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     if left:
         detail.append("left on a test build: " + "; ".join(f'{x["prefix"]} ({x["runtime"]})' for x in left)
                       + ".")
+    detail += _provision_problems_detail(moved, failed, "Run `neutron update` again.")
     if detail:
         step["detail"] = " ".join(detail)
     return step
 
 
-def _prefixes_behind(version=None, left=()):
+def _prefixes_behind(version=None, left=(), busy=(), update="neutron update"):
     """Discovered prefixes whose stamp is not that of `version`: the runtime `neutron update` just
     installed and moved the prefixes to (the release GitHub marks Latest, or --runtime-version).
     Default, or when that runtime is not installed: the CLI's default runtime.
@@ -19333,7 +19722,9 @@ def _prefixes_behind(version=None, left=()):
     11.10-128, then plain `neutron update` to the Latest 11.10-127), the pre-release is still
     installed and newer, and this used to tell the user to move every prefix the update had just
     moved back onto it again. `command` pins the version whenever a plain `neutron prefix
-    provision` would pick a different runtime (it takes the newest installed)."""
+    provision` would pick a different runtime (it takes the newest installed).
+    `busy`: the ones update skipped because something is open in them ({"prefix", "running"}, _reprovision_prefixes).
+    Their `command` is `update` again, once that is closed, and `running` says what it is."""
     latest = version
     if not latest or not os.path.isfile(os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{latest}",
                                                      "bin", "wine")):
@@ -19354,6 +19745,10 @@ def _prefixes_behind(version=None, left=()):
         elif _pinned_elsewhere(p, latest):  # same stamp, menu entries launch another runtime (_pinned_elsewhere)
             out.append({"prefix": p, "runtime": ", ".join(_pinned_elsewhere(p, latest)),
                         "latest": latest, "command": f"{pin}neutron prefix provision {p}"})
+    open_in = {b["prefix"]: b["running"] for b in busy}
+    for e in out:
+        if e["prefix"] in open_in:
+            e.update(command=update, running=open_in[e["prefix"]])
     return out
 
 
@@ -19383,6 +19778,9 @@ def cmd_uninstall(args):
     logs, menu entries and icons, file associations, Collider's settings, the KWin script and rule,
     the `neutron`/`mudhut` commands. Prefixes -- the Adobe apps and their settings -- only when
     asked (a separate question; default keep). ntsync stays enabled."""
+    if _locked_elsewhere(NEUTRON_DATA_DIR) or any(_locked_elsewhere(p) for p in neutron_prefixes()):
+        die({"ok": False, "reason": "A Neutron setup or update is running. Wait for it to finish, then uninstall. "
+                                    "Nothing was removed."}, EX_RUNNING, args.json)
     owned = [os.path.join(NEUTRON_DATA_DIR, d) for d in
              ("runtimes", "microsoft", "bin", "collider", "accc", "mudhut-tools", "logs", "icon-stamps",
               "prefs-check", "superseded-desktop-entries", os.path.basename(PACKAGED_ASIDE_DIR))]
@@ -19415,16 +19813,25 @@ def cmd_uninstall(args):
     # 11-29). The record that the prefix is Neutron's (prefixes.json) stays with it, so the next setup finds it
     # and brings back its menu entries (_restore_kept_prefixes). Both go when the prefixes go.
     linked = sorted({t for p in prefixes for _l, t in _prefix_shared_links(p) if os.path.exists(t)})
+    # The same for a prefix that is not there now (its drive is not connected), whatever happens to the others. What it
+    # links to cannot be read, so the shared WebView2 copies all stay.
+    away = _prefixes_not_there()
+    webview2 = os.path.realpath(os.path.join(MICROSOFT_DIR, "webview2"))
+    for_away = [webview2] if away and os.path.isdir(webview2) else []
 
     def removal(keeping_prefixes):
         out = []
         for d in owned:
             if d in keep or not os.path.lexists(d):
                 continue
-            if keeping_prefixes and prefixes and d == NEUTRON_PREFIXES_JSON:
+            if (away or keeping_prefixes and prefixes) and d == NEUTRON_PREFIXES_JSON:
                 continue
-            out += _paths_outside(d, linked if keeping_prefixes else [])
+            out += _paths_outside(d, for_away + (linked if keeping_prefixes else []))
         return out
+
+    def kept_for(keeping_prefixes):
+        record = [NEUTRON_PREFIXES_JSON] if away or (prefixes and os.path.exists(NEUTRON_PREFIXES_JSON)) else []
+        return (sorted({*linked, *for_away}) + record) if keeping_prefixes else for_away + (record if away else [])
     del_prefixes = bool(getattr(args, "delete_prefixes", False))
     remove = removal(not del_prefixes)
     links = [os.path.join(LOCAL_BIN, n) for n in ("neutron", "mudhut")
@@ -19438,8 +19845,7 @@ def cmd_uninstall(args):
                         for n in ("neutron-adobe.xml", "neutron-file-icons.xml")) if os.path.exists(m)]
     plan = {"remove": remove + links + entries + icons + mime,
             "kept_because_a_prefix_is_inside": keep,
-            "kept_for_your_prefixes": [] if del_prefixes else
-            linked + ([NEUTRON_PREFIXES_JSON] if prefixes and os.path.exists(NEUTRON_PREFIXES_JSON) else [])}
+            "kept_for_your_prefixes": kept_for(not del_prefixes), "prefixes_not_there": away}
     if not getattr(args, "yes", False):
         if args.json or not sys.stdin.isatty():
             die({"ok": False, "reason": "pass --yes to uninstall", **plan,
@@ -19447,6 +19853,8 @@ def cmd_uninstall(args):
         print("[neutron] This removes:")
         for p in plan["remove"]:
             print("    " + p)
+        if away:
+            print("[neutron] Not there now (is the drive connected?), so what they need is kept: " + ", ".join(away))
         if input("[neutron] Uninstall Neutron? [y/N] ").strip().lower() not in ("y", "yes"):
             return EX_FAIL
         if prefixes and not del_prefixes:
@@ -19478,7 +19886,9 @@ def cmd_uninstall(args):
             EX_RUNNING, args.json)
     if del_prefixes:
         plan["remove"] = removal(False) + links + entries + icons + mime + prefixes
-        plan["kept_for_your_prefixes"] = []
+        plan["kept_for_your_prefixes"] = kept_for(False)
+    for p in away:
+        remember_prefix(p)                       # one that only a menu entry names: the entry goes
     # The KWin rule lives in kwinrulesrc next to the user's own rules: removed key by key.
     try:
         _kwin_home_rule_remove()
@@ -19503,8 +19913,13 @@ def cmd_uninstall(args):
         subprocess.run(["update-mime-database", os.path.join(DATA_HOME, "mime")],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     kept = [] if del_prefixes else prefixes
+    if del_prefixes and away:                    # the record stays, for the ones that are not there
+        for p in prefixes:
+            if not os.path.isdir(p):
+                forget_prefix(p)
     out = {"ok": not failed, "removed": len(plan["remove"]) - len(failed), "failed": failed,
            "prefixes_not_removed": kept, "kept_for_your_prefixes": plan["kept_for_your_prefixes"],
+           "prefixes_not_there": away,
            "note": "ntsync stays enabled (it is a system setting other Wine programs use too)"}
     if PACKAGED:
         # The package's own files (the CLI, Mud Hut, Collider in /usr or the Nix store) are the package manager's.
@@ -19517,7 +19932,9 @@ def cmd_uninstall(args):
         print(f"[neutron] Removed {out['removed']} items." + (f" Failed: {failed}" if failed else ""))
         for p in kept:
             print(f"[neutron] Kept prefix {p}.")
-        if kept and plan["kept_for_your_prefixes"]:
+        for p in away:
+            print(f"[neutron] {p} is not there now (is its drive connected?), so it and what it needs were kept.")
+        if (kept or away) and plan["kept_for_your_prefixes"]:
             print("[neutron] Kept what your prefixes need: " + ", ".join(plan["kept_for_your_prefixes"])
                   + ". `neutron setup` brings the rest back.")
         print("[neutron] " + out["note"] + ".")

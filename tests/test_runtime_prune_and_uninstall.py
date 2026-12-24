@@ -164,6 +164,33 @@ class Prune(FakeHome):
         self.call("--json", "runtime", "prune", "--yes")
         self.assertTrue(os.path.isdir(os.path.join(self.rt, ".dl-now")))
 
+    def test_the_runtime_of_a_prefix_whose_drive_is_away_is_kept(self):
+        # N10: its menu entry pins 150; the external drive is not connected while prune runs.
+        self.runtime("neutron-wine-11.10-150", 1000)
+        self.runtime("neutron-wine-11.10-153", 4000)
+        p = self.prefix("disk/Adobe", 1000)
+        other = self.prefix("disk/NoMenu", 1000)
+        self.menu_entry(p, "11.10-150")
+        shutil.move(os.path.join(self.home, "disk"), os.path.join(self.home, "away", "not", "connected"))
+        self.assertEqual(self.cli.neutron_prefixes(), [])
+        rc, text = self.call("--json", "runtime", "prune", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(sorted(os.listdir(self.rt)), ["neutron-wine-11.10-150", "neutron-wine-11.10-153"])
+        out = json.loads(text)
+        self.assertEqual(sorted(out["prefixes_not_there"]), sorted(map(os.path.realpath, (p, other))))
+        why = {k["version"]: k["used_by"] for k in out["kept"]}["11.10-150"]
+        self.assertIn("menu entries for", why[0])
+        self.assertIn("not there now", why[0])
+
+    def test_prune_warns_about_a_prefix_it_cannot_look_into(self):
+        self.runtime("neutron-wine-11.10-150", 1000)
+        self.runtime("neutron-wine-11.10-153", 4000)
+        shutil.rmtree(self.prefix("NoMenu", 1000))
+        rc, text = self.call("runtime", "prune", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("NoMenu", text)
+        self.assertIn("ot there now", text)
+
 
 class PrunePointReleases(FakeHome):
     """2026-12-03 (DECISIONS C908): `runtime list` called the published point releases 238.1 and the pre-releases

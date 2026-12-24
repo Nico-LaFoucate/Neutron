@@ -18,6 +18,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,32 @@ class Years(unittest.TestCase):
             new = self._app(p, 2026)
             rel = os.path.relpath(pinned, p)
             self.assertEqual(N._resolve_app_exe(p, rel), new)
+
+    def test_square_brackets_in_the_prefix_path_are_not_a_pattern(self):
+        # N14: `~/Adobe [work]` was read as a glob pattern, so no installed app but the profile's own year was found.
+        with tempfile.TemporaryDirectory() as t:
+            p = _prefix(t, "Adobe [work]*?")
+            new = self._app(p, 2026)
+            rel = os.path.relpath(self._app(p, 2024), p)
+            self.assertEqual(N._resolve_app_exe(p, rel), new)
+            self.assertEqual(len(N._app_exe_variants(p, rel)), 2)
+            os.makedirs(os.path.join(p, "drive_c", "Program Files", "Adobe", "Adobe Premiere Pro 2025"))
+            prefs = os.path.join(p, "drive_c", "users", "me", "AppData", "Roaming", "Adobe", "Premiere Pro", "25.0")
+            os.makedirs(prefs)
+            db = os.path.join(prefs, "Debug Database.txt")
+            open(db, "w").close()
+            self.assertEqual({l: (d, i) for l, d, i in N.find_debug_databases(p, "me")}["premiere"], (db, True))
+            self.assertEqual(N.find_debug_database(p, "me"), db)
+            self.assertEqual(N._display_fix_pref_dir(p, "me", "premiere"), prefs)
+            self.assertIn((os.path.join(p, "drive_c", "users", "me", "Desktop"), False), N._shortcut_dirs(p))
+            self.assertEqual([n for n, _a in N.ensure_photoshop_wintab(p)],
+                             ["Adobe Photoshop 2024", "Adobe Photoshop 2026"])
+
+    def test_no_prefix_path_is_globbed_unescaped(self):
+        with open(_CLI, encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(re.findall(r"glob\.glob\(os\.path\.join\((?:prefix|base, \"(?:Prem|\*)|base, sub|appsdir|dc|"
+                                    r"dest_root|src_root|plugin_dir)\b", src), [])
 
     def test_a_running_older_year_counts_as_running(self):
         with tempfile.TemporaryDirectory() as t:

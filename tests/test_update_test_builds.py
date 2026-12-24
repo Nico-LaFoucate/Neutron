@@ -15,6 +15,7 @@ Nothing here starts wine: runtimes are folders with a bin/wine and a share/wine/
 Run:  python3 tests/test_update_test_builds.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -495,6 +496,56 @@ def _run_update(args, cli_latest, prefixes_step=None, fetched=None, repo=None):
         rc = N.cmd_setup(args, updating=True)
     assert rc == N.EX_OK, out.getvalue()
     return out.getvalue()
+
+
+class RequestedRuntimeNotInstalled(unittest.TestCase):
+    """Tool review N34: `neutron update --runtime-version 11.10-999` with a typo, no network or a CLI too old for it
+    failed to install that runtime and then moved every prefix, test builds included, to the one recorded before."""
+
+    def _update(self, version, result):
+        calls, out = [], io.StringIO()
+        saved = {}
+        args = types.SimpleNamespace(json=True, install_prereqs=False, yes=False, from_dir=None, no_ntsync=True,
+                                     no_mudhut=True, no_collider=True, runtime_version=version, progress=False)
+        moved = {"step": "prefixes", "ok": True, "moved": [], "left": []}
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(out), \
+                mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0"}), \
+                mock.patch.object(N, "NEUTRON_REPO", t), mock.patch.object(N, "NEUTRON_DATA_DIR", t), \
+                mock.patch.object(N, "_setup_checks", return_value=([], [])), \
+                mock.patch.object(N, "prereq_plan", return_value={}), \
+                mock.patch.object(N, "_plan_with_ntsync", return_value={}), \
+                mock.patch.object(N, "_installed", return_value={"neutron_wine": "11.10-256", "installed_at": "x"}), \
+                mock.patch.object(N, "_installed_runtime_versions", return_value=["11.10-256"]), \
+                mock.patch.object(N, "_save_installed", side_effect=saved.update), \
+                mock.patch.object(N, "_gh_latest", return_value={"version": N.CLI_VERSION, "assets": {}}), \
+                mock.patch.object(N, "_install_cli", return_value=("/x/bin/neutron", N.CLI_VERSION)), \
+                mock.patch.object(N, "_link_on_path", return_value="linked"), \
+                mock.patch.object(N, "_install_runtime", side_effect=result), \
+                mock.patch.object(N, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
+                mock.patch.object(N, "_kwin_home_rule_remove", return_value=False), \
+                mock.patch.object(N, "_record_start_menu_programs_everywhere", return_value={}), \
+                mock.patch.object(N, "_reprovision_prefixes", side_effect=lambda v, *_a, **k: calls.append((v, k)) or moved), \
+                mock.patch.object(N, "_prefixes_behind", return_value=[{"prefix": "/p"}]):
+            N.cmd_setup(args, updating=True)
+        return json.loads(out.getvalue().strip().splitlines()[-1]), calls, saved
+
+    def test_no_prefix_moves_when_the_requested_runtime_is_not_there(self):
+        newer = N.RuntimeNeedsNewerCli({"ok": False, "min_cli": "9.9.9", "reason": "needs a newer CLI", "hint": "update"})
+        for failure in (RuntimeError("cannot fetch/parse manifest"), newer):
+            with self.subTest(failure=type(failure).__name__):
+                out, calls, saved = self._update("11.10-999", failure)
+                self.assertEqual(calls, [])
+                step = next(s for s in out["steps"] if s["step"] == "prefixes")
+                self.assertEqual(step["moved"], [])
+                self.assertIn("11.10-999", step["detail"])
+                self.assertEqual(out["prefixes_on_older_runtimes"], [], "it would tell to move them back by hand")
+                self.assertEqual(saved["neutron_wine"], "11.10-256")
+
+    def test_the_requested_runtime_and_a_plain_update_still_move_them(self):
+        _out, calls, _ = self._update("11.10-258", lambda *_a: ("11.10-258", "installed"))
+        self.assertEqual([(v, k["keep_test_builds"]) for v, k in calls], [("11.10-258", False)])
+        _out, calls, _ = self._update(None, RuntimeError("no network"))
+        self.assertEqual([(v, k["keep_test_builds"]) for v, k in calls], [("11.10-256", True)])
 
 
 class CliNeverDowngrades(unittest.TestCase):

@@ -151,13 +151,13 @@ class Reprovision(unittest.TestCase):
 
 class Provision(unittest.TestCase):
     """`prefix provision` (Collider's setup, and every prefix after `neutron update`) closes Adobe's
-    leftover helpers before it boots wine. It leaves the session alone while a third-party program
-    still runs in it."""
+    leftover helpers before it boots wine. While a third-party program still runs in the prefix it
+    refuses (tool review N6) and closes nothing."""
 
     class Reached(Exception):
         pass
 
-    def provision(self, procs):
+    def provision(self, procs, ends=None):
         fake = Fake(procs)
         fake.install()
         names = ("resolve_prefix", "resolve_wine", "remember_prefix", "event")
@@ -170,7 +170,7 @@ class Provision(unittest.TestCase):
             raise self.Reached()     # the first step after the sweep: stop here
         N.event = event
         try:
-            with self.assertRaises(self.Reached):
+            with self.assertRaises(ends or self.Reached):
                 N.cmd_prefix_provision(argparse.Namespace(path="/tmp/pfx", prefix=None, json=True))
         finally:
             for k, v in saved.items():
@@ -179,7 +179,7 @@ class Provision(unittest.TestCase):
         return fake.swept
 
     def test_no_sweep_while_third_party_runs(self):
-        self.assertFalse(self.provision({**PROCS, MH[0]: MH[1]}),
+        self.assertFalse(self.provision({**PROCS, MH[0]: MH[1]}, ends=SystemExit),
                          "provision closed the session under a running third-party program")
 
     def test_sweeps_leftovers(self):
