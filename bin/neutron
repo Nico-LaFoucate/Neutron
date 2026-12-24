@@ -8225,8 +8225,10 @@ def stage_natives(wine, prefix):
     if waiting:
         details.append("not staged: " + ", ".join(waiting))
     if broken:
+        ver = _runtime_version_of(wine)
         details = [f"{os.path.basename(rt)} is damaged ({', '.join(broken)} does not match "
-                   "its checksum); reinstall it with `neutron update`"]
+                   "its checksum); reinstall it with `neutron "
+                   + (f"runtime install --version {ver}`" if ver else "update`")]
     if kept:
         step["kept"] = kept
         details.append("left in place because it changed after Neutron staged it: " + ", ".join(kept))
@@ -9681,7 +9683,7 @@ def runtime_usage():
         if name.startswith(".dl-"):
             r["leftover_download"] = True       # an install that never finished (cmd_runtime_install)
             r["version"] = None
-            if time.time() - os.path.getmtime(path) < 86400:
+            if not name.startswith(".dl-pruned-") and time.time() - os.path.getmtime(path) < 86400:
                 r["used_by"].append("a download from the last 24 hours, maybe still running")
         elif not (ver and ver in versions) or _runtime_published(ver) is False:
             r["used_by"].append("not a released build; left alone")
@@ -9749,12 +9751,18 @@ def cmd_runtime_prune(args):
         if _processes_under(r["path"]):          # started since we looked
             failed.append("%s: in use" % r["path"])
             continue
+        doomed = r["path"]
         try:
-            shutil.rmtree(r["path"])
+            # Renamed first: an interrupted deletion leaves a folder the next prune removes, never a runtime with a part
+            # of its files.
+            if not r.get("leftover_download"):
+                doomed = os.path.join(NEUTRON_RUNTIMES_DIR, ".dl-pruned-%s-%d" % (r["name"], os.getpid()))
+                os.rename(r["path"], doomed)
+            shutil.rmtree(doomed)
             removed.append(r["path"])
             freed += r["bytes"]
         except OSError as e:
-            failed.append("%s: %s" % (r["path"], e))
+            failed.append("%s: %s" % (doomed, e))
     out = {"ok": not failed, "removed": removed, "failed": failed, "freed_bytes": freed,
            "kept": plan["kept"]}
     if args.json:
@@ -9907,6 +9915,52 @@ def _safe_extract(tar, path):
 RUNTIME_ORIGIN_FILE = ".neutron-origin.json"
 
 
+def _count_files(root):
+    """The files in a runtime, without the install record itself."""
+    return sum(len(files) for _d, _dirs, files in os.walk(root)) \
+        - os.path.lexists(os.path.join(root, RUNTIME_ORIGIN_FILE))
+
+
+def _runtime_origin(root):
+    try:
+        with open(os.path.join(root, RUNTIME_ORIGIN_FILE)) as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _runtime_damage(root):
+    """Why an installed runtime has to be installed again, in a few words, or None: files are missing against its install
+    record, or one of the DLLs provision copies into the prefixes does not match its checksum. A runtime installed before
+    the record had a file count is judged by _runtime_integrity_checks."""
+    try:
+        with open(os.path.join(root, "share", "neutron", "natives.json")) as f:
+            rows = json.load(f).get("files", [])
+        bad = [row["file"] for row in rows if _sha256_file(os.path.join(root, row["file"])) != row["sha256"]]
+        if bad:
+            return "%s does not match its checksum" % ", ".join(os.path.basename(b) for b in bad)
+    except FileNotFoundError:
+        pass                                     # counted below
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return "its natives.json cannot be read"
+    want = _runtime_origin(root).get("files")
+    if isinstance(want, int):
+        gone = want - _count_files(root)
+        return "%d of its files are missing" % gone if gone > 0 else None
+    bad = [name for name, ok, _detail in _runtime_integrity_checks(os.path.join(root, "bin", "wine")) if not ok]
+    return "files are missing (%s)" % ", ".join(bad) if bad else None
+
+
+def _sync_tree(path):
+    """Have everything written to `path`'s file system on the disk, so that a power loss after the rename that puts a
+    runtime in place cannot leave it with empty files."""
+    try:
+        subprocess.run(["sync", "-f", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"sync: {e}")
+
+
 def cmd_runtime_install(args):
     """Download + verify + unpack a neutron-wine release so `launch` runs the
     patched, Neutron-owned wine. Resolves the release manifest (download URL +
@@ -9970,13 +10024,21 @@ def cmd_runtime_install(args):
         return (os.path.isfile(os.path.join(d, "bin", "wine"))
                 or os.path.isfile(os.path.join(d, "bin", "wine64")))
 
-    if _has_wine(install_dir) and not args.force:
+    damage = _runtime_damage(install_dir) if _has_wine(install_dir) and not args.force else None
+    if damage:
+        if _processes_under(install_dir):
+            die({"ok": False, "version": version,
+                 "reason": f"{name} is damaged ({damage}) and in use; close the Adobe apps and other programs that run "
+                           "on it, then try again to install it anew"}, EX_RUNNING, args.json)
+        log(f"{name} is damaged ({damage}); installing it again")
+    elif _has_wine(install_dir) and not args.force:
         if getattr(args, "origin", None) == "published":
             # Installed earlier as a test build, now what the release channel installs (a lab copy
             # of a build that was then published): it counts as published from now on.
+            rec = _runtime_origin(install_dir)
             try:
                 with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
-                    json.dump({"version": version, "origin": "published"}, f)
+                    json.dump({**rec, "version": version, "origin": "published"}, f)
             except OSError:
                 pass
         emit({"ok": True, "status": "already-installed", "version": version,
@@ -10053,20 +10115,30 @@ def cmd_runtime_install(args):
             die({"ok": False,
                  "reason": f"archive root '{unpack_root}' has no bin/wine"},
                 EX_FAIL, args.json)
-        if os.path.isdir(install_dir):
-            shutil.rmtree(install_dir, ignore_errors=True)
-        shutil.move(unpacked, install_dir)
         # Where it came from, for `neutron update` (_runtime_published): from the release channel
         # (setup/update) or a release on GitHub = a published build; any other manifest's download
         # (a lab build's file://, someone's server) = a test build that update leaves alone.
         origin = getattr(args, "origin", None) or (
             "published" if art_url.startswith(f"https://github.com/{repo}/releases/download/")
             else "local")
+        # With the number of its files, which _runtime_damage compares.
         try:
-            with open(os.path.join(install_dir, RUNTIME_ORIGIN_FILE), "w") as f:
-                json.dump({"version": version, "origin": origin}, f)
+            with open(os.path.join(unpacked, RUNTIME_ORIGIN_FILE), "w") as f:
+                json.dump({"version": version, "origin": origin, "files": _count_files(unpacked)}, f)
         except OSError:
             pass
+        # In place by a rename, complete or not at all. The old folder is renamed away first (into `tmp`, deleted below)
+        # and back when the rename fails: deleting it in place could leave a part of it, and the new one went inside.
+        _sync_tree(unpacked)
+        old = os.path.join(tmp, "old") if os.path.lexists(install_dir) else None
+        if old:
+            os.rename(install_dir, old)
+        try:
+            os.rename(unpacked, install_dir)
+        except OSError:
+            if old:
+                os.rename(old, install_dir)
+            raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
