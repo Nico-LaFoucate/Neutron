@@ -12888,6 +12888,10 @@ def cmd_apps(args):
             programs.append({"id": "program-" + prog["id"], "name": prog["name"], "kind": "program",
                              "accent": PROGRAM_ACCENT, "version": None, "export": False, "installed": True,
                              "exe": now["path"], "running": bool(pid), "pid": pid,
+                             # False: `pid` only runs from the program's folder. That is the program itself when its
+                             # entry is a launcher (Filmora), else a helper, which can outlive it. Collider decides by
+                             # what it watched.
+                             "own_exe": _proc_win_exe(pid).lower() in _program_own_exes(prefix, now) if pid else None,
                              "icon": _program_icon_uri(prefix, now), "needs_dotnet": _program_needs_dotnet(now)})
         programs.sort(key=lambda a: a["name"].lower())
     out = {"ok": True, "prefix": prefix or None, "apps": apps, "programs": programs,
@@ -16459,10 +16463,7 @@ def _program_pids(prefix):
     Start-menu and desktop entries differ only in a --src argument)."""
     progs = []
     for p in _load_programs(prefix):
-        now = _program_now(prefix, p)
-        exe = now["exe"].replace("\\", "/").lower()
-        # A launcher entry that names its program (Harmony's `wstart.exe HarmonyPremium.exe`) is that program running.
-        launched = (_program_launched_exe(prefix, now) or "").replace("\\", "/").lower()
+        exe, launched = _program_own_exes(prefix, _program_now(prefix, p))
         progs.append((p["id"], exe, _program_folder(exe), launched))
     out = {}
     for pid, _comm, is_app in _prefix_procs(prefix):
@@ -16482,6 +16483,12 @@ def _program_pids(prefix):
                 for i, _e in owners:
                     out.setdefault(i, pid)
     return out
+
+
+def _program_own_exes(prefix, now):
+    """(its exe, the exe its launcher entry names or "") of a program from _program_now, as _proc_win_exe has them in
+    lower case. Harmony's `wstart.exe HarmonyPremium.exe` running as HarmonyPremium.exe is that program running."""
+    return tuple((e or "").replace("\\", "/").lower() for e in (now["exe"], _program_launched_exe(prefix, now)))
 
 
 def _running_program_ids(prefix):

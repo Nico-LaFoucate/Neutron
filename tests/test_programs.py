@@ -547,6 +547,22 @@ class Programs(unittest.TestCase):
         progs = self.programs_list([(9, app)])
         self.assertEqual((progs["wondershare-filmora-16"]["running"], progs["wondershare-filmora-16"]["pid"]), (True, 9))
 
+    def test_apps_says_whether_the_program_itself_runs_or_only_something_from_its_folder(self):
+        self.install(writes=self.filmora)
+        folder = self.FILMORA.replace("\\", "/")
+
+        def running(*procs):
+            out, exes = io.StringIO(), dict(procs)
+            with mock.patch.object(self.cli, "_prefix_procs", return_value=[(p, "x.exe", True) for p, _e in procs]), \
+                    mock.patch.object(self.cli, "_proc_win_exe", side_effect=lambda pid: exes[pid]), redirect_stdout(out):
+                self.cli.main(["--json", "apps", "--prefix", self.prefix])
+            p = {p["id"]: p for p in json.loads(out.getvalue())["programs"]}["program-wondershare-filmora-16"]
+            return p["running"], p["pid"], p["own_exe"]
+        helper = (9, folder + "/16.0.12.22388/Updater.exe")
+        self.assertEqual(running(helper), (True, 9, False))
+        self.assertEqual(running(helper, (10, folder + "/Wondershare Filmora Launcher.exe")), (True, 10, True))
+        self.assertEqual(running(), (False, None, None))
+
     def capcut(self):
         """CapCut 9.7: Start-menu and desktop entries for one launcher, differing only in a --src argument; the launcher
         starts the app from a version folder below it and exits 0."""
