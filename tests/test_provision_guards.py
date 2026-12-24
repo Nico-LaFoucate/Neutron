@@ -4,6 +4,8 @@
 N5: the full provision always ended {"ok": true}, exit 0. A wineboot that failed or ran past its limit, Microsoft files
 that could not be downloaded and a damaged runtime DLL were only visible in one step of a long report, so `update`,
 Collider and Mud Hut said the prefix was ready.
+N7: two provisions of one prefix, or two setups/updates, ran at once: the second closed the first one's Wine session in
+the middle of wineboot or a Microsoft installer, and both reported success.
 
 Nothing here starts Wine: every step of the recipe that would is replaced, and `wine` is a shell script.
 Run:  python3 tests/test_provision_guards.py
@@ -16,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -204,6 +207,72 @@ class FailedSteps(Base):
         self.provision()
         step, calls = self.update({})
         self.assertEqual((calls, step["ok"]), ([], True))
+
+
+class Locks(Base):
+    def held_elsewhere(self, folder):
+        """Another process holds the lock of `folder` (the kernel drops it when that process ends)."""
+        os.makedirs(folder, exist_ok=True)
+        r, w = os.pipe()
+        child = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys,time\n"
+                                  "fcntl.flock(os.open(sys.argv[1], os.O_RDONLY), fcntl.LOCK_EX)\n"
+                                  "os.write(int(sys.argv[2]), b'x')\ntime.sleep(60)", folder, str(w)], pass_fds=(w,))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        os.close(w)
+        self.assertEqual(os.read(r, 1), b"x")
+        os.close(r)
+        return child
+
+    def test_a_second_provision_of_the_prefix_is_refused(self):
+        with mock.patch.object(self.cli, "cmd_teardown") as teardown:
+            child = self.held_elsewhere(self.p)
+            rc, out = self.provision()
+            self.assertEqual((rc, out["ok"]), (self.cli.EX_RUNNING, False), out)
+            self.assertIn("already being set up", out["reason"])
+            self.assertFalse(self.ran(), "wine was started beside the other provision")
+            teardown.assert_not_called()
+            other = self.prefix("Programs")
+            self.assertEqual(self.provision(other)[0], 0, "another prefix is not affected")
+            child.kill()
+            child.wait()
+            self.assertEqual(self.provision()[0], 0, "a dead holder leaves no lock")
+
+    def test_the_lock_leaves_no_file_behind(self):
+        self.provision()
+        self.assertFalse([n for n in os.listdir(self.p) if "lock" in n])
+
+    def test_a_provision_makes_the_prefix_busy_for_update_and_launch(self):
+        self.held_elsewhere(self.p)
+        self.assertEqual(self.cli._busy_for_provision(self.p), ["Neutron, setting this prefix up"])
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(buf), self.assertRaises(SystemExit) as e:
+            self.cli.main(["--json", "launch", "photoshop", "--prefix", self.p])
+        self.assertEqual(e.exception.code, self.cli.EX_RUNNING)
+        self.assertIn("being set up", json.loads(buf.getvalue())["reason"])
+
+    def test_a_second_setup_update_or_runtime_install_is_refused(self):
+        self.held_elsewhere(self.cli.NEUTRON_DATA_DIR)
+        no = ["--no-mudhut", "--no-collider", "--no-ntsync"]
+        for argv in (["setup", *no], ["update", *no], ["runtime", "install", "--version", "11.10-999"]):
+            buf = io.StringIO()
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, self.env), redirect_stdout(buf), \
+                    mock.patch.object(self.cli, "_setup_checks", return_value=([], [])), \
+                    mock.patch.object(self.cli, "prereq_plan", return_value={}), \
+                    mock.patch.object(self.cli, "_plan_with_ntsync", return_value={}), \
+                    mock.patch.object(self.cli, "_install_cli", side_effect=AssertionError("started")), \
+                    mock.patch.object(self.cli, "_gh_latest", side_effect=AssertionError("started")), \
+                    mock.patch.object(self.cli, "ms_fetch", side_effect=AssertionError("started")), \
+                    mock.patch.object(self.cli, "_download", side_effect=AssertionError("started")):
+                with self.assertRaises(SystemExit) as e:
+                    self.cli.main(["--json", *argv])
+                self.assertEqual(e.exception.code, self.cli.EX_RUNNING)
+                self.assertIn("Another Neutron setup or update is running", json.loads(buf.getvalue())["reason"])
+
+    def test_setup_installs_the_runtime_under_its_own_lock(self):
+        self.assertTrue(self.cli._lock_folder(self.home))
+        self.assertTrue(self.cli._lock_folder(self.home))
+        self.assertFalse(self.cli._locked_elsewhere(self.home))
 
 
 if __name__ == "__main__":

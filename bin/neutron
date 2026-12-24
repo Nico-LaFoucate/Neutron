@@ -2228,6 +2228,70 @@ def _mudhut_busy_sentence(info):
             % (what, " (%s)" % ", ".join(names) if names else ""))
 
 
+# One provision per prefix, and one setup, update or runtime install at a time: a lock (flock) on the folder itself, so
+# there is no lock file to clean up and it moves with the prefix. The kernel drops it when the process ends, however it
+# ends, and nothing the process starts inherits it. Two provisions at once used to close each other's Wine session.
+_HELD_LOCKS = {}            # real path of the folder -> the open descriptor, kept until this process ends
+BUSY_PROVISION = "Neutron, setting this prefix up"
+
+
+def _lock_folder(path, wait=1.0):
+    """Lock `path` for the rest of this process; False when another process still holds it after `wait` seconds (a
+    moment by default: _locked_elsewhere() takes the lock while it looks). True as well when the folder cannot be locked
+    at all (a network file system without locks): then nothing is guarded, as before."""
+    import fcntl
+    real = os.path.realpath(path)
+    if real in _HELD_LOCKS:
+        return True
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return True
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _HELD_LOCKS[real] = fd
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return False
+            time.sleep(0.1)
+        except OSError:
+            os.close(fd)
+            return True
+
+
+def _locked_elsewhere(path):
+    """True while another process holds _lock_folder(path)."""
+    import fcntl
+    real = os.path.realpath(path)
+    if real in _HELD_LOCKS:
+        return False
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)                    # drops the lock taken to look
+
+
+def _lock_setup(as_json):
+    """One setup, update or runtime install at a time; dies when another one is running."""
+    os.makedirs(NEUTRON_DATA_DIR, exist_ok=True)
+    if not _lock_folder(NEUTRON_DATA_DIR):
+        die({"ok": False, "reason": "Another Neutron setup or update is running. Wait for it to finish, then try again. "
+                                    "Nothing was changed."}, EX_RUNNING, as_json)
+
+
 def cmd_prefix_list(args):
     """`neutron --json prefix list`: Neutron's own prefixes (the ones `prefix provision` recorded,
     plus any prefix a Neutron menu entry launches), the one list `update` acts on. Mud Hut's
@@ -8231,6 +8295,10 @@ def cmd_prefix_provision(args):
     wine, is_neutron = resolve_wine()
     if not wine:
         die({"ok": False, "reason": NO_RUNTIME_MSG}, EX_DEP, args.json)
+    if not _lock_folder(prefix):
+        die({"ok": False, "prefix": prefix,
+             "reason": "this prefix is already being set up by another Neutron command. Wait for it to finish, then try "
+                       "again. Nothing was changed."}, EX_RUNNING, args.json)
     remember_prefix(prefix)
 
     steps = []
@@ -9871,6 +9939,7 @@ def cmd_runtime_install(args):
              args.json)
         return EX_OK
 
+    _lock_setup(args.json)
     os.makedirs(dest_root, exist_ok=True)
     # Work on the target filesystem so the final move is a fast rename and a big
     # download can't overflow a small /tmp tmpfs.
@@ -10450,6 +10519,11 @@ def cmd_launch(args):
     if _mh is not None:
         die({"launched": False, "app": args.app, "reason": _mudhut_busy_sentence(_mh),
              "update_in_progress": _mh}, EX_RUNNING, args.json)
+    # The same while `prefix provision` (or `update`) works in it: it replaces DLLs and restarts the Wine session.
+    if _locked_elsewhere(prefix):
+        die({"launched": False, "app": args.app,
+             "reason": "Neutron is updating this prefix: it is being set up for the installed Wine version. Wait for that "
+                       "to finish, then open the app again."}, EX_RUNNING, args.json)
 
     gpu_mode = "gpu"
     if args.software:
@@ -18664,6 +18738,7 @@ def cmd_setup(args, updating=False):
         die({"ok": False, "reason": "; ".join(problems + ([plan["how"]] if PACKAGED and plan.get("how") else [])),
              "warnings": warnings, "prereqs": plan, **({"installed_by": packaged_info()} if PACKAGED else {})},
             EX_DEP, args.json)
+    _lock_setup(args.json)
     for w in warnings:
         log("⚠️  " + w)
     src = os.path.abspath(args.from_dir) if getattr(args, "from_dir", None) else None
@@ -19050,13 +19125,15 @@ def _move_to_latest_command(prefix, latest):
 
 def _busy_for_provision(prefix):
     """What runs in this prefix that a provision would disturb ([] when nothing): an Adobe app, a program, a
-    third-party program (a plugin's own app; provisioning would close its session), or Mud Hut updating Adobe apps
-    (provisioning would boot wine beside the installer)."""
+    third-party program (a plugin's own app; provisioning would close its session), Mud Hut updating Adobe apps
+    (provisioning would boot wine beside the installer), or another provision."""
     running = _running_app_ids(prefix) + _running_program_ids(prefix) + _third_party_names(prefix)
     if running:
         return running
     _mh = mudhut_busy(prefix)
-    return ["Mud Hut " + (_mh.get("command") or "update")] if _mh is not None else []
+    if _mh is not None:
+        return ["Mud Hut " + (_mh.get("command") or "update")]
+    return [BUSY_PROVISION] if _locked_elsewhere(prefix) else []
 
 
 _PROVISION_PROBLEMS = {}        # prefix -> what its last _provision_quietly could not do, for the step's detail
