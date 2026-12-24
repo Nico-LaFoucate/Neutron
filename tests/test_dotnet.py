@@ -430,9 +430,11 @@ class DotnetTest(unittest.TestCase):
         pids = os.path.join(self.home, "pids")
         wine = os.path.join(self.home, "wine")
         with open(wine, "w") as f:
-            f.write("#!/bin/sh\nsleep 60 &\necho $! > %s.part\nmv %s.part %s\nwait\n" % (pids, pids, pids))
+            f.write("#!/bin/bash\n(exec -a 'C:\\\\x\\\\Setup.exe' sleep 60) &\necho $! > %s.part\nmv %s.part %s\nwait\n"
+                    % (pids, pids, pids))
         os.chmod(wine, 0o755)
-        other = subprocess.Popen(["sleep", "60"], env={**os.environ, "WINEPREFIX": self.prefix})      # an app of the user's
+        other = subprocess.Popen(["C:\\Tool\\tool.exe", "60"], executable="/usr/bin/sleep",       # an app of the user's
+                                 env={**os.environ, "WINEPREFIX": self.prefix})
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
         self.assertIsNone(self.cli._wine_run(wine, self.prefix, ["setup.exe"], timeout=1))
@@ -450,7 +452,8 @@ class DotnetTest(unittest.TestCase):
         with mock.patch.object(fcntl, "flock", side_effect=OSError(95, "Operation not supported")):
             rc, result, _regs, _runs = self.run_dotnet()
         self.assertEqual((rc, result["status"]), (self.cli.EX_OK, "installed"))
-        with mock.patch.object(fcntl, "flock", side_effect=BlockingIOError(11, "busy")):
+        with mock.patch.object(fcntl, "flock", side_effect=BlockingIOError(11, "busy")), \
+                mock.patch.object(self.cli, "_refuse_while_set_up"):                 # it has a lock of its own
             rc, result, _regs, runs = self.run_dotnet_again()
         self.assertEqual((rc, runs), (self.cli.EX_FAIL, []))
         self.assertIn("already being added", result["reason"])

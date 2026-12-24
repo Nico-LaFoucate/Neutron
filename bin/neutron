@@ -2245,15 +2245,18 @@ def mudhut_job(prefix):
     return busy if busy is not None else _mudhut_holds(prefix, "job.lock")
 
 
+# Neutron's own copy, a package's (.mudhut-wrapped on Nix) or one built from source.
+_MUDHUT_EXE_RE = re.compile(r"mudhut|\.mudhut-wrapped")
+
+
 def _mudhut_at_work():
     """Whether Mud Hut runs a job in ANY prefix: a first install's prefix is recorded only when the install ends. True
     when a Mud Hut has a job's lock open, or when anything has one of its downloads open."""
     if _files_open_in(os.path.join(CACHE_HOME, "mudhut")):
         return True
     for pid in (p for p in os.listdir("/proc") if p.isdigit()):
-        # Neutron's own copy, a package's (.mudhut-wrapped on Nix) or one built from source. One with another cache
-        # folder is not this Neutron's.
-        if not re.fullmatch(r"mudhut|\.mudhut-wrapped", os.path.basename(_proc_exe_path(pid)).replace(" (deleted)", "")):
+        # One with another cache folder is not this Neutron's.
+        if not _MUDHUT_EXE_RE.fullmatch(os.path.basename(_proc_exe_path(pid)).replace(" (deleted)", "")):
             continue
         cache = _proc_env_var(pid, "XDG_CACHE_HOME") or os.path.join(_proc_env_var(pid, "HOME") or "", ".cache")
         if os.path.realpath(cache) != os.path.realpath(CACHE_HOME):
@@ -2274,7 +2277,7 @@ def _called_by_mudhut(prefix):
     for pid in _self_and_ancestors() - {os.getpid()}:
         try:
             with open("/proc/%d/comm" % pid) as f:
-                if f.read().strip() == "mudhut":
+                if _MUDHUT_EXE_RE.fullmatch(f.read().strip()):
                     return True
             fds = os.listdir("/proc/%d/fd" % pid)
         except OSError:
@@ -2300,6 +2303,7 @@ def _mudhut_busy_sentence(info, then="open the app again"):
 # One provision per prefix, and one setup, update or runtime install at a time: a lock (flock) on the folder itself, so
 # there is no lock file to clean up and it moves with the prefix. The kernel drops it when the process ends, however it
 # ends, and nothing the process starts inherits it. Two provisions at once used to close each other's Wine session.
+# _PrefixHold is the other lock of a prefix, on its drive_c: short, and waited for instead of refused.
 _HELD_LOCKS = {}            # real path of the folder -> the open descriptor, kept until this process ends
 BUSY_PROVISION = "Neutron, setting this prefix up"
 
@@ -2354,11 +2358,13 @@ def _locked_elsewhere(path):
 
 
 def _refuse_while_set_up(prefix, as_json):
-    """Dies while another process provisions this prefix: for the commands that install into it or remove it."""
+    """Dies while another process provisions this prefix, and waits for a teardown that is ending its Wine session: for
+    the commands that install into it or remove it."""
     if _locked_elsewhere(prefix):
         die({"ok": False, "prefix": prefix,
              "reason": "this prefix is being set up by another Neutron command. Wait for it to finish, then try again. "
                        "Nothing was changed."}, EX_RUNNING, as_json)
+    _PrefixHold(prefix, exclusive=False, wait=PREFIX_HOLD_WAIT).close()
 
 
 def _lock_setup(as_json):
@@ -6610,10 +6616,16 @@ def _just_opened(names):
                          "was" if len(names) == 1 else "were")}
 
 
+PREFIX_HOLD_WAIT = 60          # seconds; a launch and the end of a teardown take a few
+
+
 class _PrefixHold:
-    """A flock on the prefix's own folder, which keeps a launch and the end of a teardown apart: shared while `launch`
+    """A flock on the prefix's drive_c, which keeps a launch and the end of a teardown apart: shared while `launch`
     gets an app ready, exclusive while a teardown ends the Wine session. 2026-12-23: the last app's teardown runs
     after every normal close from Collider, so an app opened right after it was killed while it started.
+    Not on the prefix's own folder: that lock is a provision's (_lock_folder), which takes minutes, so what meets it is
+    refused, while this one is waited for. A provision waits for this one too, after it has its own; a launch asks for
+    the provision's again once it has this one. So of the two at least one sees the other.
 
     `held` is False only when somebody else has it; a file system without flock is no reason to stop. The kernel drops
     it when the process ends, and no program started meanwhile inherits it."""
@@ -6622,7 +6634,7 @@ class _PrefixHold:
         import fcntl
         self.fd, self.held = None, True
         try:
-            self.fd = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY)
+            self.fd = os.open(os.path.join(prefix, "drive_c"), os.O_RDONLY | os.O_DIRECTORY)
         except OSError:
             return
         end = time.monotonic() + wait
@@ -6680,7 +6692,7 @@ def _sweep_if_last(args, prefix, app_id, others):
     kept = _third_party_names(prefix)
     if mudhut_busy(prefix) is not None:
         kept.append("Mud Hut")
-    elif _neutron_at_work(prefix):
+    elif _neutron_at_work(prefix) or _locked_elsewhere(prefix):
         kept.append("another Neutron command")
     if kept:
         log(f"teardown[{app_id}]: last Adobe app out, but {', '.join(kept)} still running -- not sweeping")
@@ -6853,7 +6865,9 @@ def cmd_teardown(args, _emitted=False):
         # The runtime its apps were launched with. Not inside another command: a provision that moves the prefix to a
         # newer runtime closes the session here first, and must go on with the runtime it was asked for.
         follow_menu_runtime(prefix)
-    wine, _ = resolve_wine()
+    # `own_runtime`: a command that closes several prefixes, each with the runtime it is on and none switched to it.
+    menu = _menu_runtime(prefix) if getattr(args, "own_runtime", False) else None
+    wine = menu[1] if menu else resolve_wine()[0]
     env = dict(os.environ, WINEPREFIX=prefix)
     import time as _t
 
@@ -6908,7 +6922,8 @@ def cmd_teardown(args, _emitted=False):
         sorted({_proc_program(pid).rsplit("/", 1)[-1] for pid, _comm in _open_work_procs(prefix) if pid not in seen})
     hold = _PrefixHold(prefix, exclusive=True)
     new = opened()
-    if new or (getattr(args, "sweep", False) and (not hold.held or _neutron_at_work(prefix))):
+    if new or (getattr(args, "sweep", False) and (
+            not hold.held or _neutron_at_work(prefix) or _locked_elsewhere(prefix))):
         hold.close()
         res = {**_just_opened(new or ["An app"]), "killed": len(before) - len(_prefix_procs(prefix))}
         if not _emitted:
@@ -8767,12 +8782,19 @@ def cmd_prefix_provision(args):
         die({"ok": False, "prefix": prefix,
              "reason": "this prefix is already being set up by another Neutron command. Wait for it to finish, then try "
                        "again. Nothing was changed."}, EX_RUNNING, args.json)
+    # An app that is being opened may have no process yet, and a teardown may still be ending the last session.
+    quiet = _PrefixHold(prefix, exclusive=True, wait=PREFIX_HOLD_WAIT)
+    quiet.close()
+    if not quiet.held and not by_mudhut:
+        die({"ok": False, "prefix": prefix,
+             "reason": "an app is being opened in this prefix. Try again when it is closed. Nothing was changed."},
+            EX_RUNNING, args.json)
     running = [] if by_mudhut else _busy_for_provision(prefix)
     if running:
         why = ("Mud Hut is working in this prefix. Wait for it to finish, then try again."
                if running[0].startswith("Mud Hut ") else
                "close %s first: this replaces files that everything open in the prefix uses."
-               % ", ".join(_busy_names(running)))
+               % ", ".join(_busy_names(running, prefix)))
         if set(running) <= set(_third_party_names(prefix)):      # nothing with a document in it: maybe no window at all
             why += " If it has no window, `neutron teardown --prefix %s` closes it." % _sh(prefix)
         die({"ok": False, "prefix": prefix, "running": running, "reason": why + " Nothing was changed."},
@@ -9617,7 +9639,8 @@ def cmd_prefix_remove(args):
             return EX_OK
     if _prefix_procs(prefix):
         # Only Wine's own processes are left (the wineserver lingers a few seconds after the last program).
-        cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None), _emitted=True)
+        cmd_teardown(argparse.Namespace(prefix=prefix, json=True, force=False, grace=25, app=None, own_runtime=True),
+                     _emitted=True)
         left = sorted({c for _p, c, _a in _prefix_procs(prefix)})
         if left:
             die({"ok": False, "prefix": prefix, "running": left,
@@ -11082,22 +11105,23 @@ def cmd_launch(args):
                        + ". Pass --prefix, or select one in Collider."},
             EX_BADPREFIX, args.json)
 
-    # A teardown is ending this prefix's Wine session (the last app has just closed): wait for that, a few seconds.
-    # Held until the app has started, so that no teardown begins to end the session under it.
-    hold = _PrefixHold(prefix, exclusive=False, wait=60)
-
-    # 🔒 Mud Hut is installing, updating or rolling back Adobe apps here: refuse. Starting an app
-    # now would run beside Adobe's installer rewriting it, and the update refuses to start (or
-    # its rollback cannot finish) while an app is open.
-    _mh = mudhut_busy(prefix)
-    if _mh is not None:
-        die({"launched": False, "app": args.app, "reason": _mudhut_busy_sentence(_mh),
-             "update_in_progress": _mh}, EX_RUNNING, args.json)
-    # The same while `prefix provision` (or `update`) works in it: it replaces DLLs and restarts the Wine session.
-    if _locked_elsewhere(prefix):
-        die({"launched": False, "app": args.app,
-             "reason": "Neutron is updating this prefix: it is being set up for the installed Wine version. Wait for that "
-                       "to finish, then open the app again."}, EX_RUNNING, args.json)
+    hold = None
+    for _ in range(2):                 # asked before the wait, to refuse at once, and again after it (_PrefixHold)
+        # 🔒 Mud Hut is installing, updating or rolling back Adobe apps here: refuse. Starting an app
+        # now would run beside Adobe's installer rewriting it, and the update refuses to start (or
+        # its rollback cannot finish) while an app is open.
+        _mh = mudhut_busy(prefix)
+        if _mh is not None:
+            die({"launched": False, "app": args.app, "reason": _mudhut_busy_sentence(_mh),
+                 "update_in_progress": _mh}, EX_RUNNING, args.json)
+        # The same while `prefix provision` (or `update`) works in it: it replaces DLLs and restarts the Wine session.
+        if _locked_elsewhere(prefix):
+            die({"launched": False, "app": args.app,
+                 "reason": "Neutron is updating this prefix: it is being set up for the installed Wine version. Wait for "
+                           "that to finish, then open the app again."}, EX_RUNNING, args.json)
+        # A teardown is ending this prefix's Wine session (the last app has just closed): wait for that, a few seconds.
+        # Held until the app has started, so that no teardown begins to end the session under it.
+        hold = hold or _PrefixHold(prefix, exclusive=False, wait=PREFIX_HOLD_WAIT)
 
     gpu_mode = "gpu"
     if args.software:
@@ -19979,7 +20003,7 @@ def cmd_setup(args, updating=False):
         for p in out.get("prefixes_on_older_runtimes", []):
             if p.get("running"):
                 print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}, because something is open in "
-                      f"it ({', '.join(_busy_names(p['running']))}); close it, then run: {p['command']}")
+                      f"it ({', '.join(_busy_names(p['running'], p['prefix']))}); close it, then run: {p['command']}")
                 continue
             print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}; move it to "
                   f"{p['latest']} with: {p['command']}")
@@ -20176,10 +20200,12 @@ def _busy_for_provision(prefix):
 _PROVISION_PROBLEMS = {}        # prefix -> what its last _provision_quietly could not do, for the step's detail
 
 
-def _busy_names(running):
-    """_busy_for_provision's list in the words a user knows: "photoshop" -> "Photoshop"."""
-    return [APP_PROFILES[a]["name"].replace(" (experimental)", "") if a in APP_PROFILES else a[len("program-"):]
-            if a.startswith("program-") else a for a in running]
+def _busy_names(running, prefix):
+    """What _running_app_ids, _running_program_ids and _third_party_names give, in the words a user knows:
+    "photoshop" -> "Photoshop", a program by its menu entry's name."""
+    names = {**{a: p["name"].replace(" (experimental)", "") for a, p in APP_PROFILES.items()},
+             **{"program-" + p["id"]: p.get("name") or p["id"] for p in _load_programs(prefix)}}
+    return [names.get(a, a) for a in running]
 
 
 def _provision_quietly(prefix, version):
@@ -20475,15 +20501,13 @@ def cmd_uninstall(args):
     busy = {p: _running_app_ids(p) + _running_program_ids(p) + _third_party_names(p) for p in prefixes}
     busy = {p: names or (["another Neutron command"] if _neutron_at_work(p) else []) for p, names in busy.items()}
     if any(busy.values()):
-        def shown(p):
-            names = {**{a: prof["name"] for a, prof in APP_PROFILES.items()},
-                     **{"program-" + x["id"]: x.get("name") or x["id"] for x in _load_programs(p)}}
-            return "%s in %s" % (", ".join(sorted({names.get(n, n) for n in busy[p]})), p)
-        die({"ok": False, "reason": "close what is running first: %s" % "; ".join(shown(p) for p in prefixes if busy[p]),
+        die({"ok": False, "reason": "close what is running first: %s" % "; ".join(
+            "%s in %s" % (", ".join(sorted(set(_busy_names(busy[p], p)))), p) for p in prefixes if busy[p]),
              "running": sorted({n for ns in busy.values() for n in ns})}, EX_RUNNING, args.json)
     for p in prefixes:
         if _prefix_procs(p):                    # Adobe's helpers, which outlive the apps, and Wine's own processes
-            cmd_teardown(argparse.Namespace(prefix=p, json=True, force=False, grace=25, app=None), _emitted=True)
+            cmd_teardown(argparse.Namespace(prefix=p, json=True, force=False, grace=25, app=None, own_runtime=True),
+                         _emitted=True)
     # A prefix that is not one of Neutron's, one just opened, or (to be deleted) one that did not close.
     using = set(_processes_under(NEUTRON_RUNTIMES_DIR)) | {x[0] for p in prefixes for x in _prefix_procs(p)}
     if using:

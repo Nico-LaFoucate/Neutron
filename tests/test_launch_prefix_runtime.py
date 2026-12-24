@@ -161,6 +161,22 @@ class LaunchRuntime(unittest.TestCase):
         self.assertEqual(cli._menu_runtime_version(), "11.10-257")
         self.assertNotIn("NEUTRON_WINE_VERSION", os.environ)
 
+    def test_uninstall_closes_each_prefix_with_its_own_runtime(self):
+        """It closes the helpers left in every prefix, also in those that stay: another runtime would re-stamp one."""
+        cli = self.load()
+        self.set_up_prefix(STAMPS["11.10-256"], ["11.10-256"])
+        used = []
+        args = argparse.Namespace(prefix=self.prefix, json=True, force=False, grace=0, app=None, own_runtime=True)
+        helper = cli._PrefixProc((999999999, "AdobeIPCBroker", True))
+        helper.zombie_leader = False
+        with mock.patch.object(cli, "_prefix_procs", side_effect=[[helper]] + [[]] * 20), \
+                mock.patch.object(cli, "_open_work_procs", return_value=[]), \
+                mock.patch.object(cli, "_proc_image", return_value="AdobeIPCBroker.exe"), \
+                mock.patch.object(cli, "_post_wm_close", side_effect=lambda wine, *_a: used.append(wine) or set()):
+            cli.cmd_teardown(args, _emitted=True)
+        self.assertIn("neutron-wine-11.10-256/", used[0])
+        self.assertEqual(cli._menu_runtime_version(), "11.10-257")      # and the next prefix gets its own
+
     def stamp_check(self):
         with mock.patch.object(self.cli, "lib32_problem", return_value=None):
             return next(c for c in self.cli.doctor_checks(self.prefix) if c["name"] == "runtime-prefix-stamp")
