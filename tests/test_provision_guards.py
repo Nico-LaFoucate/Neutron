@@ -170,6 +170,34 @@ class FailedSteps(Base):
         rc, out = self.provision(register_webview2=(None, "offline"))
         self.assertEqual((rc, out["ok"], [f["step"] for f in out["failed_steps"]]), (0, True, ["webview2"]))
 
+    def test_a_whole_runtime_from_before_the_bundled_dlls_is_no_failure(self):
+        # Mud Hut provisions with the prefix's own runtime: an old one would fail every Adobe update there.
+        real = self.cli.stage_natives
+        with mock.patch.object(self.cli, "_runtime_damage", return_value=None):
+            step = real(self.wine, self.p)
+        self.assertFalse(step["ok"])
+        rc, out = self.provision(stage_natives=step)
+        self.assertEqual((rc, out["ok"], [f["step"] for f in out["failed_steps"]]), (0, True, ["natives"]), out)
+        self.assertFalse(self.incomplete())
+        step = real(self.wine, self.p)                       # this one is no whole runtime: its natives.json is gone
+        rc, out = self.provision(stage_natives=step)
+        self.assertEqual((rc, out["ok"]), (1, False), out)
+
+    def test_overrides_that_were_not_written_are_a_failure(self):
+        # Without its overrides the prefix starts Wine's own DLLs instead of the ones just copied.
+        d = os.path.join(self.rt, "share", "neutron")
+        os.makedirs(d)
+        with open(os.path.join(d, "natives.json"), "w") as f:
+            json.dump({"files": []}, f)
+        for ok in (True, False):
+            with self.subTest(reg_import=ok), mock.patch.object(self.cli, "reg_import", return_value=ok), \
+                    mock.patch.object(self.cli, "ms_fetch", return_value={"ok": True, "fetched": []}), \
+                    mock.patch.object(self.cli, "vc14_missing", return_value=[]), \
+                    mock.patch.object(self.cli, "MS_FILES", {}):
+                for step in (self.cli.stage_natives(self.wine, self.p), self.cli.install_microsoft(self.wine, self.p)):
+                    self.assertEqual(step["ok"], ok, step)
+                    self.assertEqual("overrides could not be written" in step.get("detail", ""), not ok)
+
     def test_microsoft_only_does_not_fail_on_a_slow_wineboot(self):
         # Mud Hut runs it before Adobe's installer and stops when it fails; its full provision afterwards reports.
         self.wine_exits(1)
@@ -208,6 +236,15 @@ class FailedSteps(Base):
         step, _ = self.update({self.p: (0, {"ok": True, "failed_steps": [{"step": "webview2", "detail": "offline"}]})})
         self.assertEqual((step["ok"], step["moved"]), (True, [self.p]))
         self.assertIn("webview2: offline", step["detail"])
+
+    def test_a_provision_that_never_ends_does_not_stop_the_update(self):
+        self.provision(stage_natives=self.NATIVES)
+        with mock.patch.object(self.cli.subprocess, "run", side_effect=subprocess.TimeoutExpired("neutron", 1800)), \
+                mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.p]), \
+                mock.patch.object(self.cli, "_prefix_procs", return_value=[]):
+            step = self.cli._reprovision_prefixes(VER, True, keep_test_builds=True)
+        self.assertEqual((step["ok"], step["failed"]), (False, [self.p]))
+        self.assertIn("30 minutes", step["detail"])
 
     def test_update_leaves_a_complete_prefix_alone(self):
         self.provision()
@@ -275,6 +312,53 @@ class Locks(Base):
                 self.assertEqual(e.exception.code, self.cli.EX_RUNNING)
                 self.assertIn("Another Neutron setup or update is running", json.loads(buf.getvalue())["reason"])
 
+    def test_what_a_provision_started_does_not_keep_the_lock(self):
+        # Wine's server and services outlive the command that started them.
+        code = ("import importlib.machinery, importlib.util, subprocess, sys;"
+                "l = importlib.machinery.SourceFileLoader('n', sys.argv[1]);"
+                "n = importlib.util.module_from_spec(importlib.util.spec_from_loader('n', l)); l.exec_module(n);"
+                "assert n._lock_folder(sys.argv[2]);"
+                "print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,"
+                " start_new_session=True).pid)")
+        r = subprocess.run([sys.executable, "-c", code, _CLI, self.p], env={**os.environ, **self.env},
+                           capture_output=True, text=True, timeout=60)
+        self.addCleanup(os.kill, int(r.stdout), 9)
+        self.assertFalse(self.cli._locked_elsewhere(self.p))
+
+    def refused(self, *argv):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(buf), \
+                mock.patch.object(self.cli, "cmd_teardown", side_effect=AssertionError("closed the session")), \
+                mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.p]):
+            with self.assertRaises(SystemExit) as e:
+                self.cli.main(["--json", *argv])
+        out = json.loads(buf.getvalue())
+        self.assertEqual((e.exception.code, out["ok"]), (self.cli.EX_RUNNING, False), out)
+        return out["reason"]
+
+    def test_nothing_is_installed_into_or_removed_from_a_prefix_being_set_up(self):
+        self.held_elsewhere(self.p)
+        exe = os.path.join(self.home, "setup.exe")
+        open(exe, "w").close()
+        for argv in (["prefix", "remove", self.p, "--yes"], ["programs", "install", "--prefix", self.p, exe],
+                     ["programs", "dotnet", "--prefix", self.p], ["plugins", "install", "--prefix", self.p, exe],
+                     ["programs", "remove", "--prefix", self.p, "tool"]):
+            with self.subTest(argv=argv[:2]):
+                self.assertIn("being set up", self.refused(*argv))
+        self.assertIn("setup or update is running", self.refused("uninstall", "--yes", "--delete-prefixes"))
+        self.assertTrue(os.path.isdir(os.path.join(self.p, "drive_c")))
+
+    def test_uninstall_and_prune_wait_for_a_setup_or_update(self):
+        old = os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, "neutron-wine-11.10-100")
+        os.makedirs(os.path.join(old, "bin"))
+        open(os.path.join(old, "bin", "wine"), "w").close()
+        self.held_elsewhere(self.cli.NEUTRON_DATA_DIR)
+        for argv in (["uninstall", "--yes"], ["runtime", "prune", "--yes"]):
+            with self.subTest(argv=argv[:2]):
+                self.assertIn("setup or update is running", self.refused(*argv))
+        self.assertTrue(os.path.isfile(self.wine))
+        self.assertTrue(os.path.isdir(old))
+
     def test_setup_installs_the_runtime_under_its_own_lock(self):
         self.assertTrue(self.cli._lock_folder(self.home))
         self.assertTrue(self.cli._lock_folder(self.home))
@@ -333,6 +417,22 @@ class Busy(Base):
             rc, out = self.provision(_running_app_ids=["photoshop"])
         self.assertEqual((rc, out["ok"]), (0, True), out)
 
+    def test_mud_huts_call_passes_while_another_of_its_files_closes(self):
+        # Mud Hut opens and closes files all the time: one that is gone between the listing and the look at it.
+        lock, real, seen = os.path.realpath(self.mudhut_lock()), os.readlink, []
+
+        def readlink(path, *a, **k):
+            if "/fd/" in str(path):
+                seen.append(path)
+                if len(seen) == 1:
+                    raise FileNotFoundError(path)
+                return lock
+            return real(path, *a, **k)
+        with mock.patch.object(self.cli.os, "readlink", readlink), \
+                mock.patch.object(self.cli, "_self_and_ancestors", return_value={os.getpid(), os.getppid()}), \
+                mock.patch.object(self.cli.os, "listdir", return_value=["3", "4"]):
+            self.assertTrue(self.cli._called_by_mudhut(self.p))
+
     def test_update_tells_to_close_the_app_not_to_provision(self):
         p = self.prefix("Older", stamp=4000)
         busy = [{"prefix": p, "running": ["photoshop"]}]
@@ -354,6 +454,8 @@ class Busy(Base):
             self.assertEqual(f.read(), "new")
         with self.assertRaises(OSError):
             self.cli._copy_into_place(os.path.join(self.home, "missing"), dst)
+        with mock.patch.object(self.cli.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.cli._copy_into_place(src, dst)
         self.assertEqual(os.listdir(os.path.dirname(dst)), ["d3d11.dll"])
         for fn in (self.cli.stage_natives, self.cli.install_microsoft):
             self.assertNotIn("shutil.copyfile", inspect.getsource(fn))

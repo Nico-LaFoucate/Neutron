@@ -2239,11 +2239,15 @@ def _called_by_mudhut(prefix):
             with open("/proc/%d/comm" % pid) as f:
                 if f.read().strip() == "mudhut":
                     return True
-            for fd in os.listdir("/proc/%d/fd" % pid):
-                if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == lock:
-                    return True
+            fds = os.listdir("/proc/%d/fd" % pid)
         except OSError:
             continue
+        for fd in fds:
+            try:
+                if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == lock:
+                    return True
+            except OSError:
+                continue                # closed since it was listed; the lock can be a later one
     return False
 
 
@@ -2309,6 +2313,14 @@ def _locked_elsewhere(path):
         return False
     finally:
         os.close(fd)                    # drops the lock taken to look
+
+
+def _refuse_while_set_up(prefix, as_json):
+    """Dies while another process provisions this prefix: for the commands that install into it or remove it."""
+    if _locked_elsewhere(prefix):
+        die({"ok": False, "prefix": prefix,
+             "reason": "this prefix is being set up by another Neutron command. Wait for it to finish, then try again. "
+                       "Nothing was changed."}, EX_RUNNING, as_json)
 
 
 def _lock_setup(as_json):
@@ -7706,7 +7718,7 @@ def _copy_into_place(src, dst):
     try:
         shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
-    except OSError:
+    except BaseException:                       # Ctrl+C too: nothing half-copied stays in system32
         if os.path.lexists(tmp):
             os.remove(tmp)
         raise
@@ -7782,13 +7794,14 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
     overrides = dict(MS_OVERRIDES)
     if any(k.startswith("vc2013") for k in done["installers"]):
         overrides.update(MS_OVERRIDES_VC2013)
-    reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": overrides},
-               tag="neutron-microsoft")
+    reg_ok = reg_import(wine, prefix, {r"HKEY_CURRENT_USER\Software\Wine\DllOverrides": overrides},
+                        tag="neutron-microsoft")
     if vc14_left:
         return {"step": "microsoft", "ok": False, "overrides": len(overrides), **done,
                 "vc14_missing": vc14_left, "detail": vc14_problem(prefix, vc14_left),
                 "downloaded": fetched["fetched"]}
-    return {"step": "microsoft", "ok": True, "overrides": len(overrides), **done,
+    return {"step": "microsoft", "ok": reg_ok, "overrides": len(overrides), **done,
+            **({} if reg_ok else {"detail": "the DLL overrides could not be written to the registry"}),
             "downloaded": fetched["fetched"]}
 
 
@@ -8155,7 +8168,11 @@ def stage_natives(wine, prefix):
         with open(os.path.join(rt, "share", "neutron", "natives.json")) as f:
             natives = json.load(f)
     except (OSError, ValueError):
+        # `predates`: a whole runtime from before natives.json. Its prefixes always kept the DLLs they have, and Mud Hut
+        # provisions with the prefix's own runtime, so this alone is no failed provision (PROVISION_REQUIRED).
         return {"step": "natives", "ok": False,
+                "predates": not os.path.lexists(os.path.join(rt, "share", "neutron", "natives.json"))
+                and not _runtime_damage(rt),
                 "detail": f"{os.path.basename(rt)} predates the runtime-bundled DLLs (no "
                           "share/neutron/natives.json), so the prefix keeps the DLLs it has; "
                           "`neutron update` installs a current runtime"}
@@ -8228,7 +8245,7 @@ def stage_natives(wine, prefix):
         for e in gone:                            # the overrides are still there: try again next time
             record.setdefault(e["path"], e)
     _write_natives_record(prefix, os.path.basename(rt), record)
-    step = {"step": "natives", "ok": not waiting and not broken, "staged": staged,
+    step = {"step": "natives", "ok": not waiting and not broken and reg_ok, "staged": staged,
             "unchanged": unchanged, "overrides": len(overrides), "removed": removed,
             "overrides_removed": drop if reg_ok else []}
     details = []
@@ -8242,6 +8259,8 @@ def stage_natives(wine, prefix):
     if kept:
         step["kept"] = kept
         details.append("left in place because it changed after Neutron staged it: " + ", ".join(kept))
+    if not reg_ok:
+        details.append("the DLL overrides could not be written to the registry")
     if details:
         step["detail"] = "; ".join(details)
     return step
@@ -8913,7 +8932,8 @@ def cmd_prefix_provision(args):
         log(f"post-update check skipped ({type(e).__name__}: {e})")
 
     failed = _failed_steps(steps)
-    broken = [f for f in failed if f["step"] in PROVISION_REQUIRED]
+    fine = {st["step"] for st in steps if st.get("predates")}
+    broken = [f for f in failed if f["step"] in PROVISION_REQUIRED and f["step"] not in fine]
     _mark_provision_incomplete(prefix, bool(broken))
     emit({
         "ok": not broken,
@@ -9171,6 +9191,7 @@ def cmd_prefix_remove(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     open_ = sorted({_proc_win_exe(pid).rsplit("/", 1)[-1] or c for pid, c, is_app in _prefix_procs(prefix) if is_app})
     if open_:
         die({"ok": False, "prefix": prefix, "running": open_,
@@ -9764,6 +9785,7 @@ def cmd_runtime_prune(args):
         if input("[neutron] Remove them and free %s? [y/N] " % _gb(plan["bytes"])).strip().lower() \
                 not in ("y", "yes"):
             return EX_FAIL
+    _lock_setup(args.json)                      # not while an update has yet to move the prefixes to its runtime
     removed, failed, freed = [], [], 0
     for r in unused:
         if _processes_under(r["path"]):          # started since we looked
@@ -14425,6 +14447,7 @@ def cmd_plugins_install(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     if args.app and args.app not in APP_PROFILES:
         die({"ok": False, "reason": "unknown app %r; one of: %s" % (args.app, ", ".join(APP_PROFILES))},
             EX_FAIL, args.json)
@@ -16892,6 +16915,7 @@ def cmd_programs_dotnet(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     running = _running_app_ids(prefix) + _running_program_ids(prefix)
     if running:
         die({"ok": False, "running": running, "reason": "close %s first: .NET is added to the whole prefix, under "
@@ -16926,6 +16950,7 @@ def cmd_programs_install(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     path = os.path.abspath(os.path.expanduser(args.file))
     if not os.path.isfile(path):
         die({"ok": False, "reason": "no such file: %s" % path}, EX_FAIL, args.json)
@@ -17300,6 +17325,7 @@ def cmd_programs_remove(args):
     busy = mudhut_busy(prefix)
     if busy is not None:
         die({"ok": False, "prefix": prefix, "reason": _mudhut_busy_sentence(busy)}, EX_RUNNING, args.json)
+    _refuse_while_set_up(prefix, args.json)
     now = _resolve_program_for_removal(prefix, args.name, args.json)
     pin = _program_entry_pin(prefix, now["id"])
     out = {"ok": False, "prefix": prefix, "program": now["id"], "name": now["name"]}
@@ -19309,9 +19335,13 @@ def _provision_quietly(prefix, version):
     import tempfile
     _PROVISION_PROBLEMS.pop(prefix, None)
     with tempfile.TemporaryFile() as out:       # a file: Wine's processes outlive the child and would hold a pipe open
-        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
-                        "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
-                       stdout=out, stderr=subprocess.DEVNULL, timeout=1800)
+        try:
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
+                                "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
+                               stdout=out, stderr=subprocess.DEVNULL, timeout=1800)
+        except subprocess.TimeoutExpired:       # the other prefixes and the rest of the update go on
+            _PROVISION_PROBLEMS[prefix] = "it did not finish in 30 minutes"
+            return False
         out.seek(0)
         text = out.read().decode("utf-8", "replace")
     res = {}
@@ -19504,6 +19534,9 @@ def cmd_uninstall(args):
     logs, menu entries and icons, file associations, Collider's settings, the KWin script and rule,
     the `neutron`/`mudhut` commands. Prefixes -- the Adobe apps and their settings -- only when
     asked (a separate question; default keep). ntsync stays enabled."""
+    if _locked_elsewhere(NEUTRON_DATA_DIR) or any(_locked_elsewhere(p) for p in neutron_prefixes()):
+        die({"ok": False, "reason": "A Neutron setup or update is running. Wait for it to finish, then uninstall. "
+                                    "Nothing was removed."}, EX_RUNNING, args.json)
     owned = [os.path.join(NEUTRON_DATA_DIR, d) for d in
              ("runtimes", "microsoft", "bin", "collider", "accc", "mudhut-tools", "logs", "icon-stamps",
               "prefs-check", "superseded-desktop-entries", os.path.basename(PACKAGED_ASIDE_DIR))]

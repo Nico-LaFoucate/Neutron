@@ -269,7 +269,7 @@ class SystemTextSettings(unittest.TestCase):
         src = _source()
         body = self._body(src, "_reprovision_prefixes")
         self.assertIn("_provision_quietly(p, version)", body)
-        self.assertIn('"prefix",\n                        "provision", prefix]', self._body(src, "_provision_quietly"))
+        self.assertRegex(self._body(src, "_provision_quietly"), r'"prefix",\s+"provision", prefix\]')
         self.assertIn("_reprovision_prefixes(", self._body(src, "cmd_setup"))
 
 
