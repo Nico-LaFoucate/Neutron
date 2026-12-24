@@ -172,17 +172,20 @@ class Uninstall(Base):
 class Setup(Base):
     VER = "11.10-234"
 
-    def run_setup(self, *extra, command="setup"):
+    def run_setup(self, *extra, command="setup", runtime=None, failing=()):
+        """`runtime` raises instead of the runtime install; provisioning a prefix in `failing` fails."""
         runs = []
         real_run = self.cli.subprocess.run
 
         def run(cmd, *a, **k):
             if "provision" in cmd:
                 runs.append((cmd[-1], (k.get("env") or {}).get("NEUTRON_WINE_VERSION")))
-                return mock.Mock(returncode=0)
+                return mock.Mock(returncode=1 if cmd[-1] in failing else 0)
             return real_run(cmd, *a, **k)
 
         def install_runtime(_args, _src, _ver):
+            if runtime:
+                raise runtime
             w = os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, f"neutron-wine-{self.VER}", "bin")
             os.makedirs(w, exist_ok=True)
             with open(os.path.join(w, "wine"), "w") as f:
@@ -195,6 +198,7 @@ class Setup(Base):
                 mock.patch.object(self.cli, "_install_cli", lambda _j: ("/x/neutron", "test")), \
                 mock.patch.object(self.cli, "_link_on_path", lambda *_a: "ok"), \
                 mock.patch.object(self.cli, "_install_runtime", install_runtime), \
+                mock.patch.object(self.cli, "_gh_latest", lambda _r: {"version": self.cli.CLI_VERSION, "assets": {}}), \
                 mock.patch.object(self.cli, "ms_fetch", lambda *_a, **_k: {"ok": True, "fetched": [], "present": []}), \
                 mock.patch.object(self.cli, "post_update_work", lambda **_k: None), \
                 mock.patch.object(self.cli.subprocess, "run", run):
@@ -220,6 +224,38 @@ class Setup(Base):
         rc, out, runs = self.run_setup()
         self.assertEqual(rc, 0, out)
         self.assertEqual(runs, [(p, self.VER)])                   # menu entries, file types: provision again
+
+    def uninstalled(self, *names):
+        ps = [self.prefix(n) for n in names]
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+        return ps
+
+    def test_the_restore_waits_for_a_setup_that_has_a_runtime(self):
+        # N35: the first setup's runtime download fails; "Run `neutron setup` again" must still restore the prefixes.
+        p, = self.uninstalled("Adobe")
+        rc, _out, runs = self.run_setup(runtime=RuntimeError("download failed"))
+        self.assertEqual((rc, runs), (1, []))
+        rc, out, runs = self.run_setup()
+        self.assertEqual((rc, runs), (0, [(p, self.VER)]), out)
+        self.assertEqual(self.run_setup()[2], [], "restored once, not at every setup")
+
+    def test_only_what_was_not_restored_is_tried_again(self):
+        p, busy, bad = self.uninstalled("Adobe", "Busy", "Failing")
+        with mock.patch.object(self.cli, "_running_app_ids", lambda q: ["photoshop"] if q == busy else []):
+            _rc, _out, runs = self.run_setup(failing=[bad])
+        self.assertEqual([r[0] for r in runs], [p, bad])
+        _rc, _out, runs = self.run_setup(command="update")               # `update` does it as well
+        self.assertEqual([r[0] for r in runs], [busy, bad])
+        self.assertEqual(self.run_setup()[2], [])
+
+    def test_a_prefix_whose_drive_was_away_is_restored_when_it_is_back(self):
+        p, = self.uninstalled("Adobe")
+        away = os.path.join(self.home, "a", "b", "away")
+        shutil.move(p, away)
+        self.assertEqual(self.run_setup()[2], [])
+        shutil.move(away, p)
+        self.assertEqual(self.run_setup()[2], [(p, self.VER)])
 
     def test_a_whole_prefix_is_left_alone(self):
         shared = self.shared_webview2()

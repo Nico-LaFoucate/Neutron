@@ -19043,15 +19043,23 @@ def cmd_setup(args, updating=False):
         left = steps[-1].get("left") or []
     # Prefixes an uninstall kept (or whose shared WebView2 copy is gone): provisioned again, without the user
     # running anything (_restore_kept_prefixes). Needs the runtime and the Microsoft files, installed above.
+    # The first setup writes down which ones wait for that, and they wait until it is done: that setup may get no
+    # runtime, find an app open, or run while a prefix's drive is not connected.
+    recorded = [os.path.realpath(p) for p in _recorded_prefixes()]
+    waiting = recorded if not updating and not inst.get("installed_at") else \
+        [p for p in inst.get("restore_pending") or [] if p in recorded]
     if inst.get("neutron_wine") and os.path.isfile(os.path.join(
             NEUTRON_RUNTIMES_DIR, f"neutron-wine-{inst['neutron_wine']}", "bin", "wine")):
         event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
         moved = next((s.get("moved") or [] for s in steps if s["step"] == "prefixes"), [])
         kept = _restore_kept_prefixes(inst["neutron_wine"], args.json,
-                                      after_uninstall=not updating and not inst.get("installed_at"),
-                                      done=moved)
+                                      waiting=waiting, done=moved)
         if kept:
             steps.append(kept)
+        waiting = [p for p in waiting if p not in moved + (kept or {}).get("restored", [])]
+    inst.pop("restore_pending", None)
+    if waiting:
+        inst["restore_pending"] = waiting
     # What this CLI adds to a prefix and an older CLI's update did not put there (post_update_work), for every prefix.
     # The Microsoft step above has filled the download cache, so this copies; a failure is this step's, the others stand.
     try:
@@ -19341,7 +19349,7 @@ def _runtime_prefix_is_on(prefix, default):
     return pins[0] if pins else max(cands, key=_runtime_version_key)
 
 
-def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
+def _restore_kept_prefixes(version, as_json, waiting=(), done=()):
     """Setup and update bring back the prefixes an uninstall kept: `prefix provision` (what doctor tells the user to
     run) re-records the prefix, restages WebView2 and writes its menu entries and file types again.
       * a prefix whose links into Neutron's data folder dangle (_prefix_missing_shared): the shared WebView2 copy was
@@ -19349,21 +19357,20 @@ def _restore_kept_prefixes(version, as_json, after_uninstall=False, done=()):
         hand), so the prefix has no registered WebView2 and Adobe's sign-in window is blank. Found among the recorded
         prefixes and among every discovered one: an older uninstall deleted the record too, and only a prefix Neutron
         provisioned holds a link into its data folder;
-      * after_uninstall (the first setup with prefixes recorded: uninstall keeps the record of the prefixes it
-        keeps): every recorded prefix, whose menu entries that uninstall removed.
+      * `waiting`: the prefixes recorded at the first setup (uninstall keeps the record of the prefixes it keeps),
+        whose menu entries that uninstall removed, until a setup or update has restored them.
     `done` are prefixes this run provisioned already (update moved them). Each one is restored on the runtime it is
     on when that is installed (a prefix update leaves on a test build stays there), else on `version`, the runtime
     setup just installed. Returns a step, or None when no prefix needs it."""
     done = {os.path.realpath(p) for p in done}
     cands, seen = [], set()
-    recorded = neutron_prefixes()
-    for p in recorded + discover_prefixes():
+    for p in neutron_prefixes() + discover_prefixes():
         r = os.path.realpath(p)
         if r in seen or r in done:
             continue
         seen.add(r)
         missing = _prefix_missing_shared(r)
-        if missing or (after_uninstall and r in recorded):
+        if missing or r in waiting:
             cands.append((r, missing))
     if not cands:
         return None
