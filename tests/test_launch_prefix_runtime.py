@@ -9,6 +9,7 @@ Runtimes and prefix are folders with the files the CLI reads; no wine runs.
 Run:  python3 tests/test_launch_prefix_runtime.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -147,6 +148,47 @@ class LaunchRuntime(unittest.TestCase):
         with mock.patch.object(cli, "_teardown_app") as t:
             args.func(args)
         self.assertIn("neutron-wine-11.10-256/", t.call_args[0][2])
+
+    def test_closing_the_session_inside_a_provision_keeps_the_provisions_runtime(self):
+        """`neutron prefix provision` moves a prefix to the newest runtime. It closes Adobe's leftover helpers with
+        cmd_teardown first; when that switched to the old pin, the menu entries it wrote next named the old runtime
+        and every launch of the moved prefix was refused."""
+        cli = self.load()
+        self.set_up_prefix(STAMPS["11.10-256"], ["11.10-256"])
+        args = argparse.Namespace(prefix=self.prefix, json=True, force=False, grace=1, app=None)
+        with mock.patch.object(cli, "_prefix_procs", return_value=[]):
+            cli.cmd_teardown(args, _emitted=True)
+        self.assertEqual(cli._menu_runtime_version(), "11.10-257")
+        self.assertNotIn("NEUTRON_WINE_VERSION", os.environ)
+
+    def stamp_check(self):
+        with mock.patch.object(self.cli, "lib32_problem", return_value=None):
+            return next(c for c in self.cli.doctor_checks(self.prefix) if c["name"] == "runtime-prefix-stamp")
+
+    def test_doctor_says_what_a_launch_does(self):
+        cli = self.load()
+        self.set_up_prefix(STAMPS["11.10-256"], ["11.10-256"])
+        c = self.stamp_check()
+        self.assertTrue(c["ok"], c["detail"])
+        self.assertIn("11.10-256", c["detail"])
+        self.assertEqual(cli._menu_runtime_version(), "11.10-257")     # `report` goes on to the next prefix
+        shutil.rmtree(cli.APPS_DIR)
+        c = self.stamp_check()
+        self.assertFalse(c["ok"])                                        # no entry names a runtime: launch refuses
+        self.assertIn("neutron prefix provision", c["detail"])
+
+    def test_a_wine_tools_refusal_names_the_command_that_opens_it(self):
+        cli = self.load()
+        self.set_up_prefix(STAMPS["11.10-256"])
+        tool = os.path.join(self.prefix, "drive_c", "windows", "system32", "winecfg.exe")
+        os.makedirs(os.path.dirname(tool))
+        open(tool, "wb").close()
+        out = io.StringIO()
+        args = cli.build_parser().parse_args(["--json", "prefix", "winecfg", self.prefix])
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            args.func(args)
+        self.assertIn("NEUTRON_WINE_VERSION=11.10-256 neutron prefix winecfg '%s'" % self.prefix,
+                      json.loads(out.getvalue())["fix"])
 
 
 if __name__ == "__main__":

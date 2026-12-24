@@ -2535,25 +2535,33 @@ def resolve_wine():
     return None, False
 
 
-def follow_menu_runtime(prefix):
-    """Without NEUTRON_WINE or NEUTRON_WINE_VERSION, make this process use the runtime the prefix's menu entries launch
-    it with, as if its menu entry had started us: Collider and a terminal name no runtime, and the newest installed one
-    (_default_wine_version) is wrong for a prefix kept on another (back on Latest with a pre-release still installed).
-    Only a runtime that is installed and would not re-stamp the prefix; the newest when the entries name several.
+def _menu_runtime(prefix):
+    """(version, wine) of the runtime the prefix's menu entries launch it with, or None: what a launch that names no
+    runtime uses. Collider and a terminal name none, and the newest installed one (_default_wine_version) is wrong for
+    a prefix kept on another (back on Latest with a pre-release still installed). None with NEUTRON_WINE or
+    NEUTRON_WINE_VERSION set. Only a runtime that is installed and would not re-stamp the prefix; the newest when the
+    entries name several.
 
     The entries say it, never the stamp: several runtimes can share one (_runtimes_matching_stamp)."""
-    global NEUTRON_WINE_VERSION
     if os.environ.get("NEUTRON_WINE") or os.environ.get("NEUTRON_WINE_VERSION") or not resolve_wine()[0]:
-        return
+        return None
     pins = {v: os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{v}", "bin", "wine") for v in _menu_pins(prefix)}
     usable = [v for v, wine in pins.items() if os.access(wine, os.X_OK) and not stamp_mismatch(prefix, wine)]
     if not usable:
-        return
+        return None
     version = max(usable, key=_runtime_version_key)
-    if version != NEUTRON_WINE_VERSION:
-        log("using neutron-wine %s, as this prefix's menu entries do" % version)
-        os.environ["NEUTRON_WINE_VERSION"] = NEUTRON_WINE_VERSION = version
-        NEUTRON_WINE_CANDIDATES[1] = pins[version]
+    return version, pins[version]
+
+
+def follow_menu_runtime(prefix):
+    """Make this process use _menu_runtime(prefix), as if the prefix's menu entry had started us. It holds for the rest
+    of the process, so only a command that does nothing but launch or close in this one prefix may call it."""
+    global NEUTRON_WINE_VERSION
+    found = _menu_runtime(prefix)
+    if found and found[0] != NEUTRON_WINE_VERSION:
+        log("using neutron-wine %s, as this prefix's menu entries do" % found[0])
+        os.environ["NEUTRON_WINE_VERSION"] = NEUTRON_WINE_VERSION = found[0]
+        NEUTRON_WINE_CANDIDATES[1] = found[1]
 
 
 def _prefix_stamp(prefix):
@@ -6451,7 +6459,10 @@ def cmd_teardown(args, _emitted=False):
     prefix = resolve_prefix(args.prefix)
     if not prefix:
         die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
-    follow_menu_runtime(prefix)      # the runtime its apps were launched with
+    if not _emitted:
+        # The runtime its apps were launched with. Not inside another command: a provision that moves the prefix to a
+        # newer runtime closes the session here first, and must go on with the runtime it was asked for.
+        follow_menu_runtime(prefix)
     wine, _ = resolve_wine()
     env = dict(os.environ, WINEPREFIX=prefix)
     import time as _t
@@ -10504,6 +10515,8 @@ def cmd_launch(args):
         also = mismatch["prefix_runtimes"]
         on = max([v for v in _menu_pins(prefix) if v in also] or also, key=_runtime_version_key, default=None)
         this = _menu_runtime_version()
+        again = ("neutron prefix %s %s" % (args.app[len("wine-"):], _sh(prefix)) if program and program.get("tool")
+                 else "neutron launch %s --prefix %s" % (args.app, _sh(prefix)))
         die({"launched": False,
              "reason": ("this prefix is on neutron-wine %s and this launch would use %s: it " % (on, this) if on
                         else "this runtime ")
@@ -10515,8 +10528,8 @@ def cmd_launch(args):
              # whose runtime is installed: on Latest already, or on a test build it leaves alone (_left_on_test_build).
              "fix": "To keep the prefix on %s, run `NEUTRON_WINE_VERSION=%s neutron prefix provision %s`: it writes the "
                     "menu entries again, and every launch then uses that runtime. For one launch: "
-                    "`NEUTRON_WINE_VERSION=%s neutron launch %s --prefix %s`. To move the prefix to %s: `%s`."
-                    % (on, on, _sh(prefix), on, args.app, _sh(prefix), this, _move_to_latest_command(prefix, this))
+                    "`NEUTRON_WINE_VERSION=%s %s`. To move the prefix to %s: `%s`."
+                    % (on, on, _sh(prefix), on, again, this, _move_to_latest_command(prefix, this))
              if on else
                     "Run `neutron update` (or `neutron prefix provision %s`): it moves the "
                     "prefix to this runtime and restages Neutron's DLLs. Or pass --allow-restamp "
@@ -13318,7 +13331,11 @@ def doctor_checks(prefix_arg=None):
             except OSError:
                 pass
             _mm = stamp_mismatch(prefix, _wine)
-            if _mm is not None:
+            _menu = _menu_runtime(prefix) if _mm is not None else None
+            if _menu:
+                check("runtime-prefix-stamp", True, "this prefix is kept on neutron-wine %s, which its menu entries and "
+                      "every launch use (the newest installed is %s)" % (_menu[0], os.path.basename(_mm["runtime"])))
+            elif _mm is not None:
                 _also = _mm["prefix_runtimes"]
                 check("runtime-prefix-stamp", False,
                       "this prefix is stamped for %s but the resolved runtime is %s — launching "
