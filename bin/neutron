@@ -4316,10 +4316,33 @@ def register_prefix_fonts(wine, prefix):
 
 
 
+def _copy_over(src, dst):
+    """Copy `src` to `dst` through a file beside it: a symlink at `dst` is replaced and the file it points to keeps its
+    bytes, and a copy that fails leaves what was there."""
+    tmp = f"{dst}.neutron-{os.getpid()}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _is_ms_font(path, sha):
+    """True when the font at `path` is the Microsoft font `sha` of MS_FILES in any build, a current Windows' for example:
+    it has that font's PostScript name, which Wine's substitutes do not. Such a font is the user's and stays."""
+    names = font_postscript_names(path) if os.path.isfile(path) else None
+    return bool(names and names & font_postscript_names(_ms_cached(sha)))
+
+
 def install_corefonts(wine, prefix, as_json=True):
     """Put Microsoft's core fonts (Arial, Times New Roman, Courier New, Georgia, Verdana, Impact,
     Trebuchet MS, Comic Sans MS, Andale Mono, Webdings) into the prefix's windows/Fonts, from the
-    Microsoft cache; the first use downloads Microsoft's original font installers (~4 MB). Returns
+    Microsoft cache; the first use downloads Microsoft's original font installers (~4 MB). Another build of
+    one of them that is already there stays (_is_ms_font). Returns
     True when it ran to completion -- callers re-read the files and judge from those."""
     keys = [k for k in MS_FILES if k.startswith("corefonts/")]
     r = ms_fetch(as_json, only=keys)
@@ -4329,11 +4352,18 @@ def install_corefonts(wine, prefix, as_json=True):
         return False
     fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
     os.makedirs(fd, exist_ok=True)
+    kept = []
     for k in keys:
         sha, name = MS_FILES[k][2], MS_FILES[k][4]
         dst = os.path.join(fd, name)
-        if _sha256_file(dst) != sha:
-            shutil.copyfile(_ms_cached(sha), dst)
+        if _sha256_file(dst) == sha:
+            continue
+        if _is_ms_font(dst, sha):
+            kept.append(name)
+            continue
+        _copy_over(_ms_cached(sha), dst)
+    if kept:
+        log("kept the Microsoft fonts already in windows/Fonts: " + ", ".join(kept))
     return True
 
 
@@ -4388,7 +4418,7 @@ def _repair_roman_defaults(wine, prefix):
             src = _find_real_roman_font(_ROMAN_DEFAULTS[fn], extra_dirs=(fd,))
             if src:
                 try:
-                    shutil.copyfile(src, os.path.join(fd, fn))
+                    _copy_over(src, os.path.join(fd, fn))
                     repaired.append(fn)
                     continue
                 except OSError as e:
@@ -7671,7 +7701,8 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
             done["installers"][k] = _run_ms_installer(wine, prefix, k)
     vc14_left = vc14_missing(prefix)
 
-    # 3. Every file with a prefix destination: copy when missing or different (MS_IF_MISSING: only when missing).
+    # 3. Every file with a prefix destination: copy when missing or different (MS_IF_MISSING: only when missing; a
+    #    font: not over the same Microsoft font in another build, _is_ms_font).
     fonts_copied = False
     skip = ms_skipped()
     for k, (_dl, _m, sha, pdir, name) in MS_FILES.items():
@@ -7680,11 +7711,12 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
         dst = os.path.join(win, pdir, name)
         if _sha256_file(dst) == sha:
             continue
-        if k in MS_IF_MISSING and os.path.isfile(dst) and not _is_wine_builtin(dst):
+        if (_is_ms_font(dst, sha) if pdir == "Fonts"
+                else k in MS_IF_MISSING and os.path.isfile(dst) and not _is_wine_builtin(dst)):
             done.setdefault("kept_existing", []).append(f"{pdir}/{name}")
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(_ms_cached(sha), dst)
+        _copy_over(_ms_cached(sha), dst)
         done["copied"] += 1
         fonts_copied = fonts_copied or pdir == "Fonts"
     if fonts_copied:
@@ -7761,7 +7793,7 @@ def _post_update_mark_done():
 def ms_prefix_missing(prefix):
     """What the Microsoft step puts in `prefix` that is not there: {"files": [MS_FILES keys], "overrides": [names]}.
     A file is missing when its destination does not exist or is a Wine builtin (never Microsoft's); a file of another
-    build stays (provision replaces it, doctor names it: not this check's business). An override is missing when the
+    build stays (provision replaces it unless it is a font, doctor names it: not this check's business). An override is missing when the
     prefix's user.reg has no value of that name under DllOverrides (a value set to something else stays). Reads only
     file headers and user.reg; starts nothing."""
     win = os.path.join(prefix, "drive_c", "windows")
@@ -13334,7 +13366,8 @@ def doctor_checks(prefix_arg=None):
             _skip = ms_skipped()
             _bad = [f"{d}/{n}" for k, (_dl, _m, sha, d, n) in MS_FILES.items()
                     if d and k not in _skip and (_sha256_file(os.path.join(_win, d, n)) is None if k in MS_IF_MISSING
-                                                 else _sha256_file(os.path.join(_win, d, n)) != sha)]
+                                                 else _sha256_file(os.path.join(_win, d, n)) != sha)
+                    and not (d == "Fonts" and _is_ms_font(os.path.join(_win, d, n), sha))]
             # The pinned files alone pass when Microsoft's VC++ installer never finished (Mud-Hut#3): check what only it
             # leaves too, MFC and its registration.
             _vc14 = vc14_missing(prefix)
