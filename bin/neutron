@@ -6220,8 +6220,11 @@ def _third_party_procs(prefix):
             continue
         exe = _proc_win_exe(pid)
         low = exe.lower()
-        if not re.match(r"^[a-z]:/", low):
-            continue  # a Linux process that merely carries WINEPREFIX in its environment
+        if "/drive_c/" in low:
+            low = "c:/" + _c_path(low)
+        # `wine ~/Downloads/setup.exe` keeps that Linux path; a bare name is one of Wine's own (reg.exe).
+        if not re.match(r"^[a-z]:/", low) and not (low.startswith("/") and low.endswith(".exe")):
+            continue
         app_dir = re.match(r"program files/adobe/([^/]+)/", _c_path(low))
         if app_dir and app_dir.group(1) not in known:
             out.append((pid, exe))
@@ -6304,6 +6307,49 @@ def _still_open(names):
                       "it without saving.)" % (names[0] + " is" if len(names) == 1 else ", ".join(names) + " are")}
 
 
+def _neutron_at_work(prefix):
+    """Whether another running neutron command started one of the prefix's processes: a launch that is still preparing
+    the app, a provision, a plugin's installer. `launch --console` stays for as long as its app is open and is not
+    counted: the app itself is what keeps the prefix open then."""
+    mine = _self_and_ancestors()
+    for pid, _comm, _is_app in _prefix_procs(prefix):
+        seen = set()
+        while pid > 1 and pid not in seen and pid not in mine:
+            seen.add(pid)
+            argv = _proc_read(pid, "cmdline").split(b"\0")
+            if any(os.path.basename(a) in (b"neutron", b".neutron-wrapped") for a in argv[:3]) and \
+                    b"--console" not in argv:
+                return True
+            try:
+                with open("/proc/%d/stat" % pid) as f:
+                    pid = int(f.read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+    return False
+
+
+def _sweep_if_last(args, prefix, app_id, others):
+    """Last one out reaps the shared machinery: (swept, what else keeps the prefix open). While ANY app is still up
+    (`others`), Adobe's shared daemons are in use -- killing them is what wedges the next launch, so we only sweep when
+    the prefix is otherwise idle.
+    A third-party program the user is still running (a plugin's own app) keeps the session too: the sweep is
+    wineserver -k, and it would kill that program as well. So does Mud Hut or another neutron command at work in the
+    prefix. It waits for the next teardown, exactly as it waits while another Adobe app is open."""
+    if others or not _prefix_procs(prefix):
+        return False, []
+    kept = _third_party_names(prefix)
+    if mudhut_busy(prefix) is not None:
+        kept.append("Mud Hut")
+    elif _neutron_at_work(prefix):
+        kept.append("another Neutron command")
+    if kept:
+        log(f"teardown[{app_id}]: last Adobe app out, but {', '.join(kept)} still running -- not sweeping")
+        return False, kept
+    log(f"teardown[{app_id}]: last app out -- sweeping shared daemons + wineserver")
+    args.app = None
+    return cmd_teardown(args, _emitted=True) is not False, []
+
+
 def _teardown_app(args, prefix, wine, env):
     """Close ONE app, leaving every other app in the prefix running.
 
@@ -6343,11 +6389,15 @@ def _teardown_app(args, prefix, wine, env):
         # matched on. The old message claimed torn_down:True with killed:0, so a token that matched
         # no process was indistinguishable from an app that was already closed -- which is exactly
         # how the 2025/2026 token bug stayed invisible.
+        # The app can have been the last one all the same: Collider's cards call this once the app has exited by
+        # itself, and Adobe's daemons stayed up after every such close.
+        others = _running_app_ids(prefix) + _running_program_ids(prefix)
+        swept, kept = _sweep_if_last(args, prefix, app_id, others)
         emit({"ok": True, "app": app_id, "torn_down": False, "already_clean": not older, "killed": 0,
               "matched_token": prog["exe"] if prog else _app_dir_token(app_id, prefix),
               "note": "%s is open and was left open; close it from its own window" % ", ".join(older) if older
               else "no live processes matched this app's install directory",
-              "still_running": _running_app_ids(prefix) + _running_program_ids(prefix)}, args.json)
+              "still_running": others, "swept_prefix": swept, "kept_for": kept}, args.json)
         return
 
     # What can hold unsaved work: the program itself. A program whose menu entry is a launcher that has exited runs
@@ -6413,20 +6463,8 @@ def _teardown_app(args, prefix, wine, env):
     # So does this app itself once its own processes are gone: that is another installed year of it, still open.
     others = [a for a in _running_app_ids(prefix) + _running_program_ids(prefix) if a != app_id or not left]
 
-    # 3. Last one out reaps the shared machinery. While ANY app is still up, Adobe's shared daemons
-    #    are in use -- killing them is what wedges the next launch, so we only sweep when the
-    #    prefix is otherwise idle.
-    #    A third-party program the user is still running (a plugin's own app) keeps the session
-    #    too: the sweep is wineserver -k, and it would kill that program as well. It waits for the
-    #    next teardown, exactly as it waits while another Adobe app is open.
-    swept = False
-    third = _third_party_names(prefix) if not left and not others else []
-    if not left and not others and not third:
-        log(f"teardown[{app_id}]: last app out -- sweeping shared daemons + wineserver")
-        args.app = None
-        swept = cmd_teardown(args, _emitted=True) is not False
-    elif third:
-        log(f"teardown[{app_id}]: last Adobe app out, but {', '.join(third)} still running -- not sweeping")
+    # 3. Last one out reaps the shared machinery.
+    swept, third = _sweep_if_last(args, prefix, app_id, others) if not left else (False, [])
 
     emit({"ok": not left, "app": app_id, "torn_down": not left,
           "killed": len(before) - len(left), "still_alive": [c for _p, c in left],

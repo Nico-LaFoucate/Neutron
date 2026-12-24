@@ -5,6 +5,8 @@
     Asking by file name (`taskkill /im Photoshop.exe`) reaches both, so it is not done while the other one is open.
   * An app that was asked to close and is still open after the wait may be showing "Save changes?" or writing the file:
     it was killed after 25 s and the command said ok. Now it stays open and the command says so; --force ends it.
+  * The last app out closes what Adobe left running, also when the app had already exited by itself: that is how
+    Collider's cards call it.
 
 The "processes" are `sleep` children as in test_identity.py. The fake wine answers `taskkill /im NAME` as a real app
 would: it ends the processes named in <tmp>/closes and returns 0, or returns 128 for a name in <tmp>/windowless.
@@ -15,6 +17,7 @@ Run:  python3 tests/test_teardown_open_work.py
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -262,6 +265,69 @@ class AskingToSave(Case):
             step = N._end_provision_session(self.wine, self.prefix, "token")
         self.assertTrue(step["ok"], step)
         self.assertClosed(service)
+
+
+class LastAppAlreadyGone(Case):
+    """Collider calls `teardown --app` once the app's process is gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.install(PS26)
+        self.names("windowless", "AdobeIPCBroker.exe")
+        self.daemon = self.run_exe(IPCBROKER)
+
+    def assertKept(self, *kept_for):
+        rc, out = self.teardown("photoshop")
+        self.assertEqual((rc, out["ok"], out["swept_prefix"]), (0, True, False), out)
+        self.assertEqual(out["kept_for"], list(kept_for))
+        self.assertOpen(self.daemon, "swept under something still in use")
+        return out
+
+    def test_adobes_leftovers_are_closed(self):
+        rc, out = self.teardown("photoshop")
+        self.assertEqual((rc, out["ok"], out["already_clean"], out["swept_prefix"]), (0, True, True, True), out)
+        self.assertClosed(self.daemon)
+
+    def test_nothing_running_is_no_sweep(self):
+        self.daemon.kill()
+        self.daemon.wait()
+        _rc, out = self.teardown("photoshop")
+        self.assertEqual((out["already_clean"], out["swept_prefix"]), (True, False))
+
+    def test_not_while_another_app_is_open(self):
+        premiere = ADOBE + "Adobe Premiere Pro 2026\\Adobe Premiere Pro.exe"
+        self.install(premiere)
+        self.run_exe(premiere)
+        self.assertEqual(self.assertKept()["still_running"], ["premiere"])
+
+    def test_not_while_another_program_is_open(self):
+        self.run_exe(OTHER_PROGRAM)
+        self.assertKept("Sketchbook.exe")
+
+    def test_not_while_a_program_started_by_its_linux_path_is_open(self):
+        self.run_exe("C:\\x\\setup.exe", argv0="/home/artist/Downloads/setup.exe")      # `wine ~/Downloads/setup.exe`
+        self.assertKept("setup.exe")
+
+    def test_not_while_mud_hut_works_in_the_prefix(self):
+        os.makedirs(os.path.join(self.prefix, ".mudhut"))
+        lock = open(os.path.join(self.prefix, ".mudhut", "lock"), "w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertKept("Mud Hut")
+
+    def test_not_while_another_neutron_command_works_in_the_prefix(self):
+        """The next app is being launched (its registry settings are written first), or a plugin's installer runs."""
+        script = os.path.join(self.tmp, "neutron")
+        with open(script, "w") as f:
+            f.write("#!/bin/bash\nexport WINEPREFIX='%s'\n(exec -a 'C:\\windows\\system32\\reg.exe' sleep 60) &\n"
+                    "echo $!\nwait\n" % self.prefix)
+        other = subprocess.Popen(["bash", script], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(other.stdout.close)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        child = int(other.stdout.readline())
+        self.addCleanup(os.kill, child, 9)
+        self.assertKept("another Neutron command")
 
 
 if __name__ == "__main__":
