@@ -6048,15 +6048,27 @@ def _prefix_procs(prefix):
 
     ⛔ A process whose main thread has exited while its other threads run (a zombie leader) is read through a live
     thread (_proc_read). Reading only the leader's environ missed a Premiere and three CEF processes in the lab,
-    2026-11-12: the teardown said CLEAN and their windows stayed. comm is the leader's, which the kernel keeps."""
+    2026-11-12: the teardown said CLEAN and their windows stayed. comm is the leader's, which the kernel keeps.
+
+    ⛔ The process may have been started through another spelling of the prefix's path (the prefixes folder moved to
+    another drive and linked back, a symlinked /home), so a WINEPREFIX that is not the same text is compared resolved.
+    2026-12-23: the text alone missed an open app, and `update` and `prefix remove` went on under it."""
     out = []
-    want = ("WINEPREFIX=" + prefix.rstrip("/")).encode("utf-8", "replace")
+    real, same = os.path.realpath(prefix), {prefix.rstrip("/"): True}
+
+    def ours(entry):
+        if not entry.startswith(b"WINEPREFIX="):
+            return False
+        path = os.fsdecode(entry[len(b"WINEPREFIX="):])
+        if path not in same:
+            same[path] = os.path.isabs(path) and os.path.realpath(path) == real
+        return same[path]
     mine = _self_and_ancestors()
     for p in os.listdir("/proc"):
         if not p.isdigit() or int(p) in mine:
             continue
         try:
-            if want not in _proc_read(int(p), "environ").split(b"\0"):
+            if not any(ours(e) for e in _proc_read(int(p), "environ").split(b"\0")):
                 continue
             with open(f"/proc/{p}/comm") as f:
                 comm = f.read().strip()
@@ -13947,25 +13959,8 @@ MSI_EXIT_CODES = {code & 0xFF: (code, why) for code, why in (
 
 
 def _session_alive(prefix):
-    """Whether a Wine process of the prefix is running, the server aside. The session may have been started through
-    another spelling of the prefix's path (a symlink), so WINEPREFIX is compared resolved."""
-    if any(comm != "wineserver" for _pid, comm, _is_app in _prefix_procs(prefix)):
-        return True
-    real, mine, seen = os.path.realpath(prefix), _self_and_ancestors(), {}
-    for p in os.listdir("/proc"):
-        if not p.isdigit() or int(p) in mine:
-            continue
-        try:
-            for e in _proc_read(int(p), "environ").split(b"\0"):
-                if e.startswith(b"WINEPREFIX="):
-                    path = os.fsdecode(e[len(b"WINEPREFIX="):])
-                    if seen.setdefault(path, os.path.realpath(path)) == real:
-                        with open("/proc/%s/comm" % p) as f:
-                            if f.read().strip() != "wineserver":
-                                return True
-        except OSError:
-            pass
-    return False
+    """Whether a Wine process of the prefix is running, the server aside."""
+    return any(comm != "wineserver" for _pid, comm, _is_app in _prefix_procs(prefix))
 
 
 def _installer_failure(rc, msi):
