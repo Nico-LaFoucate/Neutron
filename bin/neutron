@@ -19025,7 +19025,15 @@ def cmd_setup(args, updating=False):
         step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
                                         if k not in ("step", "ok")})
     left = []
-    if updating and inst.get("neutron_wine"):
+    # `--runtime-version X` that could not get X (a typo, no network, a CLI too old for it) moves nothing: it used to put
+    # every prefix, test builds included, on the runtime recorded before.
+    asked = getattr(args, "runtime_version", None)
+    rt_step = next((s for s in steps if s["step"] == "neutron-wine"), {})
+    not_got = asked if asked and (not rt_step.get("ok") or rt_step.get("status") == "kept") else None
+    if updating and not_got:
+        steps.append({"step": "prefixes", "ok": True, "moved": [], "skipped": [], "failed": [], "left": [],
+                      "detail": f"every prefix stays where it is: neutron-wine {not_got} was not installed"})
+    elif updating and inst.get("neutron_wine"):
         event(args, event="progress", stage="prefixes", msg="update: moving prefixes to the new runtime")
         # Plain `update` leaves a prefix on a test build alone; `--runtime-version X` names the runtime to move
         # every prefix to, so it moves them all.
@@ -19066,7 +19074,7 @@ def cmd_setup(args, updating=False):
     if needs_cli:
         out["needs_newer_cli"] = needs_cli
     if updating:
-        out["prefixes_on_older_runtimes"] = _prefixes_behind(
+        out["prefixes_on_older_runtimes"] = [] if not_got else _prefixes_behind(
             inst.get("neutron_wine"), [x["prefix"] for x in left],
             busy=next((s.get("skipped") or [] for s in steps if s["step"] == "prefixes"), []),
             update="neutron update" + (" --runtime-version " + args.runtime_version
