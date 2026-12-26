@@ -9801,6 +9801,20 @@ def cmd_prefix_remove(args):
     is only taken off Neutron's list, after asking (_forget_missing_prefix)."""
     raw = os.path.abspath(os.path.expanduser(args.path))
     prefix = os.path.realpath(raw)
+    if args.path and getattr(args, "if_missing", False):
+        # Collider's Forget: the drive can have been plugged in since its page was drawn, and then nothing may move.
+        why = _why_not_missing(prefix)
+        if why:
+            die({"ok": False, "prefix": prefix, "missing": False,
+                 "reason": "%s was not removed: %s. Nothing was changed." % (prefix, why)}, EX_BADPREFIX, args.json)
+        if prefix not in _prefixes_not_there():
+            if args.json:
+                emit({"ok": True, "prefix": prefix, "missing": True, "trash": None, "entries_removed": [],
+                      "record_removed": False}, True)
+            else:
+                print("[neutron] %s is not on Neutron's list. Nothing to do." % prefix)
+            return EX_OK
+        return _forget_missing_prefix(args, prefix)
     if not args.path or not os.path.isdir(os.path.join(prefix, "drive_c")):   # abspath("") is the current folder
         if args.path and prefix in _prefixes_not_there():
             return _forget_missing_prefix(args, prefix)
@@ -20859,6 +20873,8 @@ def build_parser():
                                          "is missing is only taken off the list")
     prm.add_argument("path")
     prm.add_argument("--yes", action="store_true", help="do not ask for confirmation in a terminal (needed without a terminal when the folder is missing)")
+    prm.add_argument("--if-missing", action="store_true",
+                     help="only take a prefix whose folder is missing off Neutron's list; change nothing when the folder is there")
     prm.set_defaults(func=cmd_prefix_remove)
 
     # launch
