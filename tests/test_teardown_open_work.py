@@ -328,7 +328,9 @@ class LastAppAlreadyGone(Case):
         lock = open(os.path.join(self.prefix, ".mudhut", "lock"), "w")
         self.addCleanup(lock.close)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        self.assertKept("Mud Hut")
+        rc, out = self.teardown("photoshop")                    # refused outright: test_teardown_during_setup.py
+        self.assertEqual((rc, out["ok"], out["torn_down"]), (N.EX_RUNNING, False, False), out)
+        self.assertOpen(self.daemon, "swept under Mud Hut")
 
     def test_not_while_another_neutron_command_works_in_the_prefix(self):
         """The next app is being launched (its registry settings are written first), or a plugin's installer runs."""

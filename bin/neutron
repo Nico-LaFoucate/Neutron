@@ -2366,6 +2366,22 @@ def _locked_elsewhere(path):
         os.close(fd)                    # drops the lock taken to look
 
 
+def _setup_running(prefix):
+    """Why a teardown must not close this prefix: another command is setting it up or updating it. None when none is, or
+    when this command is a part of that job. Both locks go with the process that holds them, so a job that died does not
+    count. A Mud Hut job that is still downloading does not either: the apps may be used meanwhile (mudhut_busy)."""
+    busy = mudhut_busy(prefix)
+    if busy is not None:
+        if _called_by_mudhut(prefix):
+            return None
+        what = _mudhut_busy_sentence(busy, "close it")
+    elif _locked_elsewhere(prefix):
+        what = "Another Neutron command is setting up or updating this prefix. Wait for that to finish, then close it."
+    else:
+        return None
+    return what + " Nothing was closed. (--force ends it anyway, which can leave the prefix half set up.)"
+
+
 def _refuse_while_set_up(prefix, as_json):
     """Dies while another process provisions this prefix, and waits for a teardown that is ending its Wine session: for
     the commands that install into it or remove it."""
@@ -6918,12 +6934,20 @@ def cmd_teardown(args, _emitted=False):
     An app that was asked to close and is still open after the wait (`--grace`) may be asking whether to save: then
     nothing is killed and the result says what is open (_still_open). --force does not ask and does not stop there.
     A caller that only wants its own leftovers gone passes `all_ours` (the provision's own services).
+    While the prefix is being set up or updated nothing is closed either, unless --force is given (_setup_running).
 
     Order: graceful WM_CLOSE -> wineserver -k (SIGINT, unwinds children) -> -k9 -> sweep survivors
     by literal pid -> clear stale server dirs. NEVER -k9 first: that orphans children mid-wait."""
     prefix = resolve_prefix(args.prefix)
     if not prefix:
         die({"ok": False, **bad_prefix_reason(args.prefix)}, EX_BADPREFIX, args.json)
+    # Not under a setup or update, whose Wine session this would end (the owner's decision, 2026-12-26). Not asked inside
+    # another command, which closes what it owns, nor of Mud Hut, which closes Adobe's helpers this way before its job.
+    if not _emitted and not args.force:
+        why = _setup_running(prefix)
+        if why:
+            die({"ok": False, "prefix": prefix, "torn_down": False, "killed": 0, "setup_running": True, "reason": why},
+                EX_RUNNING, args.json)
     if not _emitted:
         # The runtime its apps were launched with. Not inside another command: a provision that moves the prefix to a
         # newer runtime closes the session here first, and must go on with the runtime it was asked for.
@@ -20818,7 +20842,8 @@ def build_parser():
     pt.add_argument("--grace", type=int, default=25,
                     help="seconds to wait for apps to close after asking them to (default 25)")
     pt.add_argument("--force", action="store_true",
-                    help="end the apps without asking them to close; unsaved work and preferences are LOST")
+                    help="end the apps without asking them to close; unsaved work and preferences are LOST. Also ends a "
+                         "setup or update that is running in the prefix, which can leave it half set up")
     pt.add_argument("--if-exited", action="store_true",
                     help="with --app, once the app has closed by itself: end only what it left running, and nothing when "
                          "it is open again or being opened (exit 3)")
