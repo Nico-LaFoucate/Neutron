@@ -37,12 +37,12 @@ def _fake_wine(root, rc):
     return path
 
 
-def _teardown(test, prefix, wine, app=None):
+def _teardown(test, prefix, wine, app=None, **more):
     """Run `neutron teardown` in-process with a fake wine; return the seconds it took."""
     orig = N.resolve_wine
     N.resolve_wine = lambda: (wine, True)
     test.addCleanup(setattr, N, "resolve_wine", orig)
-    args = argparse.Namespace(prefix=prefix, path=None, force=False, grace=GRACE, json=True, app=app)
+    args = argparse.Namespace(prefix=prefix, path=None, force=False, grace=GRACE, json=True, app=app, **more)
     t = time.monotonic()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         N.cmd_teardown(args)
@@ -67,6 +67,19 @@ class FullTeardownGrace(unittest.TestCase):
             took = _teardown(self, prefix, _fake_wine(tmp, 0))
             self.assertGreaterEqual(took, GRACE, "taskkill said 0 (WM_CLOSE posted): the app must get its full "
                                     "grace to save its preferences")
+
+    def test_a_sweep_after_the_last_app_waits_only_a_moment(self):
+        # Adobe Desktop Service and Creative Cloud's helper have a window and ignore WM_CLOSE. The app has gone by then,
+        # and an app opened meanwhile waits for the sweep: 28-32 s with the full grace (2026-12-26).
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = os.path.join(tmp, "pfx")
+            os.makedirs(os.path.join(prefix, "drive_c"))
+            _spawn(self, prefix, DAEMON_ARGV0)
+            self.addCleanup(setattr, N, "SWEEP_GRACE", N.SWEEP_GRACE)
+            N.SWEEP_GRACE = 1
+            took = _teardown(self, prefix, _fake_wine(tmp, 0), sweep=True)
+            self.assertGreaterEqual(took, 1)
+            self.assertLess(took, GRACE)
 
 
 class AppTeardownGrace(unittest.TestCase):

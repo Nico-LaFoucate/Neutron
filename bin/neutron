@@ -6745,6 +6745,9 @@ def _neutron_at_work(prefix):
     return False
 
 
+SWEEP_GRACE = 4        # seconds a sweep gives Adobe's services to close by themselves (cmd_teardown)
+
+
 def _sweep_if_last(args, prefix, app_id, others):
     """Last one out reaps the shared machinery: (swept, what else keeps the prefix open). While ANY app is still up
     (`others`), Adobe's shared daemons are in use -- killing them is what wedges the next launch, so we only sweep when
@@ -6999,7 +7002,9 @@ def cmd_teardown(args, _emitted=False):
             log(f"teardown: asked {len(images)} app(s) to close: {', '.join(images)}")
         if set(images) - sent:
             log(f"teardown: no window to close, not waited for: {', '.join(sorted(set(images) - sent))}")
-        for _ in range(args.grace):
+        # A sweep has no app left that could be saving: what it asks are Adobe's services, and Creative Cloud's ignore the
+        # request, so the full wait only kept the next launch waiting (28-32 s after every last app, 2026-12-26).
+        for _ in range(min(args.grace, SWEEP_GRACE) if sweep else args.grace):
             if not [p for p in _prefix_procs(prefix) if p[2] and _proc_image(p[0]) in sent]:
                 break
             _t.sleep(1)
