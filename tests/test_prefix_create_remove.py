@@ -270,9 +270,10 @@ class RemoveMissing(Base):
         self.away = self.p + "-unplugged"
         os.rename(self.p, self.away)
 
-    def remove(self, answer=None, yes=False, json_=False, path=None):
+    def remove(self, answer=None, yes=False, json_=False, path=None, if_missing=False):
         """(exit code, output); `answer`: what is typed in a terminal, None without one."""
-        argv = [*(["--json"] if json_ else []), "prefix", "remove", path or self.p, *(["--yes"] if yes else [])]
+        argv = [*(["--json"] if json_ else []), "prefix", "remove", path or self.p, *(["--yes"] if yes else []),
+                *(["--if-missing"] if if_missing else [])]
         buf, self.question = io.StringIO(), None
 
         def ask(q):
@@ -366,6 +367,29 @@ class RemoveMissing(Base):
         with mock.patch.object(self.cli, "_why_not_missing", side_effect=[None, "the folder is there again"]):
             code, out = self.remove("y")
         self.assertEqual(code, self.cli.EX_BADPREFIX)
+        self.assertUnchanged()
+
+    def test_if_missing_forgets_a_missing_one(self):
+        code, out = self.remove(yes=True, json_=True, if_missing=True)
+        self.assertEqual((code, json.loads(out)["record_removed"]), (0, True))
+        self.assertForgotten()
+
+    def test_if_missing_still_asks(self):
+        self.assertEqual(self.remove(json_=True, if_missing=True)[0], self.cli.EX_BADPREFIX)
+        self.assertUnchanged()
+
+    def test_if_missing_never_moves_a_prefix_that_is_there(self):
+        """Collider's Forget, with the drive plugged in again since its page was drawn."""
+        os.rename(self.away, self.p)
+        code, out = self.remove(yes=True, json_=True, if_missing=True)
+        self.assertEqual((code, json.loads(out)["missing"]), (self.cli.EX_BADPREFIX, False))
+        self.assertTrue(os.path.isdir(os.path.join(self.p, "drive_c")))
+        self.assertFalse(os.path.exists(os.path.join(self.cli.DATA_HOME, "Trash")))
+        self.assertUnchanged()
+
+    def test_if_missing_with_a_path_neutron_does_not_know(self):
+        code, out = self.remove(yes=True, json_=True, if_missing=True, path=self.p + "-other")
+        self.assertEqual((code, json.loads(out)["record_removed"]), (0, False))
         self.assertUnchanged()
 
     def test_refuses_while_programs_from_it_still_run(self):
