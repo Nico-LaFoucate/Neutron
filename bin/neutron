@@ -11843,9 +11843,11 @@ def _console_session(args, proc, profile, program, prefix, env, log_path, log_fh
         sys.stdout.flush()
     else:
         log("%s started (pid %d), WINEDEBUG=%s. Its output follows until it closes%s. Ctrl+C stops showing it and "
-            "leaves %s running." % (name, proc.pid, launched["winedebug"],
+            "leaves %s running.%s" % (name, proc.pid, launched["winedebug"],
                                     "; it is also written to %s" % log_path if log_path else
-                                    " and is not written to disk (add --log for a file)", name))
+                                    " and is not written to disk (add --log for a file)", name,
+                                    " Add --debug fixme+all to see Wine's fixme messages too."
+                                    if launched["winedebug"].startswith("fixme-all") else ""))
     if (program and not program.get("link") and not program.get("tool")
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
         _start_program_scheme_watch(prefix, args.app[len("program-"):], proc.pid)
@@ -20906,7 +20908,8 @@ def build_parser():
                          "NEUTRON_LOG_TERMINAL=all (off: show nothing).")
     pl.add_argument("--console", action="store_true",
                     help="stay in the terminal until the app closes and show its output (Wine's and the "
-                         "app's) as it comes, like `wine app.exe`. Nothing is written to disk unless "
+                         "app's) as it comes. Neutron leaves out Wine's fixme messages (features Wine lacks); "
+                         "--debug fixme+all shows them too, like `wine app.exe`. Nothing is written to disk unless "
                          "--log is given too. Ctrl+C stops showing the output and leaves the app running. "
                          "With --json: NDJSON events (launched, output, result).")
     pl.add_argument("--debug", metavar="CHANNELS", default=None,
