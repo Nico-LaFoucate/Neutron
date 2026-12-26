@@ -146,10 +146,13 @@ class _DirectXDisplayPrefix(unittest.TestCase):
         self._dxgi(fixed=True)      # runtime 11.10-121+ provisioned this prefix
         self._running = N._running_app_ids
         N._running_app_ids = lambda prefix: []
+        self._host_gpus = N.drm_gpus
+        N.drm_gpus = lambda *a, **k: [("0x10de", "nvidia")]    # CUDA; never the machine the tests run on
         self._user = os.environ.get("USER")
         os.environ["USER"] = USER
 
     def tearDown(self):
+        N.drm_gpus = self._host_gpus
         N._running_app_ids = self._running
         if self._user is None:
             os.environ.pop("USER", None)
@@ -174,7 +177,7 @@ class _DirectXDisplayPrefix(unittest.TestCase):
             return f.read()
 
 
-class Premiere2026DirectXDisplay(_DirectXDisplayPrefix):
+class PremiereDirectXDisplay(_DirectXDisplayPrefix):
     """Neutron#21 (2026-10-14): Premiere 2026+ draws its Transform/Crop handles with a GPU overlay renderer
     that Adobe's OpenGL display drops, so Premiere 2026+ keeps Adobe's default DirectX display (`false`) --
     including undoing the `true` older CLIs wrote -- and launches with blit-to-window off. Premiere 2025
@@ -267,6 +270,45 @@ class Premiere2026DirectXDisplay(_DirectXDisplayPrefix):
                          os.path.join(os.path.dirname(exe), "dxvk.conf"), exe=exe)
         self.assertNotIn("NEUTRON_DISABLE_BTW", env)
 
+    def _launch_btw(self, year):
+        exe = os.path.join(self.adobe, "Adobe Premiere Pro %d" % year, "Adobe Premiere Pro.exe")
+        env = {}
+        N._apply_app_env(env, "premiere", N.APP_PROFILES["premiere"], self.prefix,
+                         os.path.join(os.path.dirname(exe), "dxvk.conf"), exe=exe)
+        return env.get("NEUTRON_DISABLE_BTW")
+
+    def test_without_cuda_every_premiere_gets_the_directx_display(self):
+        """Neutron#83 (2026-12-24): Intel graphics, both monitors black with the `true` an older CLI wrote. Premiere 2020
+        keeps its prefs in 14.0. The value and blit-to-window must switch together, on every non-CUDA machine."""
+        old_cli = PREMIERE_PREFS.replace("DisableDirectXDisplay\tfalse", "DisableDirectXDisplay\ttrue")
+        for gpus in ([("0x8086", "i915")], [("0x1002", "amdgpu")], [("0x10de", "nouveau")], []):
+            N.drm_gpus = lambda *a, gpus=gpus, **k: gpus
+            p25 = self._premiere(2025, old_cli)
+            self._premiere(2020)
+            d20 = os.path.join(self.roaming, "Premiere Pro", "14.0")
+            os.makedirs(d20, exist_ok=True)
+            p20 = os.path.join(d20, "Debug Database.txt")
+            with open(p20, "w", newline="") as f:
+                f.write(old_cli)
+            self._run()
+            for p in (p25, p20):
+                self.assertEqual(_settings(self._read(p))[1], ["DS.DisableDirectXDisplay", "false", "false"], gpus)
+            self.assertEqual([self._launch_btw(y) for y in (2020, 2025, 2026)], ["1", "1", "1"], gpus)
+
+    def test_nvidia_beside_another_gpu_keeps_2025_on_the_opengl_display(self):
+        N.drm_gpus = lambda *a, **k: [("0x8086", "i915"), ("0x10de", "nvidia")]
+        p25 = self._premiere(2025, PREMIERE_PREFS)
+        self._run()
+        self.assertEqual(_settings(self._read(p25))[1], ["DS.DisableDirectXDisplay", "true", "false"])
+        self.assertIsNone(self._launch_btw(2025))
+
+    def test_without_cuda_an_older_runtime_keeps_the_opengl_display(self):
+        N.drm_gpus = lambda *a, **k: [("0x8086", "i915")]
+        self._dxgi(fixed=False)
+        p25 = self._premiere(2025, PREMIERE_PREFS)
+        self._run()
+        self.assertEqual(_settings(self._read(p25))[1], ["DS.DisableDirectXDisplay", "true", "false"])
+        self.assertIsNone(self._launch_btw(2025))
 
 
 AE_PREFS = ("AEDebugDatabaseVersion\t2\t0\r\r\n"
