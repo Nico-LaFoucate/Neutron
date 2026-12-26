@@ -8,6 +8,8 @@ body:
         Thanks for reporting a bug. This form is for launching and running the Adobe apps, and for the `neutron` CLI (setup, update, uninstall, prefixes).
         Problems with the Collider app itself, with installing an app (Mud Hut) or with the neutron-wine runtime go to those repositories' Issues.
         Please report one bug per issue. Questions go to [Discussions](https://github.com/Nico-LaFoucate/Neutron/discussions).
+
+        Neutron is tested with official, unmodified apps and plug-ins. I can't help with modified copies. If a problem doesn't happen here with the official version, I'll share what I tested and close the report. If you find something new, I'm happy to reopen it.
   - type: dropdown
     id: app
     attributes:
