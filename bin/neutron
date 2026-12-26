@@ -7583,6 +7583,34 @@ def ensure_indesign_menu_win10(wine, prefix):
         yield name, "added"
 
 
+# Web browsers inside programs get Windows' own system colors, not this prefix's palette (DEFAULT_THEME_COLORS). On Windows
+# the dark mode never changes GetSysColor: text stays black, windows white. The palette differs from that on purpose, for
+# what Wine draws. WebView2 hands these colors to web pages (every field without a color of its own is FieldText) but
+# paints the fields itself, white: the text of such a field was 224 224 224 on white (lab 2026-12-26). The runtime (win32u,
+# patch app-system-colors) reads this value; an older runtime ignores it. Its kill switch is NEUTRON_APP_SYSTEM_COLORS=0.
+# Not CEPHtmlEngine.exe, the browser of Adobe's panels: libcef asks for the same colors, so panels would change too (a
+# select list from dark to white), and nobody has looked at them that way.
+BROWSER_COLOR_EXES = ("msedgewebview2.exe",)
+BROWSER_COLOR_VALUE = ("SystemColors", "default")
+
+
+def ensure_browser_system_colors(wine, prefix):
+    """AppDefaults\\<exe> "SystemColors" = "default" for each of BROWSER_COLOR_EXES. Yields (exe, action): "added", "kept"
+    (a SystemColors value exists, ours or not: "palette" keeps the prefix's colors) or "unreadable" (user.reg). Reads
+    user.reg on disk; writes through the runtime's reg.exe (reg_set), which only new processes see."""
+    name, data = BROWSER_COLOR_VALUE
+    for exe in BROWSER_COLOR_EXES:
+        key = "Software\\Wine\\AppDefaults\\" + exe
+        values = _reg_section_values(os.path.join(prefix, "user.reg"), key)
+        if values is None:
+            yield exe, "unreadable"
+        elif any(n.lower() == name.lower() for n in values):
+            yield exe, "kept"
+        else:
+            reg_set(wine, prefix, "HKCU\\" + key, name, "REG_SZ", data)
+            yield exe, "added"
+
+
 def ensure_lightroom_system_dpi(wine, prefix):
     """Give Lightroom Classic in `prefix` Windows' "System" high-DPI override (see LRC_LAYERS_FLAGS).
 
@@ -9375,6 +9403,8 @@ def cmd_prefix_provision(args):
     event(args, event="progress", stage="theme", pct=93, msg="applying the default Neutron theme")
     th = apply_theme(wine, prefix)
     steps.append({"step": "theme", "detail": th, "ok": th.get("ok", False)})
+    for name, action in ensure_browser_system_colors(wine, prefix):
+        steps.append({"step": "browser_system_colors", "exe": name, "ok": True, "action": action})
 
     event(args, event="progress", stage="dxvk", pct=94, msg="placing the Adobe DXVK config")
     # 3. DXVK config at the prefix root (idempotent — don't clobber an existing one).
@@ -11606,6 +11636,15 @@ def cmd_launch(args):
                                               else "Windows 10 (this runtime has no DWM caption buttons)"))
     except Exception as e:
         log("Photoshop title bar setting not written (%s)" % e)
+
+    # Windows' own system colors for the web browser inside programs (BROWSER_COLOR_EXES), also for a prefix made before
+    # Neutron set them. Best-effort; never blocks.
+    try:
+        for name, action in ensure_browser_system_colors(wine, prefix):
+            if action == "added":
+                log("%s: Windows' own system colors for web pages" % name)
+    except Exception as e:
+        log("browser color setting not written (%s)" % e)
 
     # Lightroom Classic's "System" high-DPI override (LRC_LAYERS_FLAGS), also for a Lightroom installed after
     # provisioning. Best-effort; never blocks.
