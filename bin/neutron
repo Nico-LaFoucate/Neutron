@@ -31,6 +31,7 @@ import re
 import shlex
 import signal
 import struct
+import threading
 import time
 
 # --- exit codes ------------------------------------------------------------
@@ -8812,6 +8813,12 @@ def _end_provision_session(wine, prefix, token):
                                                                        if left else {})}
 
 
+# How long the first Wine start of a provision may take, and when to say once that it is still going (the owner's
+# decision, 2026-12-26: it was 4 minutes, which a very slow computer can need). Seconds.
+FIRST_START_LIMIT = 600
+FIRST_START_SAY = 120
+
+
 # The provision steps without which the apps do not start or run wrong. One that failed makes the provision fail; any
 # other failed step (WebView2, the theme, Mono) is only named. "init" is Wine's own update of the prefix.
 PROVISION_REQUIRED = ("init", "microsoft", "natives", "ms_core_fonts")
@@ -8874,7 +8881,7 @@ def cmd_prefix_provision(args):
     # Wine session. `update` skips such a prefix for the same reason. Mud Hut's own call passes (it made sure that nothing
     # is open, and its lock is what mudhut_busy sees); when another provision runs it waits, so its job can finish.
     by_mudhut = _called_by_mudhut(prefix)
-    if not _lock_folder(prefix, wait=600 if by_mudhut else 1.0):
+    if not _lock_folder(prefix, wait=FIRST_START_LIMIT + 600 if by_mudhut else 1.0):     # its first start, and the rest
         die({"ok": False, "prefix": prefix,
              "reason": "this prefix is already being set up by another Neutron command. Wait for it to finish, then try "
                        "again. Nothing was changed."}, EX_RUNNING, args.json)
@@ -8936,6 +8943,12 @@ def cmd_prefix_provision(args):
     full = not getattr(args, "microsoft_only", False)
     if full and not fresh:
         _mark_provision_incomplete(prefix, True)
+
+    def still_working():
+        msg = "Still working. The first Wine start can take a while on a slow computer."
+        event(args, event="note", stage="init", msg=msg)
+        if not args.json:
+            log(msg)
     try:
         env = dict(os.environ)
         env["WINEPREFIX"] = prefix
@@ -8964,9 +8977,15 @@ def cmd_prefix_provision(args):
         # (2026-11-06). Then let the session end as before -- unless the prefix's own services keep it up
         # (wineserver_wait). A new prefix's system.reg is first written when the server saves, and the check below
         # reads it.
-        with open(wineboot_log, "wb") as wl:
-            wineboot_rc = subprocess.run([wine, "wineboot", "-u", "-r"], env=env,
-                                         stdout=wl, stderr=wl, timeout=240).returncode
+        slow = threading.Timer(FIRST_START_SAY, still_working)
+        slow.daemon = True
+        slow.start()
+        try:
+            with open(wineboot_log, "wb") as wl:
+                wineboot_rc = subprocess.run([wine, "wineboot", "-u", "-r"], env=env,
+                                             stdout=wl, stderr=wl, timeout=FIRST_START_LIMIT).returncode
+        finally:
+            slow.cancel()
         if fresh:
             registry_to_disk(wine, prefix)
         else:
@@ -8978,7 +8997,7 @@ def cmd_prefix_provision(args):
                   "ok": os.path.isfile(sysreg) and not wineboot_error and not wineboot_rc})
     if not steps[-1]["ok"]:
         steps[-1]["detail"] = "Wine did not finish setting up the prefix (wineboot %s); its output is in %s" % (
-            "ran longer than 4 minutes" if wineboot_error and "timed out" in wineboot_error else
+            "ran longer than %g minutes" % (FIRST_START_LIMIT / 60) if wineboot_error and "timed out" in wineboot_error else
             "failed: " + wineboot_error if wineboot_error else
             "exited with %s" % wineboot_rc if wineboot_rc else "wrote no registry", wineboot_log)
     # GitHub Neutron#29: when Wine cannot start, wineboot writes no registry, and every later step still ran

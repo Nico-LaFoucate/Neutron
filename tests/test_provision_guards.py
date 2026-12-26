@@ -158,12 +158,65 @@ class FailedSteps(Base):
 
         def run(cmd, *a, **k):
             if "wineboot" in cmd:
-                raise subprocess.TimeoutExpired(cmd, 240)
+                raise subprocess.TimeoutExpired(cmd, k["timeout"])
             return real(cmd, *a, **k)
         with mock.patch.object(self.cli.subprocess, "run", run):
             rc, out = self.provision()
         self.assertEqual((rc, out["failed_steps"][0]["step"]), (1, "init"))
-        self.assertIn("4 minutes", out["reason"])
+        self.assertIn("10 minutes", out["reason"])
+
+    def slow_start(self, sleeps, say, limit):
+        """A provision whose first Wine start takes `sleeps` seconds: (exit code, its JSON lines)."""
+        with open(self.wine, "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = wineboot ] && exec sleep %s\nexit 0\n' % sleeps)
+        buf = io.StringIO()
+        patches = [mock.patch.object(self.cli, n, return_value=v) for n, v in self.STEPS.items()]
+        patches += [mock.patch.object(self.cli, "FIRST_START_SAY", say), mock.patch.object(self.cli, "FIRST_START_LIMIT", limit),
+                    mock.patch.object(self.cli, "resolve_wine", return_value=(self.wine, True)),
+                    mock.patch.dict(os.environ, {**self.env, "NEUTRON_WINE_VERSION": VER})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        begun = time.monotonic()
+        with redirect_stdout(buf):
+            try:
+                rc = self.cli.main(["--json", "--progress", "prefix", "provision", self.p])
+            except SystemExit as e:
+                rc = e.code
+        self.took = time.monotonic() - begun
+        return rc, [json.loads(line) for line in buf.getvalue().splitlines()]
+
+    def notes(self, lines):
+        return [e["msg"] for e in lines if e.get("event") == "note" and "Still working" in e["msg"]]
+
+    def test_the_first_start_has_ten_minutes_and_a_word_after_two(self):
+        self.assertEqual((self.cli.FIRST_START_SAY, self.cli.FIRST_START_LIMIT), (120, 600))
+
+    def test_a_slow_first_start_says_so_once_and_succeeds(self):
+        rc, lines = self.slow_start(1.5, say=0.2, limit=30)          # seven times the wait: still one message
+        self.assertEqual((rc, lines[-1]["ok"]), (0, True), lines[-1])
+        self.assertEqual(len(self.notes(lines)), 1, lines)
+        stages = [(e.get("event"), e.get("stage")) for e in lines]
+        self.assertLess(stages.index(("progress", "init")), stages.index(("note", "init")))
+        self.assertLess(stages.index(("note", "init")), stages.index(("progress", "graphics")))
+
+    def test_a_normal_first_start_says_nothing(self):
+        rc, lines = self.slow_start(0, say=5, limit=30)
+        self.assertEqual((rc, self.notes(lines)), (0, []))
+
+    def test_a_first_start_that_never_ends_fails_at_the_limit(self):
+        rc, lines = self.slow_start(60, say=0.2, limit=1)
+        self.assertLess(self.took, 30)
+        self.assertEqual((rc, lines[-1]["ok"], lines[-1]["failed_steps"][0]["step"]), (1, False, "init"), lines[-1])
+        self.assertIn("ran longer than", lines[-1]["reason"])
+        self.assertEqual(len(self.notes(lines)), 1)
+        self.assertTrue(self.incomplete())
+
+    def test_mud_huts_provision_waits_for_a_whole_slow_one(self):
+        with mock.patch.object(self.cli, "_called_by_mudhut", return_value=True), \
+                mock.patch.object(self.cli, "_lock_folder", return_value=False) as lock:
+            self.assertEqual(self.provision()[0], self.cli.EX_RUNNING)
+        self.assertGreater(lock.call_args.kwargs["wait"], self.cli.FIRST_START_LIMIT + 300)
 
     def test_an_optional_step_is_named_and_stays_ok(self):
         # No WebView2 (offline): the apps run, the sign-in window does not. Said, not a failed provision.
