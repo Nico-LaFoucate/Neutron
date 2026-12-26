@@ -29,7 +29,7 @@ ELF32 = b"\x7fELF\x01\x01\x01" + b"\0" * 9
 ELF64 = b"\x7fELF\x02\x01\x01" + b"\0" * 9
 MINT_SET = ("libwayland-client0:i386 libwayland-egl1:i386 libxkbcommon0:i386 libxkbregistry0:i386 libfreetype6:i386 "
             "libfontconfig1:i386 libgnutls30t64:i386 libx11-6:i386 libxext6:i386 libxcb1:i386 libxcb-randr0:i386 "
-            "libxrender1:i386 libxrandr2:i386 libxi6:i386 libxcursor1:i386 libxfixes3:i386")
+            "libxrender1:i386 libxrandr2:i386 libxi6:i386 libxcursor1:i386 libxfixes3:i386 libxcomposite1:i386")
 
 
 class Died(Exception):
@@ -117,7 +117,7 @@ class Lib32Libs(unittest.TestCase):
         self.assertEqual(self.plan()["command"],
                          "pacman -S --needed --noconfirm lib32-wayland lib32-libxkbcommon lib32-freetype2 "
                          "lib32-fontconfig lib32-gnutls lib32-libx11 lib32-libxext lib32-libxcb lib32-libxrender "
-                         "lib32-libxrandr lib32-libxi lib32-libxcursor lib32-libxfixes")
+                         "lib32-libxrandr lib32-libxi lib32-libxcursor lib32-libxfixes lib32-libxcomposite")
         self.all_libs("usr/lib32")
         self.assertIsNone(N.lib32_problem(self.root))
 

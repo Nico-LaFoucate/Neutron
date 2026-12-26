@@ -723,6 +723,17 @@ GECKO_VERSION = "2.47.4"
 MONO_CANDIDATES = [os.environ.get("NEUTRON_MONO"), "/usr/share/wine/mono"]
 GECKO_CANDIDATES = [os.environ.get("NEUTRON_GECKO"), "/usr/share/wine/gecko"]
 
+# Direct3D without Vulkan (2026-12-26: Construct Classic, a 32-bit Direct3D 9 program, ended the moment it showed a
+# layout, on a Radeon R2 with the old radeon kernel driver, which no Vulkan driver supports). The prefix's d3d8, d3d9,
+# d3d10core, d3d11 and dxgi are DXVK's, and DXVK draws only through Vulkan. With this variable at 1, Neutron's Wine
+# (ntdll, load_builtin) asks the Vulkan loader itself when a program loads one of them, and when that process has no
+# device with Vulkan 1.3 it loads Wine's own DLL instead, which draws through OpenGL. It is asked in the process because
+# a 32-bit program needs a 32-bit loader and driver, which many machines lack beside a complete 64-bit one, and at every
+# start, so installing a driver is enough to get DXVK back. A program's own copy of such a DLL and one named in
+# WINEDLLOVERRIDES stay as they are. Programs only: the Adobe apps need DXVK and never get it (no_vulkan_notice says
+# so at launch). NEUTRON_D3D_FALLBACK=0 on the command line or in neutron-env.conf: DXVK whatever the machine has.
+D3D_FALLBACK_ENV = "NEUTRON_D3D_FALLBACK"
+
 # DXVK workaround: winevulkan can't marshal VK_EXT_graphics_pipeline_library
 # create-infos under winewayland.drv -> disable that DXVK feature.
 DXVK_GPL_LINE = "dxvk.enableGraphicsPipelineLibrary = False"
@@ -1404,6 +1415,9 @@ def _apply_app_env(env, app, profile, prefix, dxvk_conf, protected=(), exe=None,
         overrides = _drop_dll_overrides(overrides, ("ucrtbase",))
     if not nvidia:
         overrides = _drop_dll_overrides(overrides, NVIDIA_ONLY_DLL_OVERRIDES)
+    # Programs only: Wine's own Direct3D where the program finds no Vulkan device (D3D_FALLBACK_ENV).
+    if profile.get("dxvk_conf") == PROGRAMS_DXVK_CONF:
+        env.setdefault(D3D_FALLBACK_ENV, "1")
     if overrides:                                # empty => leave unset (match the proven minimal launch)
         # MERGE, never assign. This used to be a bare assignment, which silently discarded any
         # WINEDLLOVERRIDES the caller set or that neutron-env.conf had just applied -- and
@@ -9907,6 +9921,13 @@ def cmd_prefix_remove(args):
 # ⛔ Only list a gate here once its fix has SHIPPED. This is the bisect surface for released
 # behaviour, not a dumping ground for every getenv in the tree.
 NEUTRON_GATES = {
+    "d3d-fallback": {
+        "env": D3D_FALLBACK_ENV, "default": True,
+        "what": "a Windows program (not an Adobe app) that finds no Vulkan device gets Wine's own Direct3D, drawn with OpenGL",
+        "why": "DXVK, Neutron's Direct3D, draws only through Vulkan; on a GPU without a Vulkan driver, or for a 32-bit program "
+               "without 32-bit Vulkan libraries, Construct Classic ended as soon as it showed a layout. With a Vulkan device "
+               "nothing changes. Off = DXVK always.",
+    },
     "nvcuda-system32-only": {
         "env": "NEUTRON_NVCUDA_SYSTEM32_ONLY", "default": True,
         "what": "where nvcuda-auto-off applies, only System32's nvcuda.dll is left out; a program's own copy still loads",
@@ -11526,6 +11547,10 @@ def cmd_launch(args):
                      "works: compare it with a launch from Collider or a terminal."},
             EX_DEP, args.json)
 
+    _no_vk_log, _no_vk = no_vulkan_notice(program, exe, env)
+    if _no_vk_log:
+        log(("WARNING: " if _no_vk else "") + _no_vk_log)
+
     # A file to open: the --project flag (Collider passes a Windows path) or an
     # optional positional (a .desktop file association passes a Linux %f path).
     project = args.project or getattr(args, "project_file", None)
@@ -11822,11 +11847,12 @@ def cmd_launch(args):
                 EX_FAIL, args.json)
         pid = handed_off
 
+    _notices = ([X11_NOTICE] if display_mode == "x11" else []) + ([_no_vk] if _no_vk else [])
     # `log` is returned so Collider can surface "open log" in the UI and so a bug
     # report can name the exact file without the user hunting for it.
     emit({"ok": True, "launched": True, "app": args.app,
           "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
-          **({"notice": X11_NOTICE} if display_mode == "x11" else {}),
+          **({"notice": "; ".join(_notices)} if _notices else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
     # Not for Wine's own tools (`prefix winecfg` / `prefix regedit`), which are no recorded program.
     if (program and not program.get("link") and not program.get("tool")
@@ -13398,6 +13424,7 @@ VULKAN_ICD_DRIVERS = (
     ("libGLX_nvidia", NVIDIA_PCI_VENDOR, "NVIDIA"),
     ("libEGL_nvidia", NVIDIA_PCI_VENDOR, "NVIDIA"),
     ("libvulkan_nouveau", NVIDIA_PCI_VENDOR, "NVK"),
+    ("libvulkan_lvp", None, "lavapipe"),          # Mesa's software Vulkan: no GPU's, it draws with the processor
 )
 # The Vulkan loader's system search path on Linux (user directories are added from the environment).
 VULKAN_ICD_DIRS = ("etc/xdg/vulkan/icd.d", "etc/vulkan/icd.d", "usr/local/etc/vulkan/icd.d",
@@ -13410,6 +13437,11 @@ VULKAN_DRIVER_HINT = {
     NVIDIA_PCI_VENDOR: "NVIDIA's driver package (nvidia-utils on Arch)",
 }
 VULKAN_LOADER_HINT = "vulkan-icd-loader (Arch), vulkan-loader (Fedora), libvulkan1 (Debian, Ubuntu, openSUSE)"
+OPENGL_32BIT_HINT = ("lib32-mesa and lib32-libglvnd (Arch), mesa-libGL.i686 and mesa-libEGL.i686 (Fedora), libgl1:i386, "
+                     "libegl1:i386 and libgl1-mesa-dri:i386 (Debian, Ubuntu, Mint)")
+VULKAN_32BIT_HINT = ("lib32-vulkan-icd-loader and the lib32 package of the driver (Arch), vulkan-loader.i686 and "
+                     "mesa-vulkan-drivers.i686 (Fedora), libvulkan1:i386 and mesa-vulkan-drivers:i386 (Debian, Ubuntu, "
+                     "Mint)")
 OPENCL_VENDORS_DIR = "etc/OpenCL/vendors"
 OPENCL_LOADER_HINT = "ocl-icd (Arch, Fedora), ocl-icd-libopencl1 (Debian, Ubuntu), libOpenCL1 (openSUSE)"
 ROCM_OPENCL_HINT = ("rocm-opencl-runtime (Arch, CachyOS), rocm-opencl (Fedora, openSUSE Tumbleweed), "
@@ -13600,31 +13632,32 @@ def _ld_so_conf_dirs(root="/"):
     return out
 
 
-def _is_elf64(path):
+def _is_elf64(path, bits=64):
     try:
         with open(path, "rb") as f:
             head = f.read(5)
     except OSError:
         return False
-    return head[:4] == b"\x7fELF" and head[4:5] == b"\x02"
+    return head[:4] == b"\x7fELF" and head[4:5] == (b"\x01" if bits == 32 else b"\x02")
 
 
-def find_shared_lib(name, root="/"):
+def find_shared_lib(name, root="/", bits=64):
     """Where the dynamic linker would find a 64-bit library: `name` itself when it is a path, else the
     first 64-bit match in the standard and ld.so.conf directories. None when there is none (a 32-bit
-    copy in Fedora's /usr/lib does not count)."""
+    copy in Fedora's /usr/lib does not count). `bits=32`: the same for a 32-bit process."""
     if "/" in name:
         p = os.path.join(root, name.lstrip("/"))
-        return p if _is_elf64(p) else None
-    for d in list(LIB_DIRS) + _ld_so_conf_dirs(root):
+        return p if _is_elf64(p, bits) else None
+    for d in list(LIB32_DIRS if bits == 32 else LIB_DIRS) + _ld_so_conf_dirs(root):
         p = os.path.join(root, d, name)
-        if _is_elf64(p):
+        if _is_elf64(p, bits):
             return p
     return None
 
 
-def vulkan_drivers(root="/", env=None):
-    """{pci_vendor: [driver names]} for every Vulkan driver the loader can find whose library exists.
+def vulkan_drivers(root="/", env=None, bits=64):
+    """{pci_vendor: [driver names]} for every Vulkan driver the loader can find whose library exists (for a 32-bit
+    process with `bits=32`); Mesa's software Vulkan is under None.
     VK_DRIVER_FILES / VK_ICD_FILENAMES replace the search, VK_ADD_DRIVER_FILES adds to it, as in the
     Vulkan loader."""
     env = os.environ if env is None else env
@@ -13654,9 +13687,9 @@ def vulkan_drivers(root="/", env=None):
         except (OSError, ValueError, AttributeError):
             continue
         if "/" in lib and not lib.startswith("/"):
-            present = _is_elf64(os.path.join(os.path.dirname(fpath), lib))   # relative to the ICD file
+            present = _is_elf64(os.path.join(os.path.dirname(fpath), lib), bits)   # relative to the ICD file
         else:
-            present = bool(find_shared_lib(lib, root)) if lib else False
+            present = bool(find_shared_lib(lib, root, bits)) if lib else False
         base = os.path.basename(lib)
         for prefix, vendor, name in VULKAN_ICD_DRIVERS:
             if base.startswith(prefix):
@@ -13735,6 +13768,131 @@ def _gpu_label(g, gfx=False):
     return "%s %s(%s)" % (g["vendor"], (g["name"] + " ") if g.get("name") else "", ids)
 
 
+def _gpu_vulkan_names(g, drivers):
+    """The names of the drivers (vulkan_drivers) that serve this GPU."""
+    names = drivers.get(g["vendor_id"], [])
+    if g["vendor_id"] == NVIDIA_PCI_VENDOR:       # NVIDIA's driver and NVK each serve only their kernel driver
+        names = [n for n in names if (n == "NVK") == (g["driver"] == "nouveau")]
+    if g["vendor_id"] == AMD_PCI_VENDOR and g["driver"] == "radeon":
+        names = []                               # neither RADV nor AMDVLK runs on the old radeon driver
+    return names
+
+
+def vulkan_state(gpus, root="/", env=None):
+    """What a 64-bit and a 32-bit process find: {64: state, 32: state}, each "ok" (a driver for a GPU here), "software"
+    (only Mesa's software Vulkan), "no-loader" or "no-driver"; None when a GPU here is of a vendor this does not know.
+    Read from the installed files, to describe the machine. What a program uses is decided when it starts, by asking
+    Vulkan itself (D3D_FALLBACK_ENV)."""
+    out = {}
+    for bits in (64, 32):
+        drivers = vulkan_drivers(root, env, bits)
+        if not find_shared_lib("libvulkan.so.1", root, bits):
+            out[bits] = "no-loader"
+        elif any(_gpu_vulkan_names(g, drivers) for g in gpus):
+            out[bits] = "ok"
+        elif any(g["vendor_id"] not in VULKAN_DRIVER_HINT for g in gpus):
+            out[bits] = None
+        else:
+            out[bits] = "software" if drivers.get(None) else "no-driver"
+    return out
+
+
+_NO_VULKAN = ("no-loader", "no-driver")
+
+
+def has_opengl(root="/", bits=64):
+    """True when a process of this kind finds the OpenGL libraries Wine loads (GLX on X11, EGL on Wayland)."""
+    return all(find_shared_lib(n, root, bits) for n in ("libGL.so.1", "libEGL.so.1"))
+
+
+def programs_direct3d_check(gpus, root="/", env=None, fallback=False):
+    """Doctor's `programs-direct3d`: how other Windows programs draw where a 64-bit or a 32-bit process finds no Vulkan
+    driver, and that the Adobe apps cannot. None when both find one. `fallback`: this runtime has D3D_FALLBACK_ENV."""
+    state = vulkan_state(gpus, root, env)
+    none = [b for b in (64, 32) if state[b] in _NO_VULKAN]
+    soft = [b for b in (64, 32) if state[b] == "software"]
+    if not none and not soft:
+        return None
+    no_gl = [b for b in none if not has_opengl(root, b)]
+    out = []
+    if none:
+        why = {"no-loader": "%d-bit libvulkan.so.1 is missing", "no-driver": "no %d-bit Vulkan driver for this GPU"}
+        out.append("%s Windows programs find no Vulkan (%s), so %s" % (
+            " and ".join("%d-bit" % b for b in none), "; ".join(why[state[b]] % b for b in none),
+            "they draw with Wine's own Direct3D through OpenGL" if fallback else
+            "those that use Direct3D cannot draw; a newer Neutron runtime draws them through OpenGL (`neutron update`)"))
+    if soft:
+        out.append("%s Windows programs find only Mesa's software Vulkan, which draws with the processor and is slow"
+                   % " and ".join("%d-bit" % b for b in soft))
+    if none == [32] and state[64] == "ok":
+        out.append("for Vulkan in 32-bit programs too, install " + VULKAN_32BIT_HINT)
+    c = {"name": "programs-direct3d", "ok": True, "vulkan": {str(b): state[b] for b in state}}
+    if no_gl:
+        out.append("%s OpenGL is missing too, so those cannot draw until it is installed%s" % (
+            " and ".join("%d-bit" % b for b in no_gl), ": " + OPENGL_32BIT_HINT if 32 in no_gl else ""))
+        c["warning"] = True
+    if state[64] in _NO_VULKAN:
+        out.append("the Adobe apps draw only through Vulkan and do not work on this machine without it")
+        c["warning"] = True
+    c["detail"] = ". ".join(o[:1].upper() + o[1:] for o in out)
+    return c
+
+
+_d3d_fallback_cache = {}
+
+
+def runtime_has_d3d_fallback(wine):
+    """True when this runtime knows D3D_FALLBACK_ENV (the name is in its 64-bit ntdll.so)."""
+    if not wine:
+        return False
+    lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(wine))), "lib", "wine", "x86_64-unix", "ntdll.so")
+    if lib not in _d3d_fallback_cache:
+        try:
+            with open(lib, "rb") as f:
+                _d3d_fallback_cache[lib] = D3D_FALLBACK_ENV.encode() in f.read()
+        except OSError:
+            _d3d_fallback_cache[lib] = False
+    return _d3d_fallback_cache[lib]
+
+
+def _pe_bits(exe):
+    """32 or 64 for a Windows program, None when it cannot be read."""
+    try:
+        with open(exe, "rb") as f:
+            head = f.read(4096)
+        at = int.from_bytes(head[0x3c:0x40], "little")
+        machine = head[at + 4:at + 6] if head[:2] == b"MZ" and head[at:at + 4] == b"PE\0\0" else b""
+    except OSError:
+        return None
+    return {b"\x4c\x01": 32, b"\x64\x86": 64}.get(machine)
+
+
+NO_VULKAN_ADOBE_NOTICE = ("no Vulkan driver was found on this machine, and the Adobe apps draw only through Vulkan: the app "
+                          "may close or stay empty. `neutron doctor` says what is missing")
+
+
+def no_vulkan_notice(program, exe, env, gpus=None, root="/"):
+    """What `launch` says when the files on this machine have no Vulkan for the app: (text for the log, text for the
+    result or None). ("", None) when there is nothing to say. Never raises. A program that draws with OpenGL instead
+    is only named in the log."""
+    try:
+        gpus = host_gpus() if gpus is None else gpus
+        state = vulkan_state(gpus, root, env)
+        if not program:
+            return (NO_VULKAN_ADOBE_NOTICE, NO_VULKAN_ADOBE_NOTICE) if state[64] in _NO_VULKAN else ("", None)
+        bits = _pe_bits(exe)
+        if state.get(bits) not in _NO_VULKAN or env.get(D3D_FALLBACK_ENV) != "1":
+            return "", None
+        if not has_opengl(root, bits):
+            t = ("no Vulkan and no OpenGL for this %d-bit program, so its Direct3D cannot draw. `neutron doctor` says what "
+                 "to install" % bits)
+            return t, t
+        return ("no Vulkan for this %d-bit program: its Direct3D is Wine's own, drawn with OpenGL (%s=0 turns this off)"
+                % (bits, D3D_FALLBACK_ENV), None)
+    except Exception:
+        return "", None
+
+
 def gpu_checks(gpus, root="/", env=None, runtime=None):
     """The machine-level GPU checks for `neutron doctor`, as check dicts: `gpu` (each GPU's vendor,
     kernel driver and Vulkan driver) and, on a machine whose GPUs are AMD's with no NVIDIA one, the
@@ -13748,11 +13906,7 @@ def gpu_checks(gpus, root="/", env=None, runtime=None):
     loader = find_shared_lib("libvulkan.so.1", root)
     parts, warn, listed = [], [], []
     for g in gpus:
-        names = vk.get(g["vendor_id"], [])
-        if g["vendor_id"] == NVIDIA_PCI_VENDOR:   # NVIDIA's driver and NVK each serve only their kernel driver
-            names = [n for n in names if (n == "NVK") == (g["driver"] == "nouveau")]
-        if g["vendor_id"] == AMD_PCI_VENDOR and g["driver"] == "radeon":
-            names = []                           # neither RADV nor AMDVLK runs on the old radeon driver
+        names = _gpu_vulkan_names(g, vk)
         listed.append(dict(g, vulkan=names))
         parts.append("%s on %s%s, Vulkan: %s" % (
             _gpu_label(g), g["driver"] or "no kernel driver",
@@ -13760,7 +13914,7 @@ def gpu_checks(gpus, root="/", env=None, runtime=None):
         if not names:
             if g["vendor_id"] == AMD_PCI_VENDOR and g["driver"] == "radeon":
                 warn.append("%s runs on the old radeon kernel driver, which has no Vulkan driver, so "
-                            "DirectX apps cannot use it" % _gpu_label(g))
+                            "the Adobe apps cannot use it" % _gpu_label(g))
             elif g["vendor_id"] in VULKAN_DRIVER_HINT:
                 warn.append("no Vulkan driver for the %s GPU: install %s"
                             % (g["vendor"], VULKAN_DRIVER_HINT[g["vendor_id"]]))
@@ -13777,7 +13931,7 @@ def gpu_checks(gpus, root="/", env=None, runtime=None):
     if not gpus:
         warn.append("the kernel lists no GPU in /sys/class/drm")
     if not loader:
-        warn.append("the Vulkan loader libvulkan.so.1 is missing, so no app can use the GPU: install "
+        warn.append("the Vulkan loader libvulkan.so.1 is missing, so the Adobe apps cannot use the GPU: install "
                     + VULKAN_LOADER_HINT)
     c = {"name": "gpu", "ok": True, "detail": "; ".join(parts + warn) or "no GPU found",
          "gpus": listed}
@@ -14190,6 +14344,9 @@ def doctor_checks(prefix_arg=None):
     try:
         _gpus = host_gpus()
         checks.extend(gpu_checks(_gpus, runtime=runtime_version_of(_wine) if _wine else None))
+        _d3d = programs_direct3d_check(_gpus, fallback=runtime_has_d3d_fallback(_wine))
+        if _d3d:
+            checks.append(_d3d)
     except Exception as e:
         _gpus = []
         check("gpu", True, "could not read the GPUs: %s" % e)
@@ -19786,6 +19943,9 @@ LIB32_LIBS = (
     ("libXi.so.6", "windows", {"debian": "libxi6:i386", "arch": "lib32-libxi"}),
     ("libXcursor.so.1", "windows", {"debian": "libxcursor1:i386", "arch": "lib32-libxcursor"}),
     ("libXfixes.so.3", "windows", {"debian": "libxfixes3:i386", "arch": "lib32-libxfixes"}),
+    # On X11 a Direct3D or OpenGL picture inside a window (an editor's canvas) goes through XComposite; without it that
+    # area stayed black, with DXVK and with Wine's Direct3D (2026-12-26, Mint 22.3 container, Construct Classic).
+    ("libXcomposite.so.1", "windows", {"debian": "libxcomposite1:i386", "arch": "lib32-libxcomposite"}),
 )
 # Where each family keeps 32-bit libraries. /usr/lib holds 64-bit ones on Arch, so a file only counts when it is 32-bit.
 LIB32_DIRS = ("usr/lib/i386-linux-gnu", "lib/i386-linux-gnu", "usr/lib32", "lib32", "usr/lib", "lib")

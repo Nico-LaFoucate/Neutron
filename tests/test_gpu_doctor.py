@@ -464,7 +464,7 @@ class AmdMachine(Base):
     def test_old_radeon_driver(self):
         self.r.gpu(("0x1002", "0x6798", None), "radeon").radv().vk_loader().ocl_loader()
         c = self.checks()
-        self.assertWarning(c["gpu"], "old radeon kernel driver, which has no Vulkan driver")
+        self.assertWarning(c["gpu"], "old radeon kernel driver, which has no Vulkan driver, so the Adobe apps cannot use it")
         self.assertWarning(c["amd-rocm-opencl"], "old radeon kernel driver, which ROCm does not support")
 
     def test_no_kfd_node(self):
