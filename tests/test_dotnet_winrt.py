@@ -17,6 +17,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+from test_report_and_menu_quoting import _tiny_pe
+
 _CLI = os.environ.get("NEUTRON_TEST_CLI") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
 
 
@@ -88,10 +90,16 @@ class DotnetWinrtTest(unittest.TestCase):
         with open(os.path.join(self.prefix, "system.reg"), "w") as f:
             f.write("\n".join(lines) + "\n")
 
-    def mscoree(self, wine):
+    def mscoree(self, wine, clr=(4, 8, 3761, 0)):
+        """mscoree.dll, Wine's or Microsoft's; with Microsoft's its runtime of version `clr` (None: without one)."""
         for d in ("system32", "syswow64"):
             with open(os.path.join(self.win, d, "mscoree.dll"), "wb") as f:
                 f.write(b"MZ" + (b"\0" * 62) + (b"Wine builtin DLL" if wine else b"Microsoft shim  ") + b"\0" * 400)
+        for d in () if wine or not clr else ("Framework", "Framework64"):
+            p = os.path.join(self.win, "Microsoft.NET", d, "v4.0.30319", "clr.dll")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(_tiny_pe(clr))
 
     def placed(self):
         return {rel: _read(os.path.join(self.win, *rel.split("/")))

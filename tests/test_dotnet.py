@@ -17,6 +17,8 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
+from test_report_and_menu_quoting import _tiny_pe
+
 _CLI = os.environ.get("NEUTRON_TEST_CLI") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
 
 
@@ -83,10 +85,16 @@ class DotnetTest(unittest.TestCase):
         with open(os.path.join(self.prefix, "system.reg"), "w") as f:
             f.write("\n".join(lines) + "\n")
 
-    def mscoree(self, wine):
+    def mscoree(self, wine, clr=(4, 8, 3761, 0)):
+        """mscoree.dll, Wine's or Microsoft's; with Microsoft's its runtime of version `clr` (None: without one)."""
         for d in ("system32", "syswow64"):
             with open(os.path.join(self.win, d, "mscoree.dll"), "wb") as f:
                 f.write(b"MZ" + (b"\0" * 62) + (b"Wine builtin DLL" if wine else b"Microsoft shim  ") + b"\0" * 400)
+        for d in () if wine or not clr else ("Framework", "Framework64"):
+            p = os.path.join(self.win, "Microsoft.NET", d, "v4.0.30319", "clr.dll")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(_tiny_pe(clr))
 
     # --- which programs need it -------------------------------------------------------------------------------
 
@@ -120,6 +128,20 @@ class DotnetTest(unittest.TestCase):
         self.reg(378389)                         # 4.5
         self.mscoree(wine=False)
         self.assertFalse(self.cli.dotnet48_installed(self.prefix))
+
+    def test_a_cancelled_install_is_not_dotnet_4_8(self):
+        """2026-12-26, lab: Ctrl+C left .NET 4.0's files, Wine Mono came back with its Release value, and the second
+        `programs dotnet` answered ok ("repaired") without installing anything."""
+        self.reg(533320)                         # Wine Mono's
+        for clr in ((4, 0, 30319, 1), None):
+            self.mscoree(wine=False, clr=clr)
+            self.assertFalse(self.cli.dotnet48_installed(self.prefix), clr)
+        rc, result, _regs, runs = self.run_dotnet()
+        self.assertEqual((rc, result["status"]), (self.cli.EX_OK, "installed"))
+        self.assertEqual(len(runs), 2)           # both of Microsoft's installers ran
+        self.mscoree(wine=False)
+        os.remove(os.path.join(self.win, "Microsoft.NET", "Framework", "v4.0.30319", "clr.dll"))
+        self.assertFalse(self.cli.dotnet48_installed(self.prefix), "32-bit half missing")
 
     def test_provision_leaves_mono_out_of_a_prefix_with_microsofts_dotnet(self):
         self.reg(528049)

@@ -17408,12 +17408,22 @@ def _reg_query_dword(wine, prefix, key, name):
 
 def dotnet48_installed(prefix, wine=None):
     """Whether Microsoft's .NET Framework 4.8 (or a later 4.x) is in the prefix. Wine Mono writes the same NDP\\v4\\Full
-    Release (533320), so that value alone proves nothing: Microsoft's own mscoree.dll must be in system32 too."""
+    Release (533320), so that value alone proves nothing: Microsoft's own mscoree.dll must be in system32 too.
+
+    Both together prove nothing either. 2026-12-26, lab: Ctrl+C in the install left .NET 4.0's mscoree.dll, Wine Mono came
+    back with its Release, and the next `programs dotnet` answered ok without installing anything. So the runtime itself
+    (clr.dll, 64-bit and 32-bit) must be 4.8 as well; .NET 4.0's says 4.0.30319."""
     mscoree = os.path.join(prefix, "drive_c", "windows", "system32", "mscoree.dll")
     release = (_reg_query_dword(wine, prefix, "HKLM\\" + DOTNET_NDP_KEY, "Release") if wine
                else _system_reg_value(prefix, DOTNET_NDP_KEY, "Release"))
     return (os.path.isfile(mscoree) and not _is_wine_builtin(mscoree) and isinstance(release, int)
-            and release >= DOTNET48_RELEASE)
+            and release >= DOTNET48_RELEASE and all(_clr_is_48(prefix, d) for d in ("Framework64", "Framework")))
+
+
+def _clr_is_48(prefix, folder):
+    """Whether windows/Microsoft.NET/<folder> holds the runtime of .NET Framework 4.8 or later."""
+    v = _pe_file_version(os.path.join(prefix, "drive_c", "windows", "Microsoft.NET", folder, "v4.0.30319", "clr.dll"))
+    return bool(v) and tuple(int(n) for n in v.split(".")[:2]) >= (4, 8)
 
 
 def _exe_clr_version(path):
