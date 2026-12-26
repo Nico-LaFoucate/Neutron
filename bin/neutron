@@ -16592,6 +16592,8 @@ def _program_pids(prefix):
         if not is_app:
             continue
         running = _proc_win_exe(pid).lower()
+        if not running:                                        # it is just ending: no command line left. "" is also the
+            continue                                           # launcher exe of a program without one: never compare it
         exact = [i for i, exe, _f, launched in progs if running in (exe, launched)]
         if exact:
             for i in exact:

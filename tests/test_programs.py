@@ -563,6 +563,16 @@ class Programs(unittest.TestCase):
         self.assertEqual(running(helper, (10, folder + "/Wondershare Filmora Launcher.exe")), (True, 10, True))
         self.assertEqual(running(), (False, None, None))
 
+    def test_a_process_that_is_just_ending_is_no_program(self):
+        """2026-12-26, lab: closing Photoshop beside Premiere Pro listed a program that was never started as still
+        running. An ending process has no command line left, and "" was equal to the empty launcher exe of every
+        program without one."""
+        self.install(writes=self.vsdc)
+        self.assertEqual([i for i, p in self.programs_list([(7, "")]).items() if p["running"]], [])
+        with mock.patch.object(self.cli, "_prefix_procs", return_value=[(7, "x.exe", True)]), \
+             mock.patch.object(self.cli, "_proc_win_exe", return_value=""):
+            self.assertEqual(self.cli._running_program_ids(self.prefix), [])
+
     def capcut(self):
         """CapCut 9.7: Start-menu and desktop entries for one launcher, differing only in a --src argument; the launcher
         starts the app from a version folder below it and exits 0."""
