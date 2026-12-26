@@ -9728,13 +9728,82 @@ def _remove_prefix_menu_entries(prefix):
     return gone, removed_icons
 
 
+def _why_not_missing(prefix):
+    """None when nothing is at `prefix`, or the reason why a prefix that cannot be used is not a missing one: a folder
+    that cannot be read, a drive or network folder that does not answer, a folder without a drive_c."""
+    try:
+        os.stat(prefix)
+        os.stat(os.path.join(prefix, "drive_c"))
+    except (FileNotFoundError, NotADirectoryError):
+        return "the folder is there, but it holds no prefix (no drive_c)" if os.path.lexists(prefix) else None
+    except OSError as e:
+        return "the folder cannot be read (%s)" % (e.strerror or e)
+    return "the folder is there again"
+
+
+def _forget_missing_prefix(args, prefix):
+    """`prefix remove` for a recorded prefix whose folder is missing (the owner's decision, 2026-12-26): after asking, its
+    place in Neutron's record and its menu entries go. A folder deleted by hand and one on a drive that is not connected
+    look the same, so the question says so, and nothing at that path is touched. The runtime its entries named is then
+    one nothing uses, for `runtime prune`; as after any removal, no other file goes."""
+    def check():
+        why = _why_not_missing(prefix)
+        if why:
+            die({"ok": False, "prefix": prefix, "reason": "%s was not removed: %s. Nothing was changed." % (prefix, why)},
+                EX_BADPREFIX, args.json)
+        if _prefix_procs(prefix):
+            die({"ok": False, "prefix": prefix, "missing": True,
+                 "reason": "the folder %s is missing, but programs from it are still running. Close them first. Nothing "
+                           "was changed." % prefix}, EX_RUNNING, args.json)
+    check()
+    what = "The folder %s is missing. It may have been deleted, or be on a drive that is not plugged in." % prefix
+    if not getattr(args, "yes", False):
+        if args.json or not sys.stdin.isatty():
+            die({"ok": False, "prefix": prefix, "missing": True,
+                 "reason": what + " Pass --yes to take it off Neutron's list anyway. Nothing was changed."},
+                EX_BADPREFIX, args.json)
+        print("[neutron] " + what)
+        ans = input("[neutron] Take it off Neutron's list and remove its menu entries? No prefix files are deleted. "
+                    "[y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("[neutron] Nothing changed.")
+            return EX_OK
+        check()                                 # the drive can have been plugged in while the question was open
+    entries, icons = _remove_prefix_menu_entries(prefix)
+    recorded = forget_prefix(prefix)
+    if prefix in _named_prefixes():
+        die({"ok": False, "prefix": prefix, "missing": True, "entries_removed": entries, "record_removed": recorded,
+             "reason": "could not take %s off Neutron's list; is %s writable?"
+                       % (prefix, NEUTRON_DATA_DIR if prefix in map(os.path.realpath, _recorded_prefixes()) else APPS_DIR)},
+            EX_FAIL, args.json)
+    caches = refresh_desktop_caches(APPS_DIR) if entries and os.path.isdir(APPS_DIR) else {}
+    again = "neutron prefix provision " + _sh(prefix)
+    selected = _collider_selection()
+    selected = bool(selected) and os.path.realpath(selected) == prefix
+    if args.json:
+        emit({"ok": True, "prefix": prefix, "missing": True, "trash": None, "entries_removed": entries,
+              "icons_removed": len(icons), "record_removed": recorded, "add_again": again,
+              "selected_in_collider": selected, **({"caches": caches} if caches else {})}, True)
+        return EX_OK
+    print("[neutron] Took %s off Neutron's list. No prefix files were deleted." % prefix)
+    if entries:
+        print("[neutron] Removed its %d menu %s." % (len(entries), "entry" if len(entries) == 1 else "entries"))
+    print("[neutron] If the folder comes back, this adds it again: " + again)
+    if selected:
+        print("[neutron] It is still the prefix selected in Collider: select another one there, or click Forget.")
+    return EX_OK
+
+
 def cmd_prefix_remove(args):
     """`neutron prefix remove PATH`: move one of Neutron's prefixes to the desktop's trash (never a delete: the file
     manager's Trash can restore it until it is emptied), remove the menu entries that open it and take it out of
-    `prefix list`. Refuses while anything in it is open, or while Mud Hut is working in it."""
+    `prefix list`. Refuses while anything in it is open, or while Mud Hut is working in it. One whose folder is missing
+    is only taken off Neutron's list, after asking (_forget_missing_prefix)."""
     raw = os.path.abspath(os.path.expanduser(args.path))
     prefix = os.path.realpath(raw)
     if not args.path or not os.path.isdir(os.path.join(prefix, "drive_c")):   # abspath("") is the current folder
+        if args.path and prefix in _prefixes_not_there():
+            return _forget_missing_prefix(args, prefix)
         die({"ok": False, **bad_prefix_reason(args.path)}, EX_BADPREFIX, args.json)
     if prefix not in neutron_prefixes():
         die({"ok": False, "prefix": prefix,
@@ -20786,9 +20855,10 @@ def build_parser():
         ptl.set_defaults(func=cmd_prefix_tool)
 
     prm = psub.add_parser("remove", help="move one of Neutron's prefixes to the trash, with its menu entries and its "
-                                         "place in `prefix list` (refuses while anything in it is open)")
+                                         "place in `prefix list` (refuses while anything in it is open); one whose folder "
+                                         "is missing is only taken off the list")
     prm.add_argument("path")
-    prm.add_argument("--yes", action="store_true", help="do not ask for confirmation in a terminal")
+    prm.add_argument("--yes", action="store_true", help="do not ask for confirmation in a terminal (needed without a terminal when the folder is missing)")
     prm.set_defaults(func=cmd_prefix_remove)
 
     # launch

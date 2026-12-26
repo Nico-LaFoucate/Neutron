@@ -10,11 +10,13 @@ it. Checked here:
   * `prefix winecfg` / `prefix regedit` start Wine's own exe from the prefix through `launch`, marked as a tool;
   * `prefix remove` moves the prefix to the freedesktop.org trash (a .trashinfo beside it, never a delete), removes
     the menu entries that open it and the icons only they used, takes it out of `prefix list`, and refuses while
-    anything in it is open or when it is not one of Neutron's prefixes.
+    anything in it is open or when it is not one of Neutron's prefixes; one whose folder is missing only leaves
+    Neutron's list, after a question (2026-12-26).
 Run:  python3 tests/test_prefix_create_remove.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
 import argparse
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -23,7 +25,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 _CLI = os.environ.get("NEUTRON_TEST_CLI") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
@@ -253,6 +255,135 @@ class Remove(Base):
         self.assertTrue(os.path.isdir(p) and os.path.exists(e))
         self.assertEqual(os.listdir(os.path.join(self.cli.DATA_HOME, "Trash", "info")), [])
         self.assertEqual(self.cli._recorded_prefixes(), [p])
+
+
+class RemoveMissing(Base):
+    """A recorded prefix whose folder is missing: only Neutron's record and menu entries go, and only after a yes."""
+
+    def setUp(self):
+        super().setUp()
+        self.p, self.other = self.prefix("Adobe"), self.prefix("Programs")
+        self.e = self.entry("neutron-photoshop-adobe.desktop", self.p, "neutron-photoshop-adobe")
+        self.kept = self.entry("neutron-program-a-programs.desktop", self.other, "neutron-program-a-programs")
+        self.beside = os.path.join(self.home, "Neutron-Prefixes", "notes.txt")
+        open(self.beside, "w").close()
+        self.away = self.p + "-unplugged"
+        os.rename(self.p, self.away)
+
+    def remove(self, answer=None, yes=False, json_=False, path=None):
+        """(exit code, output); `answer`: what is typed in a terminal, None without one."""
+        argv = [*(["--json"] if json_ else []), "prefix", "remove", path or self.p, *(["--yes"] if yes else [])]
+        buf, self.question = io.StringIO(), None
+
+        def ask(q):
+            self.question = q
+            return answer
+        with redirect_stdout(buf), redirect_stderr(buf), mock.patch.object(self.cli.sys, "stdin") as stdin, \
+                mock.patch("builtins.input", ask):
+            stdin.isatty.return_value = answer is not None
+            try:
+                code = self.cli.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, buf.getvalue()
+
+    def assertUnchanged(self):
+        self.assertEqual(self.cli._recorded_prefixes(), [self.p, self.other])
+        self.assertTrue(os.path.exists(self.e))
+
+    def assertForgotten(self):
+        self.assertEqual(self.cli._recorded_prefixes(), [self.other])
+        self.assertEqual(self.cli._prefixes_not_there(), [])
+        self.assertFalse(os.path.exists(self.e))
+        self.assertTrue(os.path.exists(self.kept) and os.path.exists(self.beside))
+        self.assertTrue(os.path.isdir(os.path.join(self.away, "drive_c")))
+        self.assertFalse(os.path.exists(os.path.join(self.cli.DATA_HOME, "Trash")))
+
+    def test_asked_and_declined(self):
+        for answer in ("", "n"):
+            code, out = self.remove(answer)
+            self.assertEqual(code, self.cli.EX_OK)
+            self.assertIn("a drive that is not plugged in", out)
+            self.assertIn("[y/N]", self.question)
+            self.assertIn("Nothing changed", out)
+            self.assertUnchanged()
+
+    def test_asked_and_accepted(self):
+        code, out = self.remove("y")
+        self.assertEqual(code, 0, out)
+        self.assertIn("neutron prefix provision " + self.p, out)
+        self.assertForgotten()
+
+    def test_without_a_terminal_it_needs_yes(self):
+        for json_ in (False, True):
+            code, out = self.remove(json_=json_)
+            self.assertEqual(code, self.cli.EX_BADPREFIX)
+            self.assertIn("--yes", out)
+            self.assertUnchanged()
+        code, out = self.remove("y", json_=True)                # a program reads the answer: nobody to ask
+        self.assertEqual((code, self.question), (self.cli.EX_BADPREFIX, None))
+        self.assertUnchanged()
+
+    def test_the_yes_option_answers_it(self):
+        code, out = self.remove(yes=True, json_=True)
+        out = json.loads(out)
+        self.assertEqual((code, out["ok"], out["missing"], out["trash"], out["record_removed"]), (0, True, True, None, True))
+        self.assertIsNone(self.question)
+        self.assertForgotten()
+
+    def test_an_unknown_path_stays_an_error(self):
+        code, out = self.remove("y", yes=True, path=os.path.join(self.home, "Neutron-Prefixes", "Adboe"))
+        self.assertEqual((code, self.question), (self.cli.EX_BADPREFIX, None))
+        self.assertIn("there is no folder", out)
+        self.assertUnchanged()
+
+    def test_only_a_menu_entry_names_it(self):
+        self.cli.forget_prefix(self.p)
+        self.assertEqual(self.remove(yes=True)[0], 0)
+        self.assertForgotten()
+
+    def test_a_folder_that_cannot_be_read_or_reached_is_not_missing(self):
+        real = os.stat
+        for err, word in ((errno.EACCES, "Permission denied"), (errno.ENOTCONN, "not connected"), (errno.ESTALE, "Stale")):
+            def stat(path, *a, _e=err, **k):
+                if str(path).startswith(self.p) and not str(path).startswith(self.away):
+                    raise OSError(_e, os.strerror(_e))
+                return real(path, *a, **k)
+            with self.subTest(err=word), mock.patch.object(self.cli.os, "stat", stat):
+                code, out = self.remove("y", yes=True)
+            self.assertEqual(code, self.cli.EX_BADPREFIX)
+            self.assertIn(word, out)
+            self.assertUnchanged()
+
+    def test_a_folder_that_lost_its_drive_c_is_not_missing(self):
+        os.makedirs(self.p)                                     # a mount point without its drive looks like this too
+        code, out = self.remove("y", yes=True)
+        self.assertEqual(code, self.cli.EX_BADPREFIX)
+        self.assertIn("no drive_c", out)
+        self.assertUnchanged()
+
+    def test_plugged_in_while_it_asks(self):
+        with mock.patch.object(self.cli, "_why_not_missing", side_effect=[None, "the folder is there again"]):
+            code, out = self.remove("y")
+        self.assertEqual(code, self.cli.EX_BADPREFIX)
+        self.assertUnchanged()
+
+    def test_refuses_while_programs_from_it_still_run(self):
+        with mock.patch.object(self.cli, "_prefix_procs", lambda _p: [(4242, "Photoshop.exe", True)]):
+            self.assertEqual(self.remove(yes=True)[0], self.cli.EX_RUNNING)
+        self.assertUnchanged()
+
+    def test_the_runtime_it_named_is_then_unused(self):
+        for v in ("11.10-256", "11.10-250"):
+            os.makedirs(os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, "neutron-wine-" + v, "bin"))
+            open(os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, "neutron-wine-" + v, "bin", "wine"), "w").close()
+        with open(self.e, "a") as f:
+            f.write("Exec=env NEUTRON_WINE_VERSION=11.10-250 neutron launch photoshop --prefix %s\n" % self.p)
+        used = lambda: {r["version"]: bool(r["used_by"]) for r in self.cli.runtime_usage()}
+        self.assertEqual(used(), {"11.10-256": True, "11.10-250": True})
+        self.remove(yes=True)
+        self.assertEqual(used(), {"11.10-256": True, "11.10-250": False})
+        self.assertTrue(os.path.isdir(os.path.join(self.cli.NEUTRON_RUNTIMES_DIR, "neutron-wine-11.10-250")))
 
 
 class TrashPlacement(Base):

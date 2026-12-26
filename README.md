@@ -266,6 +266,7 @@ put `--json` before the command: `neutron --json doctor --prefix <path>`.
 | `neutron setup` / `update` / `uninstall` | Install, update or remove everything (see above). |
 | `neutron launch <app> [file]` | Launch an app through the Neutron stack. Apps: `premiere`, `photoshop`, `lightroom`, `aftereffects`, `illustrator`, `animate`, `mediaencoder`, `audition`, `indesign`, `bridge`, `incopy`, `lightroomcc` (Lightroom, the cloud app) and `acrobat` (experimental). Supports `--prefix`, `--scale`, and opening a project file. Every launch writes a log to `~/.local/share/neutron/logs/`; from a terminal it names the file and shows only the app's errors there (`--verbose` shows all of its output, `--console` stays until the app closes). |
 | `neutron prefix provision <path>` | Make a Wine prefix Neutron-ready: Microsoft's components, the runtime's DXVK / vkd3d-proton / NVIDIA DLLs, fonts, display fixes. |
+| `neutron prefix remove <path>` | Move one of Neutron's prefixes to the trash, with its menu entries. When its folder is missing (deleted, or on a drive that is not plugged in), it asks and then only takes the prefix off Neutron's list; `neutron prefix provision <path>` adds it again if the folder comes back. |
 | `neutron prefix info <path>` | Report the paths and state Collider needs. |
 | `neutron apps --prefix <path>` | List apps and install status in a prefix. |
 | `neutron doctor --prefix <path>` | Health-check the prefix and stack. |

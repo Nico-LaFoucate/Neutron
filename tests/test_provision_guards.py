@@ -218,6 +218,20 @@ class FailedSteps(Base):
             self.assertEqual(self.provision()[0], self.cli.EX_RUNNING)
         self.assertGreater(lock.call_args.kwargs["wait"], self.cli.FIRST_START_LIMIT + 300)
 
+    def test_a_prefix_taken_off_the_list_can_be_added_again(self):
+        """Its folder was on a drive that was not plugged in when `prefix remove` took it off the list (2026-12-26)."""
+        self.assertEqual(self.provision()[0], 0)
+        away = self.p + "-unplugged"
+        os.rename(self.p, away)
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(buf):
+            self.assertEqual(self.cli.main(["--json", "prefix", "remove", self.p, "--yes"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["add_again"], "neutron prefix provision " + self.p)
+        os.rename(away, self.p)
+        self.assertEqual(self.cli.neutron_prefixes(), [])
+        self.assertEqual(self.provision()[0], 0)
+        self.assertEqual(self.cli.neutron_prefixes(), [self.p])
+
     def test_an_optional_step_is_named_and_stays_ok(self):
         # No WebView2 (offline): the apps run, the sign-in window does not. Said, not a failed provision.
         rc, out = self.provision(register_webview2=(None, "offline"))
