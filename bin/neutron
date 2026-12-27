@@ -7611,6 +7611,69 @@ def ensure_browser_system_colors(wine, prefix):
             yield exe, "added"
 
 
+# Adobe Fonts (the cloud fonts a user activates) belong to Adobe's Core Sync: it keeps each one as
+# AppData/Roaming/Adobe/CoreSync/plugins/livetype/r/<id> and registers it with AddFontResource. On Windows Core Sync runs
+# from sign-in on, so the fonts are there before any app starts. Here it starts with the first Adobe app and registers
+# them some seconds into that app's life. That is more than a late font menu: Adobe's text engine (CoolType) then swaps a
+# font it already draws with for the cloud font of the same PostScript name, in place, and reads the old font's cached
+# glyphs with the new font's scaler. InCopy 2027 ships Myriad Pro as CFF, Adobe Fonts delivers it as TrueType: the page of
+# a first document stayed dark and InCopy froze on the next click back (2026-12-26). So the active fonts are in the
+# registry's font list before the app starts, where Wine loads them into every program the way AddFontResource does. Core
+# Sync's own registration of the same file afterwards changes nothing.
+CLOUD_FONTS_GATE = "NEUTRON_CLOUD_FONTS_EARLY"
+CLOUD_FONTS_KEY = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+CLOUD_FONT_VALUE = re.compile(r"Adobe Fonts (\d+) \(TrueType\)")
+
+
+def _active_cloud_fonts(prefix):
+    """{value name: Windows path} of the Adobe Fonts active in `prefix`, {} when there are none, None when Core Sync's list
+    cannot be read. Active = its list (c/entitlements.xml) says installState OS, not expired, and the file is in r/: a font
+    the user deactivated leaves both."""
+    user = prefix_user(prefix)
+    if not user or not os.path.isfile(os.path.join(prefix, "drive_c", "Program Files (x86)", "Adobe", "Adobe Sync",
+                                                   "CoreSync", "CoreSync.exe")):
+        return {}
+    parts = ("AppData", "Roaming", "Adobe", "CoreSync", "plugins", "livetype")
+    livetype = os.path.join(prefix, "drive_c", "users", user, *parts)
+    listing = os.path.join(livetype, "c", "entitlements.xml")
+    if not os.path.isfile(listing):
+        return {}
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.parse(listing).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    out = {}
+    for font in root.iter("font"):
+        fid = (font.findtext("id") or "").strip()
+        if (re.fullmatch(r"[0-9]+", fid) and (font.findtext("properties/installState") or "").strip() == "OS"
+                and not (font.findtext("properties/expiredAt") or "").strip()
+                and os.path.isfile(os.path.join(livetype, "r", fid))):
+            out["Adobe Fonts %s (TrueType)" % fid] = "\\".join(("C:", "users", user) + parts + ("r", fid))
+    return out
+
+
+def ensure_cloud_fonts(wine, prefix):
+    """Bring the registry's font list in line with the active Adobe Fonts (CLOUD_FONTS_GATE=0: none of them). Returns
+    (added, removed), or None when it was left alone. Reads system.reg on disk and writes, in one `reg import`, only when
+    the set of active fonts changed: an ordinary launch pays nothing."""
+    want = {} if os.environ.get(CLOUD_FONTS_GATE) == "0" else _active_cloud_fonts(prefix)
+    values = _reg_section_values(os.path.join(prefix, "system.reg"), CLOUD_FONTS_KEY)
+    if want is None or values is None:
+        return None
+    have = {n: v for n, v in values.items() if CLOUD_FONT_VALUE.fullmatch(n)}
+    added = {n: v for n, v in want.items() if have.get(n) != v}
+    removed = [n for n in have if n not in want]
+    # reg_import's file is read in the ANSI code page: a path with other letters (the user's folder) goes through reg_set.
+    by_name = {n: v for n, v in added.items() if not v.isascii()}
+    for n, v in by_name.items():
+        reg_set(wine, prefix, "HKLM\\" + CLOUD_FONTS_KEY, n, "REG_SZ", v)
+    values = {**{n: v for n, v in added.items() if n not in by_name}, **dict.fromkeys(removed)}
+    if values:
+        reg_import(wine, prefix, {"HKEY_LOCAL_MACHINE\\" + CLOUD_FONTS_KEY: values}, "cloud-fonts")
+    return len(added), len(removed)
+
+
 def ensure_lightroom_system_dpi(wine, prefix):
     """Give Lightroom Classic in `prefix` Windows' "System" high-DPI override (see LRC_LAYERS_FLAGS).
 
@@ -11645,6 +11708,15 @@ def cmd_launch(args):
                 log("%s: Windows' own system colors for web pages" % name)
     except Exception as e:
         log("browser color setting not written (%s)" % e)
+
+    # The user's active Adobe Fonts, before the app instead of some seconds into it (ensure_cloud_fonts). Best-effort;
+    # never blocks.
+    try:
+        _cloud = ensure_cloud_fonts(wine, prefix)
+        if _cloud and any(_cloud):
+            log("Adobe Fonts: %d ready before the app starts, %d no longer active" % _cloud)
+    except Exception as e:
+        log("Adobe Fonts not registered (%s); Core Sync adds them once it runs" % e)
 
     # Lightroom Classic's "System" high-DPI override (LRC_LAYERS_FLAGS), also for a Lightroom installed after
     # provisioning. Best-effort; never blocks.
