@@ -1485,6 +1485,24 @@ def _write_appenv_conf_quietly(prefix):
         log("%s not written (%s); apps started by another process inherit its settings" % (APPENV_CONF, e))
 
 
+def _finish_appenv_section(e, gpus):
+    """The values in one neutron-appenv.conf section, as a direct launch ends up with them (Neutron#92).
+
+    A launch computes the app's settings (_apply_app_env) and then adds to some of them (_apply_launch_process_env):
+    with AMD_OCL_BUILD_OPTIONS_APPEND or NODE_OPTIONS in neutron-env.conf, a directly started app got the user's value
+    plus Neutron's part, but the section held the user's value alone and replaced the complete one the started app had
+    inherited.
+
+    Only the variables the section already names are completed. The others are the same for every app, so a started app
+    inherits them from the app that starts it, including a value the user set for that one launch; writing them into
+    the file would replace that value."""
+    full = dict(os.environ)
+    full.update(e)
+    _apply_launch_process_env(full, gpus)
+    for k in e:
+        e[k] = full[k]
+
+
 def write_appenv_conf(prefix):
     """Write <prefix>/neutron-appenv.conf: every installed app's own settings, for when ANOTHER app starts it.
 
@@ -1518,6 +1536,7 @@ def write_appenv_conf(prefix):
             e = {}
             _apply_app_env(e, app, profile, prefix, _dxvk_conf_for_exe(prefix, profile, exe), exe=exe,
                            gpus=gpus)
+            _finish_appenv_section(e, gpus)
             sections.append(("C:\\" + rel.replace("/", "\\"), e))
     # The programs `programs install` recorded, too (2026-11-12, Mister Horse Product Manager 3.7.7: "the product
     # manager starts empty when launching from the installer"). Its MSI starts it from the last page ("Launch Product
@@ -1548,6 +1567,7 @@ def write_appenv_conf(prefix):
             e = {}
             _apply_app_env(e, "program-" + now["id"], _program_profile(prefix, now), prefix, programs_conf,
                            exe=path, gpus=gpus)
+            _finish_appenv_section(e, gpus)
             sections.append((img, e))
     if any(e.get("DXVK_CONFIG_FILE") == programs_conf for _, e in sections):
         # A section names it, so it must exist even if no program was ever launched with `programs launch`.
@@ -11315,10 +11335,11 @@ def apply_launch_dpi(wine, prefix, cli_scale=None):
     return scale, source, logpixels
 
 
-def _apply_launch_process_env(env):
+def _apply_launch_process_env(env, gpus=None):
     """The process settings every launch puts into `env` beside the app's own (_apply_app_env): Node's DNS order,
     AMD's OpenCL build options and the GPU vendor's EGL/GLX. cmd_launch runs it, and _run_installer for a program's
-    installer, whose environment the program it starts at its end inherits. Returns drm_gpus()."""
+    installer, whose environment the program it starts at its end inherits. _finish_appenv_section runs it for the
+    settings an app started by another app gets. `gpus` is drm_gpus() (read here when not given). Returns it."""
     # --- CEP plugin networking: make Node prefer IPv4 -------------------------------
     # Adobe's CEP panels embed **Node 17.7.2**, and plugins do their HTTP through it
     # (not through Chromium, which is why none of it shows up in DevTools' Network).
@@ -11397,7 +11418,8 @@ def _apply_launch_process_env(env):
 
     # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa); Mesa's by name when
     # NVIDIA's GPU has no DRM node and another vendor's GPU runs the display (Neutron#76).
-    gpus = drm_gpus()
+    if gpus is None:
+        gpus = drm_gpus()
     _apply_gl_vendor_env(env, gpus)
     _apply_intel_present_env(env, gpus)
     return gpus

@@ -17,6 +17,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 _CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
 
@@ -150,6 +151,32 @@ class AppEnvConf(unittest.TestCase):
         for section in parse_conf(os.path.join(self.prefix, cli.APPENV_CONF)).values():
             self.assertIn(("NEUTRON_TEST_PREFIXWIDE", "7"), section)
             self.assertTrue(dict(s for s in section if s[1] is not None)["WINEDLLOVERRIDES"].startswith("foo=d;"))
+
+    def test_section_completes_neutron_env_conf_values_like_a_direct_launch(self):
+        """Neutron#92: a variable neutron-env.conf sets and the launch then adds to is complete in every section."""
+        with open(os.path.join(self.prefix, "neutron-env.conf"), "a") as f:
+            f.write("AMD_OCL_BUILD_OPTIONS_APPEND=-cl-std=CL2.0\nNODE_OPTIONS=--max-old-space-size=4096\n")
+        cli.write_appenv_conf(self.prefix)
+        sections = parse_conf(os.path.join(self.prefix, cli.APPENV_CONF))
+        for app, exe in self.installed():
+            direct = self.own_env(app, exe)
+            cli._apply_launch_process_env(direct)
+            section = dict(sections[("C:\\" + exe.replace("/", "\\")).lower()])
+            self.assertEqual(section["AMD_OCL_BUILD_OPTIONS_APPEND"],
+                             "-cl-std=CL2.0 -Wf,-Wno-error=incompatible-pointer-types")
+            for k in ("AMD_OCL_BUILD_OPTIONS_APPEND", "NODE_OPTIONS"):
+                self.assertEqual(section[k], direct[k], "%s of %s" % (k, app))
+
+    def test_variables_neutron_env_conf_does_not_set_stay_inherited(self):
+        """A value the user gave one launch still reaches the apps that app starts: the file must not name it."""
+        with mock.patch.dict(os.environ, {"AMD_OCL_BUILD_OPTIONS_APPEND": "-g", "NODE_OPTIONS": "--trace-warnings",
+                                          "__GLX_VENDOR_LIBRARY_NAME": "mine"}):
+            cli.write_appenv_conf(self.prefix)
+        for name, section in parse_conf(os.path.join(self.prefix, cli.APPENV_CONF)).items():
+            keys = {k for k, _ in section}
+            for k in ("AMD_OCL_BUILD_OPTIONS_APPEND", "NODE_OPTIONS", "__GLX_VENDOR_LIBRARY_NAME",
+                      "__EGL_VENDOR_LIBRARY_FILENAMES", "WAYLAND_DISPLAY", "WINEDEBUG", "WINEPREFIX", "PATH"):
+                self.assertNotIn(k, keys, name)
 
     def test_launch_env_keeps_caller_overrides(self):
         """A direct launch: a variable set by the caller still beats the profile (Wine leaves this app alone)."""
