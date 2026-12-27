@@ -41,8 +41,8 @@ Neutron is for Adobe Creative Cloud and other creative apps on Linux, on KDE Pla
   Windows. If you aren't sure how Windows behaves, say so.
 - **No per-app hacks in Wine.** Fix what Wine gets wrong, so every app that depends on it benefits.
   Per-app settings are fine: an environment variable or setting in an app's launch profile, or a
-  compatibility setting Neutron writes for an app (for example the flags it adds to aescripts
-  panels' `manifest.xml`, with the original backed up). Per-app code paths in Wine, and changes to
+  compatibility setting Neutron writes for an app (for example the pen setting it adds to
+  Photoshop's `PSUserConfig.txt`). Per-app code paths in Wine, and changes to
   Adobe's program files, are not.
 - **Never commit** a Wine prefix, build output, or any file from Adobe.
 

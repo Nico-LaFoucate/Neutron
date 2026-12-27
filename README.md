@@ -39,8 +39,8 @@ DaVinci Resolve · VEGAS Pro · Pro Tools · Media Composer · FL Studio · Able
 > - Neutron runs on **NVIDIA, AMD and Intel GPUs**. Users also run it on Fedora, Ubuntu, Bazzite, Nobara
 >   and Arch, under GNOME and Hyprland as well as KDE.
 > - **AMD GPUs:** Photoshop 2026 and Premiere Pro 2026 use the GPU, and Illustrator 2026 runs.
->   Premiere needs AMD's ROCm OpenCL installed. Hardware video encoding on AMD is new in runtime
->   11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)).
+>   Premiere needs an OpenCL driver installed: AMD's ROCm OpenCL or Mesa's OpenCL. Hardware video
+>   encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)).
 > - **Intel GPUs:** Premiere Pro 2026 runs very well and Photoshop 2026 works on Iris Xe graphics,
 >   with Intel's OpenCL runtime and media driver installed ([Discussion #32](https://github.com/Nico-LaFoucate/Neutron/discussions/32)).
 
@@ -119,7 +119,7 @@ patched Wine foundation and shipping the fixes those applications need to run.
 | **Pen / tablet input** | 🟢 `Works` | Pressure, tilt and eraser via WinTab, at the tablet's native resolution. The first-stroke stray is fixed — Wine's WinTab context declared `lcOutExt` in tablet units where a real Wacom declares screen pixels, a factor-of-UPP error in the mapping Photoshop uses before it calibrates. |
 | **Drag and drop from the file manager** | 🟢 `Works` | Dropping files from Dolphin into an application. |
 | **NVIDIA (CUDA / NVENC)** | 🟢 `Works` | The primary hardware used in development (RTX 5070, nvidia-open). |
-| **AMD GPUs** | 🟢 `Works` | Photoshop 2026 and Premiere Pro 2026 use the GPU (Premiere through AMD's ROCm OpenCL), and Illustrator 2026 runs. Hardware video encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)). |
+| **AMD GPUs** | 🟢 `Works` | Photoshop 2026 and Premiere Pro 2026 use the GPU (Premiere through AMD's ROCm OpenCL or Mesa's OpenCL), and Illustrator 2026 runs. Hardware video encoding on AMD is new in runtime 11.10-133 ([#22](https://github.com/Nico-LaFoucate/Neutron/issues/22)). |
 | **Intel GPUs** | 🟢 `Works` | Premiere Pro 2026 runs very well and Photoshop 2026 works on Iris Xe graphics with Intel's OpenCL runtime and media driver (`intel-opencl intel-compute-runtime intel-media-driver` on Fedora) ([#32](https://github.com/Nico-LaFoucate/Neutron/discussions/32)). |
 | **X11 sessions** | 🔬 `Experimental` | On an X11 session, Neutron stays Experimental: the window fixes in beta 2 are made for Wayland. |
 | **Third-party plugins** | 🟢 `Works` | In daily use: Captioneer and other third-party panels in Premiere Pro, and VST3 audio plugins in Premiere Pro. Install them with Collider's Plugins page or `neutron plugins install`: plugin files, extension panels (`.zxp`), UXP plugins (`.ccx`), VST3 plugins, scripts and vendors' Windows installers ([how-to](https://neutronproject.org/wiki/start/basics/plugins/)). The aescripts + aeplugins manager runs; installing plugins through it hasn't been tested yet. |
@@ -155,8 +155,8 @@ The table above is the 2025 line; the 2026 and 2027 lines are below.
 | **Animate 2027** | 🟢 `Works` | Runs on this release the same as 2026: canvas, drawing, frames and playback. |
 | **Audition 2027** | 🟢 `Works` | `neutron launch audition`: playback with level meters, effects and multitrack sessions, the same as 2026. |
 | **InDesign 2027** | 🟢 `Works` | `neutron launch indesign`: new documents, typing, the Type → Font menu and PDF export. On its first launch InDesign analyzes every installed font once for its Find Similar Fonts feature. This runs in the background on one CPU core for about 10 to 15 minutes, and InDesign can be used meanwhile. If InDesign is closed before it finishes, it starts over on the next launch. |
-| **Bridge 2027** | 🟢 `Works` | `mudhut install bridge`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
-| **InCopy 2027** | 🟢 `Works` | `mudhut install incopy`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **Bridge 2027** | 🟢 `Works` | `mudhut install bridge --method download --prefix <your Adobe prefix>`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **InCopy 2027** | 🟢 `Works` | `mudhut install incopy --method download --prefix <your Adobe prefix>`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
 | **Acrobat** | 🔬 `Experimental` | `neutron launch acrobat`. Acrobat's Protected Mode sandbox cannot run under Wine, and with it on Acrobat does not open, so Neutron turns Protected Mode off when it sets up the prefix and at each launch. Needs Neutron 1.0.0-beta.44 or later. |
 | **Lightroom CC** | 🟢 `Works` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
 
@@ -228,8 +228,10 @@ patched Wine runtime.
 - 64-bit Linux with glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, current Arch / CachyOS /
   Manjaro, openSUSE Tumbleweed) and a **Wayland** session. On an X11 session, Neutron stays
   Experimental: the window fixes in beta 2 are made for Wayland.
-- An **NVIDIA**, **AMD** or **Intel GPU**. On AMD, Premiere Pro needs AMD's ROCm OpenCL for GPU acceleration
-  (`neutron doctor` checks for it). AMD hardware video encoding (new in 11.10-133) uses Mesa;
+- An **NVIDIA**, **AMD** or **Intel GPU**. On AMD, Premiere Pro needs an OpenCL driver for GPU acceleration:
+  AMD's ROCm OpenCL or Mesa's (`opencl-mesa` on Arch, `mesa-libOpenCL` on Fedora, `mesa-opencl-icd` on
+  Ubuntu). On cards ROCm doesn't support, such as RX 5000, Vega and Polaris, use Mesa's and don't install
+  ROCm. `neutron doctor` checks for it. AMD hardware video encoding (new in 11.10-133) uses Mesa;
   Fedora's and openSUSE's Mesa leave out H.264 and HEVC (RPM Fusion and Packman provide the full
   version). On Intel, install Intel's OpenCL runtime and media driver (on Fedora:
   `intel-opencl intel-compute-runtime intel-media-driver`).
@@ -279,7 +281,7 @@ put `--json` before the command: `neutron --json doctor --prefix <path>`.
 | `neutron plugins remove <plugin>` | Remove a third-party plugin `plugins list` shows, by its name, path or id. Its files go to your desktop's trash, where you can restore them. A program a vendor's installer put in the prefix is uninstalled with its own uninstaller, and a plugin that belongs to such a program is refused with that program's name. Plugins Adobe installed with its apps are never touched. Close the Adobe apps first; `--dry-run` only says what would happen. |
 | `neutron programs install <installer>` | Install another Windows program into an Adobe prefix, beside the apps, the way programs share one Windows install. Neutron runs the program's `.exe` or `.msi` installer, and each program it adds to the Start menu gets its own entry in your app menu. A program that installs others (Boris FX Hub installs VEGAS Pro) adds them to your app menu too, while it runs through Neutron. `neutron update` and `neutron prefix provision` add an entry for each program already in a prefix's Start menu that has none (one installed before this version), except Adobe's apps, which have their own. |
 | `neutron programs list` / `launch <program>` | List the programs installed this way, or start one the way its menu entry does (`--prefix`, `--scale` and a file to open work as they do for `neutron launch`). |
-| `neutron programs remove <program>` | Uninstall a program the way Windows' Apps settings does: Neutron runs the program's own uninstaller (a Windows Installer program through `msiexec`), then removes its app-menu entry. Its uninstaller decides which files go; Neutron deletes none, and shared parts other programs use (Visual C++ runtimes, Wine Mono, .NET) stay. `--quiet` runs it without its window where the program's installer recorded a quiet command. A program whose uninstaller is missing or fails: `--forget` removes only its menu entry and leaves its files. Close the program first. Adobe apps are removed with `mudhut remove <app>`. |
+| `neutron programs remove <program>` | Uninstall a program the way Windows' Apps settings does: Neutron runs the program's own uninstaller (a Windows Installer program through `msiexec`), then removes its app-menu entry. Its uninstaller decides which files go; Neutron deletes none, and shared parts other programs use (Visual C++ runtimes, Wine Mono, .NET) stay. `--quiet` runs it without its window where the program's installer recorded a quiet command. A program whose uninstaller is missing or fails: `--forget` removes only its menu entry and leaves its files. Close the program first. Adobe apps are removed with `mudhut remove <app> --prefix <your Adobe prefix>`. |
 | `neutron programs dotnet` | Add Microsoft .NET Framework 4.8 to a prefix, for programs built on it. Windows has it built in; `neutron programs install` and Collider say when a program needs it. It downloads about 120 MB from Microsoft and takes a few minutes; close the apps in the prefix first. |
 | `neutron runtime list` / `prune` | List the installed runtimes, their size and what still uses each; `prune` removes the ones no prefix, menu entry or running app uses. |
 
@@ -375,6 +377,6 @@ names are trademarks of Adobe Inc. Neutron is not affiliated with or endorsed by
 
 Users must provide their own legally acquired Adobe licenses and accounts.
 
-Neutron never modifies Adobe's program files. It changes one display setting in Adobe's own
-preferences (`DS.DisableDirectXDisplay` in `Debug Database.txt`) and adds three compatibility flags
-to aescripts panels' `manifest.xml` (the original is backed up).
+Neutron never modifies Adobe's program files. It changes a few of the apps' own settings, such as
+the display setting `DS.DisableDirectXDisplay` in `Debug Database.txt`, the pen setting `UseSystemStylus`
+in Photoshop's `PSUserConfig.txt`, and Acrobat's Protected Mode, which it turns off.
