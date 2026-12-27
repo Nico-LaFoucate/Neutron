@@ -11335,6 +11335,214 @@ def apply_launch_dpi(wine, prefix, cli_scale=None):
     return scale, source, logpixels
 
 
+# --- AMD OpenCL: does its compiler know the image functions? -----------------------------------------
+# GitHub Neutron#89 (RX 7600 XT, Debian sid, ROCm OpenCL 6.4.3 with comgr 7.0.2 on LLVM 21.1.8): every OpenCL program
+# that uses an image failed to build ("use of undeclared identifier 'read_imagef'"), so Premiere's Program Monitor was
+# black. Debian bug 1121902 is the same error on a Vega card, darktable issue 20084 on an RX 9000 one.
+#
+# Cause: ROCm up to 7.1 compiles against OpenCL headers precompiled when comgr was built, one for CL1.2 (what a program
+# gets without -cl-std) and one for CL2.0. LLVM 21 put the image functions in opencl-c.h behind
+# `__opencl_c_images || __IMAGE_SUPPORT__` (llvm-project pull 129177). comgr precompiles for amdgcn with neither
+# defined; for CL2.0 opencl-c-base.h defines the first itself, for CL1.2 nothing does, so that header has no image
+# functions, and defining the macro when a program is built is too late. AMD's own builds of those ROCm versions carry a
+# header without the guard; a distribution that builds comgr with LLVM's own clang 21+ gets the broken one.
+# REPRODUCED 2026-12-27 with clang 23, without a GPU: comgr's own precompile command, then an image kernel for gfx1030,
+# gfx1102 and gfx1200: CL1.2 fails with the reporter's error, CL2.0 builds. All 120 OpenCL programs Premiere compiles
+# from source build as CL1.2 and as CL2.0 with a complete header (gfx1102 and gfx1200).
+#
+# -cl-std=CL2.0 in AMD_OCL_BUILD_OPTIONS_APPEND picks the good header, but it also overrides what a program asks for, so
+# it is never added on a guess: a small kernel is built with the machine's own OpenCL, plain and with the option, and
+# the option is added only when the plain build fails and the other succeeds. The test runs in a separate process with a
+# time limit (a driver that crashes or hangs cannot take the launch with it) and builds only; nothing runs on the GPU.
+# The result is kept until the driver's files change.
+OPENCL_PROBE_ENV = "NEUTRON_OPENCL_PROBE"          # =0: never test, never add the option
+OPENCL_CL20_OPTION = "-cl-std=CL2.0"
+OPENCL_PROBE_VERSION = 1
+OPENCL_PROBE_TIMEOUT = 20
+OPENCL_PROBE_RETRY = 24 * 3600                     # an inconclusive result (no GPU, crash, time limit) is tested again
+OPENCL_PROBE_FINAL = ("ok", "cl20")
+# What else changes which device the test finds.
+OPENCL_PROBE_KEY_ENV = ("HSA_OVERRIDE_GFX_VERSION", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
+_OPENCL_PROBE_MARK = "neutron-opencl-probe:"
+_OPENCL_PROBE_SEEN = {}                            # key -> result, for this process (a cache home that cannot be written)
+_OPENCL_PROBE_CHILD = r'''
+import ctypes as C, json, os, sys
+MARK, OPTION, LIB = sys.argv[1:4]
+SRC = b"""__kernel void k(__read_only image2d_t img, __global float4 *out) {
+    const sampler_t s = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+    out[get_global_id(0)] = read_imagef(img, s, (int2)(get_global_id(0), get_global_id(1)));
+}
+"""
+def done(result, detail=""):
+    os.write(1, ("\n" + MARK + json.dumps({"result": result, "detail": detail}) + "\n").encode())
+    os._exit(0)                                    # no driver teardown
+cl, P, U, Z = C.CDLL(LIB), C.c_void_p, C.c_uint32, C.c_size_t
+def fn(name, res, *args):
+    f = getattr(cl, name)
+    f.restype, f.argtypes = res, args
+    return f
+platform_ids = fn("clGetPlatformIDs", C.c_int32, U, P, P)
+platform_info = fn("clGetPlatformInfo", C.c_int32, P, U, Z, P, P)
+device_ids = fn("clGetDeviceIDs", C.c_int32, P, C.c_uint64, U, P, P)
+device_info = fn("clGetDeviceInfo", C.c_int32, P, U, Z, P, P)
+create_context = fn("clCreateContext", P, P, U, P, P, P, P)
+create_program = fn("clCreateProgramWithSource", P, P, U, P, P, P)
+build_program = fn("clBuildProgram", C.c_int32, P, U, P, C.c_char_p, P, P)
+build_info = fn("clGetProgramBuildInfo", C.c_int32, P, P, U, Z, P, P)
+n = U(0)
+platform_ids(0, None, C.byref(n))
+ids = (P * max(n.value, 1))()
+platform_ids(n.value, ids, None)
+dev = None
+for p in ids[:n.value]:
+    name = C.create_string_buffer(256)
+    platform_info(p, 0x0902, 255, name, None)
+    if name.value != b"AMD Accelerated Parallel Processing":
+        continue
+    m = U(0)
+    device_ids(p, 4, 0, None, C.byref(m))
+    devs = (P * max(m.value, 1))()
+    device_ids(p, 4, m.value, devs, None)
+    for d in devs[:m.value]:
+        img = U(0)
+        if device_info(d, 0x1016, 4, C.byref(img), None) == 0 and img.value:
+            dev = d
+            break
+    if dev:
+        break
+if not dev:
+    done("none", "it offers no GPU")
+err = C.c_int32(0)
+ctx = create_context(None, 1, (P * 1)(dev), None, None, C.byref(err))
+if not ctx:
+    done("none", "it could not open the GPU (error %d)" % err.value)
+def build(options):
+    prog = create_program(ctx, 1, (C.c_char_p * 1)(SRC), None, C.byref(err))
+    if not prog:
+        return False, "error %d" % err.value
+    rc = build_program(prog, 1, (P * 1)(dev), options, None, None)
+    if rc == 0:
+        return True, ""
+    size = Z(0)
+    build_info(prog, dev, 0x1183, 0, None, C.byref(size))
+    log = C.create_string_buffer(size.value + 1)
+    build_info(prog, dev, 0x1183, size.value, log, None)
+    lines = [l.strip() for l in log.value.decode("utf-8", "replace").splitlines() if "error" in l.lower()]
+    return False, (lines[0][-200:] if lines else "error %d" % rc)
+good, why = build(b"")
+if good:
+    done("ok")
+good, why2 = build(OPTION.encode())
+done("cl20" if good else "broken", why if good else why2)
+'''
+
+
+def _run_opencl_probe(env, lib, timeout=OPENCL_PROBE_TIMEOUT):
+    """The test in its own process: {"result": "ok" | "cl20" | "broken" | "none" | "crash" | "timeout", "detail": str}.
+    "cl20": image programs build only with -cl-std=CL2.0. "broken": with neither. Never raises, never waits longer than
+    `timeout` (a process stuck in the driver is left behind, not waited for)."""
+    child = {k: v for k, v in env.items() if not k.startswith(("AMD_OCL_BUILD_OPTIONS", "AMD_OCL_LINK_OPTIONS"))}
+    try:
+        p = subprocess.Popen([sys.executable, "-I", "-c", _OPENCL_PROBE_CHILD, _OPENCL_PROBE_MARK, OPENCL_CL20_OPTION,
+                              lib], env=child, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError) as e:
+        return {"result": "crash", "detail": str(e)}
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.stdout.close()
+        try:
+            p.wait(1)
+        except subprocess.TimeoutExpired:
+            pass
+        return {"result": "timeout", "detail": "no answer within %d seconds" % timeout}
+    for line in reversed(out.decode("utf-8", "replace").splitlines()):
+        if line.startswith(_OPENCL_PROBE_MARK):
+            try:
+                r = json.loads(line[len(_OPENCL_PROBE_MARK):])
+                return {"result": str(r["result"]), "detail": str(r.get("detail", ""))}
+            except (ValueError, KeyError, TypeError):
+                break
+    return {"result": "crash", "detail": "it ended with status %s" % p.returncode}
+
+
+def _opencl_probe_key(env, rocm_lib, loader):
+    """Names the installed driver: the path, size and time of ROCm's OpenCL, its compiler library (comgr) and the
+    OpenCL loader, and the variables that pick the device. Changes with every update of one of them."""
+    import hashlib
+    files = {rocm_lib, loader}
+    for d in {os.path.dirname(rocm_lib), os.path.dirname(os.path.realpath(rocm_lib)), os.path.dirname(loader)}:
+        files.update(glob.glob(os.path.join(glob.escape(d), "libamd_comgr.so*")))
+    parts = ["v%d" % OPENCL_PROBE_VERSION]
+    for f in sorted({os.path.realpath(f) for f in files}):
+        try:
+            st = os.stat(f)
+            parts.append("%s %d %d" % (f, st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append(f)
+    parts += ["%s=%s" % (k, env.get(k, "")) for k in OPENCL_PROBE_KEY_ENV]
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def amd_opencl_images(env, gpus):
+    """What AMD's OpenCL on this machine does with image programs (_run_opencl_probe's dict), from the kept result when
+    the driver has not changed; None where it does not apply: no AMD GPU, an NVIDIA GPU next to it (the Adobe apps use
+    CUDA then), no ROCm OpenCL installed, or NEUTRON_OPENCL_PROBE=0. `gpus` is drm_gpus()."""
+    vendors = {v for v, _ in gpus}
+    if env.get(OPENCL_PROBE_ENV) == "0" or AMD_PCI_VENDOR not in vendors or NVIDIA_PCI_VENDOR in vendors:
+        return None
+    rocm = next((i["path"] for i in opencl_icds() if i["kind"] == "rocm" and i["path"]), None)
+    loader = find_shared_lib("libOpenCL.so.1")
+    if not rocm or not loader:
+        return None
+    key = _opencl_probe_key(env, rocm, loader)
+    if key in _OPENCL_PROBE_SEEN:
+        return _OPENCL_PROBE_SEEN[key]
+    path = os.path.join(CACHE_HOME, "neutron", "opencl-images.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        kept = {k: r for k, r in kept.items() if isinstance(r, dict) and isinstance(r.get("time"), (int, float))}
+    except (OSError, ValueError, AttributeError):
+        kept = {}
+    r, now = kept.get(key), time.time()
+    if r and (r.get("result") in OPENCL_PROBE_FINAL or 0 <= now - r["time"] < OPENCL_PROBE_RETRY):
+        _OPENCL_PROBE_SEEN[key] = r
+        return r
+    log("testing AMD's OpenCL compiler (once per driver version)")
+    r = _OPENCL_PROBE_SEEN[key] = dict(_run_opencl_probe(env, loader), time=now)
+    kept[key] = r
+    kept = dict(sorted(kept.items(), key=lambda kv: kv[1]["time"])[-8:])
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(kept, f, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass                                       # tested again next time
+    return r
+
+
+def _apply_amd_opencl_std(env, gpus):
+    """Add -cl-std=CL2.0 to AMD's OpenCL build options where image programs build only with it (Neutron#89). Never
+    when the user chose a -cl-std. Returns True when it was added; never raises."""
+    if any("-cl-std" in env.get(k, "") for k in ("AMD_OCL_BUILD_OPTIONS", "AMD_OCL_BUILD_OPTIONS_APPEND")):
+        return False
+    try:
+        r = amd_opencl_images(env, gpus)
+    except Exception as e:
+        log("AMD's OpenCL compiler not tested (%s)" % e)
+        return False
+    if not r or r.get("result") != "cl20":
+        return False
+    env["AMD_OCL_BUILD_OPTIONS_APPEND"] = (env.get("AMD_OCL_BUILD_OPTIONS_APPEND", "") + " "
+                                           + OPENCL_CL20_OPTION).strip()
+    return True
+
+
 def _apply_launch_process_env(env, gpus=None):
     """The process settings every launch puts into `env` beside the app's own (_apply_app_env): Node's DNS order,
     AMD's OpenCL build options and the GPU vendor's EGL/GLX. cmd_launch runs it, and _run_installer for a program's
@@ -11415,11 +11623,12 @@ def _apply_launch_process_env(env, gpus=None):
     if "incompatible-pointer-types" not in _ocl_opts:
         env["AMD_OCL_BUILD_OPTIONS_APPEND"] = (
             _ocl_opts + " -Wf,-Wno-error=incompatible-pointer-types").strip()
+    if gpus is None:
+        gpus = drm_gpus()
+    _apply_amd_opencl_std(env, gpus)               # -cl-std=CL2.0, only where a test shows it is needed
 
     # GPU-vendor EGL/GLX: NVIDIA's when an NVIDIA GPU is in use, else the system's (Mesa); Mesa's by name when
     # NVIDIA's GPU has no DRM node and another vendor's GPU runs the display (Neutron#76).
-    if gpus is None:
-        gpus = drm_gpus()
     _apply_gl_vendor_env(env, gpus)
     _apply_intel_present_env(env, gpus)
     return gpus
@@ -14236,6 +14445,33 @@ def gfx_override_check(gpus, prefix, env=None):
     return None
 
 
+def amd_opencl_images_check(gpus, env=None):
+    """`amd-opencl-compiler`: whether AMD's OpenCL builds a small image program, which every frame Premiere draws needs
+    (Neutron#89). `gpus` is host_gpus(). None when it does not apply (amd_opencl_images)."""
+    env = os.environ if env is None else env
+    r = amd_opencl_images(env, [(g["vendor_id"], g["driver"]) for g in gpus])
+    if not r:
+        return None
+    c = {"name": "amd-opencl-compiler", "ok": True}
+    result, detail = r.get("result"), r.get("detail") or "no reason given"
+    if result == "ok":
+        c["detail"] = "AMD's OpenCL builds image programs"
+    elif result == "cl20":
+        own = " ".join(env.get(k, "") for k in ("AMD_OCL_BUILD_OPTIONS", "AMD_OCL_BUILD_OPTIONS_APPEND"))
+        c["detail"] = ("this system's AMD OpenCL builds image programs only with %s (a fault in how the driver was "
+                       "built). " % OPENCL_CL20_OPTION)
+        c["detail"] += ("Your own AMD_OCL_BUILD_OPTIONS setting chooses the version, so Neutron leaves it as it is"
+                        if "-cl-std" in own else "Neutron adds that option for every app it starts")
+    elif result == "broken":
+        c["warning"] = True
+        c["detail"] = ("AMD's OpenCL cannot build a small image program, so pictures can stay black in Premiere, After "
+                       "Effects and Media Encoder: %s. Update or reinstall %s" % (detail, ROCM_OPENCL_HINT))
+    else:
+        c["warning"] = True
+        c["detail"] = "the test of AMD's OpenCL gave no result: %s" % detail
+    return c
+
+
 # --- doctor: AMD hardware encoding (amfrt64.dll, neutron-wine 11.10-128 and later) ------------------
 # Our amfrt64.dll answers the AMF calls Premiere, Media Encoder and After Effects make on an AMD GPU and
 # encodes H.264/HEVC through Mesa (Vulkan Video on RADV, or VA-API). When one of those apps loads it, it
@@ -14477,6 +14713,13 @@ def doctor_checks(prefix_arg=None):
     try:
         _gpus = host_gpus()
         checks.extend(gpu_checks(_gpus, runtime=runtime_version_of(_wine) if _wine else None))
+        # With this prefix's neutron-env.conf, as a launch has it (HSA_OVERRIDE_GFX_VERSION decides what ROCm finds).
+        # Not when a GPU check already says why AMD's OpenCL does not work.
+        if not any(c.get("warning") for c in checks if c["name"] in ("amd-rocm-opencl", "opencl-loader")):
+            _conf = _read_env_conf(resolve_prefix(prefix_arg) or "") if prefix_arg is not None else {}
+            _images = amd_opencl_images_check(_gpus, dict(_conf, **os.environ))
+            if _images:
+                checks.append(_images)
         _d3d = programs_direct3d_check(_gpus, fallback=runtime_has_d3d_fallback(_wine))
         if _d3d:
             checks.append(_d3d)
