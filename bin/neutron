@@ -86,7 +86,7 @@ NEUTRON_REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 # The CLI's own version. Each piece versions independently (CLI, neutron-wine, Mud Hut,
 # Collider); `neutron --version` prints all of them for bug reports.
-CLI_VERSION = "1.0.0-beta.63"
+CLI_VERSION = "1.0.0-beta.64"
 NEUTRON_DATA_DIR = os.path.join(
     DATA_HOME, "neutron")
 # What `neutron setup` installed (component -> version); read by --version.
@@ -20836,7 +20836,7 @@ def cmd_setup(args, updating=False):
             info = s.get("version") or s.get("status") or ""
             print(f"[neutron] {mark} {s['step']:<13} {info}  {s.get('detail') or s.get('note') or ''}".rstrip())
         if not out["ok"]:
-            print("[neutron] " + setup_rerun_hint(updating))
+            print("[neutron] " + setup_rerun_hint(updating, steps))
         for p in out.get("prefixes_on_older_runtimes", []):
             if p.get("running"):
                 print(f"[neutron]   {p['prefix']} still runs neutron-wine {p['runtime']}, because something is open in "
@@ -20867,11 +20867,14 @@ def setup_done_lines(updating, first):
     return lines
 
 
-def setup_rerun_hint(updating):
+def setup_rerun_hint(updating, steps=()):
     """The line under a failed setup/update summary. A second run is safe (the runtime and the
     Microsoft files are skipped when present, Mud Hut and Collider are replaced) and usually
     enough, since a failed download is mostly a passing error."""
     cmd = "neutron update" if updating else "neutron setup"
+    if any("No space left on device" in str(v) for s in steps if not s.get("ok") for v in s.values()):
+        # Measured 2026-12-28: an update needs about 1.2 to 1.4 GB, most of which stays.
+        return f"The disk is full. Free about 2 GB, then run `{cmd}` again. Nothing is broken in the meantime."
     return (f"Run `{cmd}` again. A failed download is usually a temporary network or server "
             "error.")
 

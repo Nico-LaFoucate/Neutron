@@ -205,6 +205,13 @@ class RerunHint(unittest.TestCase):
         self.assertIn("`neutron setup` again", N.setup_rerun_hint(False))
         self.assertIn("`neutron update` again", N.setup_rerun_hint(True))
 
+    def test_a_full_disk_is_not_called_a_network_error(self):
+        full = [{"step": "cli", "ok": True}, {"step": "neutron-wine", "ok": False,
+                                              "detail": "[Errno 28] No space left on device"}]
+        self.assertIn("The disk is full", N.setup_rerun_hint(True, full))
+        self.assertNotIn("network", N.setup_rerun_hint(True, full))
+        self.assertIn("network", N.setup_rerun_hint(True, [{"step": "neutron-wine", "ok": False, "detail": "HTTP 502"}]))
+
 
 if __name__ == "__main__":
     unittest.main()
