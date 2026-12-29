@@ -16493,6 +16493,38 @@ DOTNET48_WINRT = (
 )
 
 
+_ansi_codecs = {}
+
+
+def _prefix_ansi_codec(path):
+    """The Python codec of the ANSI code page of the prefix this file is in ("cp936" for Chinese), "cp1252" when it can't be
+    told. Wine writes the code page of the system's language into the registry, and installers write the non-Unicode
+    strings of their shortcuts in it. Read as cp1252, Filmora's Chinese edition (its folder and exe have Chinese names) was
+    not found and got no menu entry (Neutron#93)."""
+    root, sep, _rest = os.path.abspath(path).partition("/drive_c/")
+    if not sep:
+        return "cp1252"
+    reg = os.path.join(root, "system.reg")
+    try:
+        st = os.stat(reg)
+        key = (reg, st.st_mtime_ns, st.st_size)
+        if key not in _ansi_codecs:
+            with open(reg, "r", encoding="utf-8", errors="replace") as f:
+                m = re.search(r'(?im)^\[System\\\\(?:Current)?ControlSet\d*\\\\Control\\\\Nls\\\\Codepage\][^\n]*\n'
+                              r'(?:(?!\[)[^\n]*\n)*?"ACP"="(\d+)"', f.read())
+            name = "cp1252"
+            if m:
+                name = "utf-8" if m.group(1) == "65001" else "cp" + m.group(1)
+                try:
+                    b"x".decode(name)                       # an empty string never looks the codec up
+                except LookupError:
+                    name = "cp1252"
+            _ansi_codecs[key] = name
+        return _ansi_codecs[key]
+    except OSError:
+        return "cp1252"
+
+
 def _read_lnk(path):
     """A Windows shortcut (.lnk, [MS-SHLLINK]) as {target, relpath, args, workdir, icon, icon_index, description}, or None when the
     file is not one. `target` is the Windows path in its LinkInfo, None when it has none; `relpath` is the target
@@ -16514,7 +16546,7 @@ def _read_lnk(path):
 
             def ansi(off):
                 end = li.find(b"\0", off)
-                return li[off:end if end >= 0 else len(li)].decode("cp1252", "replace")
+                return li[off:end if end >= 0 else len(li)].decode(_prefix_ansi_codec(path), "replace")
 
             def wide(off):
                 end = off
@@ -16534,7 +16566,7 @@ def _read_lnk(path):
                 n = struct.unpack_from("<H", d, pos)[0]
                 w = 2 if flags & 0x80 else 1                # IsUnicode
                 # NSIS counts the terminating NUL (FL Studio's shortcuts); drop it.
-                out[key] = d[pos + 2:pos + 2 + n * w].decode("utf-16-le" if w == 2 else "cp1252",
+                out[key] = d[pos + 2:pos + 2 + n * w].decode("utf-16-le" if w == 2 else _prefix_ansi_codec(path),
                                                              "replace").rstrip("\0")
                 pos += 2 + n * w
         return out
