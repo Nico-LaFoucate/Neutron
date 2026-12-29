@@ -364,7 +364,7 @@ class AmdMachine(Base):
                            "ROCm 6.3.2 can't create GPU queues", "render on the CPU", "ROCm OpenCL 7.2.1 or newer")
 
     def test_strix_halo_rocm_version_unknown(self):
-        self.assertWarning(self.strix(), "19185664", "if this ROCm is older than 7.2.1", "7.2.1 or newer")
+        self.assertWarning(self.strix(), "19185664", "can't tell its version", "7.2.1 or newer, ignore this", "7.2.1 or newer")
 
     def test_strix_halo_with_rocm_721(self):
         self.assertClean(self.strix(rocm_version="7.2.1"))

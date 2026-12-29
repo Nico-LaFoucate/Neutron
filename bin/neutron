@@ -14373,7 +14373,10 @@ def gpu_checks(gpus, root="/", env=None, runtime=None):
         if short and not c.get("warning") and (ver is None or ver < ROCM_CWSR_FROM_SYSFS):
             g, (need, asked) = short[0]
             c["warning"] = True
-            who = ("ROCm %s" % ".".join(map(str, ver))) if ver else "if this ROCm is older than 7.2.1, it"
+            # A ROCm built from source has no .info/version (Discussion #73): say that the version is what's missing.
+            who = ("ROCm %s" % ".".join(map(str, ver))) if ver else (
+                "Neutron can't tell its version (it has no .info/version file, as when it was built from source). "
+                "If it's 7.2.1 or newer, ignore this. If it's older, it")
             c["detail"] = (detail + " -- but %s can't create GPU queues on %s with your kernel: the kernel needs "
                            "a %d-byte queue save area and ROCm before 7.2.1 asks for %d, so %s render on the "
                            "CPU. Install AMD's ROCm OpenCL 7.2.1 or newer"
