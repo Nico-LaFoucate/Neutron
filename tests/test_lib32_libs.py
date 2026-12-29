@@ -101,6 +101,34 @@ class Lib32Libs(unittest.TestCase):
         msg = N.lib32_problem(self.root)
         self.assertIn("the 32-bit libraries for text are missing (libfreetype.so.6)", msg)
 
+    def test_the_x11_only_library_does_not_stop_an_update(self):
+        # Upgrade test 2026-12-28: an Ubuntu with everything beta.53 asked for could not run `neutron update` anymore.
+        self.distro("ID=ubuntu\nID_LIKE=debian\n")
+        self.loader()
+        self.all_libs(skip=("libXcomposite.so.1",))
+        self.assertIsNone(N.lib32_problem(self.root))
+        self.assertEqual(self.plan()["missing"], [])
+        self.assertIsNone(self.plan()["command"])
+        self.assertIn("libxcomposite1:i386", N.lib32_hint(self.root))
+        problem, hint = N.lib32_problem, N.lib32_hint
+        for session, warned in (("wayland", False), ("x11", True)):
+            with mock.patch.object(N, "lib32_problem", side_effect=lambda root="/": problem(self.root)), \
+                 mock.patch.object(N, "lib32_hint", side_effect=lambda root="/": hint(self.root)), \
+                 mock.patch.object(N, "session_display", return_value=session):
+                problems, warnings = N._setup_checks()
+                lib32 = [c for c in N.doctor_checks(None) if c["name"] == "lib32"][0]
+            self.assertFalse([x for x in problems if "32-bit" in x])
+            self.assertEqual(any("libXcomposite" in w for w in warnings), warned)
+            self.assertTrue(lib32["ok"])
+            self.assertEqual(bool(lib32.get("warning")), warned)
+
+    def test_the_x11_only_library_comes_along_with_others(self):
+        self.distro("ID=ubuntu\nID_LIKE=debian\n")
+        self.loader()
+        self.all_libs(skip=("libXcomposite.so.1", "libfreetype.so.6"))
+        self.assertIsNone(N.lib32_hint(self.root))
+        self.assertIn("libxcomposite1:i386", self.plan()["packages"])
+
     def test_a_versioned_symlink_counts(self):
         self.distro("ID=ubuntu\nID_LIKE=debian\n")
         self.loader()

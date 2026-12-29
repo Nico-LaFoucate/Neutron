@@ -14698,6 +14698,11 @@ def doctor_checks(prefix_arg=None):
     _lib32 = lib32_problem()
     check("lib32", not _lib32, _lib32 or "the 32-bit C library and the 32-bit libraries for windows, text "
           "and secure connections are installed")
+    _hint32 = None if _lib32 else lib32_hint()
+    if _hint32:
+        checks[-1]["detail"] += "; " + _hint32
+        if session_display() == "x11":
+            checks[-1]["warning"] = True
 
     # ntsync: speed, not correctness -- reported, never a failure.
     _nts = ntsync_status()
@@ -20358,6 +20363,10 @@ LIB32_LIBS = (
     # area stayed black, with DXVK and with Wine's Direct3D (2026-12-26, Mint 22.3 container, Construct Classic).
     ("libXcomposite.so.1", "windows", {"debian": "libxcomposite1:i386", "arch": "lib32-libxcomposite"}),
 )
+# Installed along with the others, but not a reason to stop when it is all that is missing: `neutron update` ended with an
+# error on an Ubuntu that had everything an earlier version asked for, though only X11 pictures need it (upgrade test
+# 2026-12-28, 1.0.0-beta.53 to beta.63).
+LIB32_OPTIONAL = ("libXcomposite.so.1",)
 # Where each family keeps 32-bit libraries. /usr/lib holds 64-bit ones on Arch, so a file only counts when it is 32-bit.
 LIB32_DIRS = ("usr/lib/i386-linux-gnu", "lib/i386-linux-gnu", "usr/lib32", "lib32", "usr/lib", "lib")
 
@@ -20374,6 +20383,21 @@ def _is_elf32(path):
 def lib32_missing_libs(root="/"):
     """The LIB32_LIBS entries this system has no 32-bit copy of, in order."""
     return [e for e in LIB32_LIBS if not any(_is_elf32(os.path.join(root, d, e[0])) for d in LIB32_DIRS)]
+
+
+def lib32_required_missing(root="/"):
+    """The missing LIB32_LIBS entries that Neutron cannot do without."""
+    return [e for e in lib32_missing_libs(root) if e[0] not in LIB32_OPTIONAL]
+
+
+def lib32_hint(root="/"):
+    """What to install when only LIB32_OPTIONAL libraries are missing, as a sentence, else None."""
+    miss = lib32_missing_libs(root)
+    if not miss or not os.path.exists(os.path.join(root, LIB32_LOADER)) or lib32_required_missing(root):
+        return None
+    how = lib32_install_command(root) or "your distribution's 32-bit (multilib) package of it"
+    return ("on X11, some 32-bit programs show a black area in place of their picture without the 32-bit %s. "
+            "Install it: %s" % (", ".join(e[0] for e in miss), how))
 
 
 def _lib32_packages(fam, root="/"):
@@ -20417,7 +20441,7 @@ def lib32_problem(root="/"):
         return ("the 32-bit C library is missing (/%s), so Wine cannot start: Adobe's apps start 32-bit helper "
                 "processes. Install it: %s" % (LIB32_LOADER, how))
     miss = lib32_missing_libs(root)
-    if not miss:
+    if not lib32_required_missing(root):
         return None
     whats = []
     for _name, why, _pk in miss:
@@ -20441,7 +20465,7 @@ def prereq_plan(root="/"):
     osr = os_release(root)
     fam = _distro_family(osr)
     need_lib32 = not os.path.exists(os.path.join(root, LIB32_LOADER))
-    need_libs = bool(lib32_missing_libs(root))
+    need_libs = bool(lib32_required_missing(root))
     need_cab = not have("cabextract")
     missing = ((["the 32-bit C library"] if need_lib32 else [])
                + (["the 32-bit libraries for windows and text"] if need_libs else [])
@@ -20546,6 +20570,8 @@ def _setup_checks():
     _lib32 = lib32_problem()
     if _lib32:
         problems.append(_lib32)
+    elif session_display() == "x11" and lib32_hint():
+        warnings.append(lib32_hint())
     if not have("cabextract"):
         problems.append("cabextract is missing (it unpacks Microsoft's installers). Install it: "
                         "`sudo pacman -S cabextract`, `sudo apt install cabextract`, "
