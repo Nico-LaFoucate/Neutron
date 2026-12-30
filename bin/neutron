@@ -8948,6 +8948,7 @@ def _end_provision_session(wine, prefix, token):
 # decision, 2026-12-26: it was 4 minutes, which a very slow computer can need). Seconds.
 FIRST_START_LIMIT = 600
 FIRST_START_SAY = 120
+STILL_WORKING = "Still working. The first Wine start can take a while on a slow computer."
 
 
 # The provision steps without which the apps do not start or run wrong. One that failed makes the provision fail; any
@@ -9093,10 +9094,9 @@ def cmd_prefix_provision(args):
         _mark_provision_incomplete(prefix, True, _runtime_version_of(wine))
 
     def still_working():
-        msg = "Still working. The first Wine start can take a while on a slow computer."
-        event(args, event="note", stage="init", msg=msg)
+        event(args, event="note", stage="init", msg=STILL_WORKING)
         if not args.json:
-            log(msg)
+            log(STILL_WORKING)
     try:
         env = dict(os.environ)
         env["WINEPREFIX"] = prefix
@@ -20930,7 +20930,7 @@ def cmd_setup(args, updating=False):
         # every prefix to, so it moves them all.
         steps.append(_reprovision_prefixes(inst["neutron_wine"], args.json,
                                            keep_test_builds=not getattr(args, "runtime_version", None),
-                                           online=not src))
+                                           online=not src, args=args))
         left = steps[-1].get("left") or []
     # Prefixes an uninstall kept (or whose shared WebView2 copy is gone): provisioned again, without the user
     # running anything (_restore_kept_prefixes). Needs the runtime and the Microsoft files, installed above.
@@ -20945,7 +20945,7 @@ def cmd_setup(args, updating=False):
         event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
         moved = next(((s.get("moved") or []) + (s.get("finished") or []) for s in steps if s["step"] == "prefixes"), [])
         kept = _restore_kept_prefixes(inst["neutron_wine"], args.json,
-                                      waiting=waiting, done=moved)
+                                      waiting=waiting, done=moved, args=args)
         if kept:
             steps.append(kept)
         provisioned = moved + (kept or {}).get("restored", [])
@@ -21208,19 +21208,48 @@ def _busy_names(running, prefix):
     return [names.get(a, a) for a in running]
 
 
-def _provision_quietly(prefix, version):
+def _pass_on_notes(fd, ended, args):
+    """Until `ended` is set, say what the provision writing its events to the file `fd` notes (STILL_WORKING), as the
+    provision would itself."""
+    at, last = 0, False
+    while not last:
+        last = ended.wait(0.5)
+        data = os.pread(fd, 1 << 20, at)
+        data = data[:data.rfind(b"\n") + 1]                 # whole lines only
+        at += len(data)
+        for line in data.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("event") == "note" and e.get("msg"):
+                event(args, event="note", stage="prefixes", msg=e["msg"])
+                if not args.json:
+                    log(e["msg"])
+
+
+def _provision_quietly(prefix, version, args=None):
     """`neutron prefix provision <prefix>` on runtime `version`, in a child process; True when it succeeded. The steps
-    that failed go in _PROVISION_PROBLEMS, for a provision that succeeded without an optional one too."""
+    that failed go in _PROVISION_PROBLEMS, for a provision that succeeded without an optional one too. With `args`
+    (setup's or update's) its notes are passed on, so a slow Wine start is not silent."""
     import tempfile
     _PROVISION_PROBLEMS.pop(prefix, None)
     with tempfile.TemporaryFile() as out:       # a file: Wine's processes outlive the child and would hold a pipe open
+        ended = threading.Event()
+        notes = threading.Thread(target=_pass_on_notes, args=(out.fileno(), ended, args), daemon=True)
+        if args is not None:
+            notes.start()
         try:
-            r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "prefix",
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json", "--progress", "prefix",
                                 "provision", prefix], env={**os.environ, "NEUTRON_WINE_VERSION": version},
                                stdout=out, stderr=subprocess.DEVNULL, timeout=1800)
         except subprocess.TimeoutExpired:       # the other prefixes and the rest of the update go on
             _PROVISION_PROBLEMS[prefix] = "it did not finish in 30 minutes"
             return False
+        finally:
+            ended.set()
+            if args is not None:
+                notes.join()
         out.seek(0)
         text = out.read().decode("utf-8", "replace")
     res = {}
@@ -21258,7 +21287,7 @@ def _runtime_prefix_is_on(prefix, default):
     return pins[0] if pins else max(cands, key=_runtime_version_key)
 
 
-def _restore_kept_prefixes(version, as_json, waiting=(), done=()):
+def _restore_kept_prefixes(version, as_json, waiting=(), done=(), args=None):
     """Setup and update bring back the prefixes an uninstall kept: `prefix provision` (what doctor tells the user to
     run) re-records the prefix, restages WebView2 and writes its menu entries and file types again.
       * a prefix whose links into Neutron's data folder dangle (_prefix_missing_shared): the shared WebView2 copy was
@@ -21291,7 +21320,7 @@ def _restore_kept_prefixes(version, as_json, waiting=(), done=()):
             continue
         if not as_json:
             log(f"restoring {p}" + (" (its WebView2 copy was deleted)" if missing else ""))
-        (restored if _provision_quietly(p, _runtime_prefix_is_on(p, version)) else failed).append(p)
+        (restored if _provision_quietly(p, _runtime_prefix_is_on(p, version), args) else failed).append(p)
     step = {"step": "kept_prefixes", "ok": not failed, "restored": restored, "skipped": skipped,
             "failed": failed, "status": f"{len(restored)} restored"}
     if skipped:
@@ -21304,7 +21333,7 @@ def _restore_kept_prefixes(version, as_json, waiting=(), done=()):
     return step
 
 
-def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False):
+def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False, args=None):
     """`neutron update` moves every Neutron prefix onto the new runtime (DECISIONS C16): a
     provision under that version re-stamps the prefix, restages the runtime's DLLs and re-pins its
     menu entries. A prefix with an Adobe app running is skipped (provisioning boots wine in it)
@@ -21338,11 +21367,11 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
         if why:
             if not as_json:
                 log(f"finishing the setup of {p} on neutron-wine {why['runtime']}, which was cut off")
-            (finished if _provision_quietly(p, why["runtime"]) else failed).append(p)
+            (finished if _provision_quietly(p, why["runtime"], args) else failed).append(p)
             continue
         if not as_json:
             log(f"moving {p} to neutron-wine {version}")
-        (moved if _provision_quietly(p, version) else failed).append(p)
+        (moved if _provision_quietly(p, version, args) else failed).append(p)
     step = {"step": "prefixes", "ok": not failed, "moved": moved, "skipped": skipped,
             "failed": failed, "left": left, "finished": finished}
     detail = []

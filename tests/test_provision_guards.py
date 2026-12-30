@@ -14,6 +14,7 @@ Nothing here starts Wine: every step of the recipe that would is replaced, and `
 Run:  python3 tests/test_provision_guards.py
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -28,6 +29,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest import mock
 
 _CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
@@ -312,6 +314,42 @@ class FailedSteps(Base):
             step = self.cli._reprovision_prefixes(VER, True, keep_test_builds=True)
         self.assertEqual((step["ok"], step["failed"]), (False, [self.p]))
         self.assertIn("30 minutes", step["detail"])
+
+    def slow_update(self, as_json, progress, seconds=2.5, say=0.2):
+        """An update whose one prefix has a slow Wine start, `prefix provision` being a real process of the real CLI
+        with STEPS' answers. Returns (the prefixes step, stdout lines, stderr)."""
+        with open(self.wine, "w") as f:
+            f.write('#!/bin/sh\ncase "$1" in wineboot) sleep %s;; esac\nexit 0\n' % seconds)
+        with open(_CLI) as f:
+            head, tail = f.read().rsplit('\nif __name__ == "__main__":', 1)
+        child = os.path.join(self.home, "neutron-child")
+        fakes = "\n".join("%s = lambda *_a, _r=%r, **_k: _r" % (n, v) for n, v in self.STEPS.items())
+        with open(child, "w") as f:
+            f.write("%s\n%s\nFIRST_START_SAY = %s\nresolve_wine = lambda *_a: (%r, True)\n"
+                    'if __name__ == "__main__":%s' % (head, fakes, say, self.wine, tail))
+        self.cli._mark_provision_incomplete(self.p, True)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, "NEUTRON_POST_UPDATE": "0"}), \
+                mock.patch.object(self.cli, "__file__", child), \
+                mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.p]), \
+                redirect_stdout(out), contextlib.redirect_stderr(err):
+            step = self.cli._reprovision_prefixes(VER, as_json, keep_test_builds=True,
+                                                  args=SimpleNamespace(json=as_json, progress=progress))
+        return step, out.getvalue().splitlines(), err.getvalue()
+
+    def test_update_says_that_wine_is_still_working(self):
+        step, out, err = self.slow_update(False, False)
+        self.assertEqual((step["ok"], step["moved"]), (True, [self.p]), step)
+        self.assertEqual((out, err.count(self.cli.STILL_WORKING)), ([], 1), err)
+        step, out, _err = self.slow_update(True, True)
+        self.assertTrue(step["ok"], step)
+        self.assertEqual([json.loads(line) for line in out],
+                         [{"event": "note", "stage": "prefixes", "msg": self.cli.STILL_WORKING}])
+
+    def test_update_says_nothing_when_wine_is_quick_or_nobody_listens(self):
+        self.assertNotIn(self.cli.STILL_WORKING, self.slow_update(False, False, seconds=0, say=30)[2])
+        step, out, err = self.slow_update(True, False)
+        self.assertEqual((step["ok"], out, err.count(self.cli.STILL_WORKING)), (True, [], 0))
 
     def test_update_leaves_a_complete_prefix_alone(self):
         self.provision()
