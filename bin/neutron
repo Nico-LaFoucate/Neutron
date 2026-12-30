@@ -8454,6 +8454,7 @@ def install_microsoft(wine, prefix, as_json=True, vc2013=False):
 # and moves every prefix to the new runtime with the OLD provision code. So what a new CLI adds to provision -- a
 # Microsoft component (beta.48: MFC 4.2) -- never reached the prefixes updated by the release that brings it, and
 # beta.48's doctor then reported "microsoft-components 2 missing (mfc42, mfc42u)" for every one of them (r243, 12-07).
+# (Since 2026-12-30 update goes on with the new CLI, _go_on_with; this stays for updates from an older one.)
 # The new CLI completes it itself: the first time it runs a command that may do setup, it adds to each Neutron prefix
 # what its Microsoft step puts there and the prefix lacks, and records its version in POST_UPDATE_MARKER once every
 # prefix has it all. `update` and `setup` do it for every prefix; `launch` (and `programs launch`) only for the prefix
@@ -20680,9 +20681,40 @@ def _setup_checks():
     return problems, warnings
 
 
+# Set for the new CLI `update` starts in its own place, to the version it came from: it does not restart a second time.
+UPDATE_RESTARTED = "NEUTRON_UPDATE_RESTARTED_FROM"
+
+
+def _go_on_with(exe, version, args):
+    """Run the rest of this `neutron update` with the CLI it has just installed at `exe`: the same process, arguments
+    and environment, the new code. It starts over, and everything done so far (the packages, the CLI) is found done.
+    Returns only when the new file does not start or is not `version`: this run then finishes with the old code.
+    The lock on Neutron's data folder is this process's only one at that point; it is closed with the old program, as
+    every lock here is (nothing Neutron starts inherits one), and the new one takes it again. No prefix is locked or
+    touched before."""
+    try:
+        r = subprocess.run([sys.executable, exe, "--json", "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=60)
+        if (json.loads(r.stdout.strip().splitlines()[-1])["cli"].split() or [""])[0] != version:
+            return
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, AttributeError, TypeError):
+        return
+    msg = f"updated itself to {version}; going on with it"
+    event(args, event="note", stage="cli", msg=msg)
+    if not args.json:
+        log(msg)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execve(sys.executable, [sys.executable, exe, *sys.argv[1:]], {**os.environ, UPDATE_RESTARTED: CLI_VERSION})
+    except OSError as e:
+        log(f"could not start it: {e}")
+
+
 def cmd_setup(args, updating=False):
     """Install or update everything: the CLI, neutron-wine, Microsoft's components, Mud Hut (and
     Adobe's ACCCx through it), Collider, menu entries, ntsync."""
+    restarted_from = os.environ.pop(UPDATE_RESTARTED, None)      # popped: nothing this run starts gets it
     what = "update" if updating else "setup"
     problems, warnings = _setup_checks()
     # Packaged: no root command, ever (the package declares the system packages); a missing one is reported.
@@ -20735,7 +20767,7 @@ def cmd_setup(args, updating=False):
         return {"version": CLI_VERSION, "status": "package", "path": PACKAGED["cli"], "note": note}
 
     def do_cli():
-        kept = {}
+        kept = {"note": f"updated from {restarted_from}"} if restarted_from else {}
         if updating and not src and not os.path.isdir(os.path.join(NEUTRON_REPO, ".git")):
             latest = _gh_latest("neutron")["version"]
             if latest and _release_version_key(latest) < _release_version_key(CLI_VERSION):
@@ -20745,6 +20777,8 @@ def cmd_setup(args, updating=False):
             elif latest and latest != CLI_VERSION:
                 dest = os.path.join(NEUTRON_BIN_DIR, "neutron")
                 _fetch_piece("cli", dest, args.json)
+                if not restarted_from:
+                    _go_on_with(dest, latest, args)
                 inst["cli"] = latest
                 return {"version": latest, "path": dest, "link": _link_on_path("neutron", dest),
                         "note": "updated; this run finishes with the old version"}
