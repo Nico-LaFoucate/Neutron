@@ -569,7 +569,11 @@ class RequestedRuntimeNotInstalled(unittest.TestCase):
         saved = {}
         args = types.SimpleNamespace(json=True, install_prereqs=False, yes=False, from_dir=None, no_ntsync=True,
                                      no_mudhut=True, no_collider=True, runtime_version=version, progress=False)
-        moved = {"step": "prefixes", "ok": True, "moved": [], "left": []}
+
+        def reprovision(v, *_a, **k):
+            calls.append((v, k))
+            self.on_record = dict(saved)              # what an update cut off here leaves behind
+            return {"step": "prefixes", "ok": True, "moved": [], "left": []}
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(out), \
                 mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0"}), \
                 mock.patch.object(N, "NEUTRON_REPO", t), mock.patch.object(N, "NEUTRON_DATA_DIR", t), \
@@ -586,7 +590,7 @@ class RequestedRuntimeNotInstalled(unittest.TestCase):
                 mock.patch.object(N, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
                 mock.patch.object(N, "_kwin_home_rule_remove", return_value=False), \
                 mock.patch.object(N, "_record_start_menu_programs_everywhere", return_value={}), \
-                mock.patch.object(N, "_reprovision_prefixes", side_effect=lambda v, *_a, **k: calls.append((v, k)) or moved), \
+                mock.patch.object(N, "_reprovision_prefixes", side_effect=reprovision), \
                 mock.patch.object(N, "_prefixes_behind", return_value=[{"prefix": "/p"}]):
             N.cmd_setup(args, updating=True)
         return json.loads(out.getvalue().strip().splitlines()[-1]), calls, saved
@@ -602,6 +606,12 @@ class RequestedRuntimeNotInstalled(unittest.TestCase):
                 self.assertIn("11.10-999", step["detail"])
                 self.assertEqual(out["prefixes_on_older_runtimes"], [], "it would tell to move them back by hand")
                 self.assertEqual(saved["neutron_wine"], "11.10-256")
+
+    def test_the_new_runtime_is_on_record_before_a_prefix_is_touched(self):
+        # 2026-12-30, real Wine: an update killed while it moved a prefix to 11.10-279 left "11.10-278" on record. The
+        # next one had no network, took 279 for "a test build newer than 11.10-278" and named the command to go back.
+        self._update(None, lambda *_a: ("11.10-258", "installed"))
+        self.assertEqual(self.on_record, {"neutron_wine": "11.10-258", "cli": N.CLI_VERSION, "installed_at": "x"})
 
     def test_the_requested_runtime_and_a_plain_update_still_move_them(self):
         _out, calls, _ = self._update("11.10-258", lambda *_a: ("11.10-258", "installed"))

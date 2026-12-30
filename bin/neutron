@@ -17066,7 +17066,7 @@ def _programs_added_step(added, entries, hidden=()):
         step.update(off=True, detail="NEUTRON_PROGRAMS_RESCAN=0: Start menus not looked at")
         return step
     detail = ("menu entries added for programs already in the Start menu: "
-              + ", ".join(p["name"] for p in progs)) if progs else "no program in the Start menu without a menu entry"
+              + ", ".join(p["name"] for p in progs)) if progs else "no new program in the Start menu"
     if missing:
         detail += "; not added, the program a shortcut starts is not there: " + ", ".join(
             "%s (%s)" % (m["name"], m["target"]) for m in missing)
@@ -20912,6 +20912,12 @@ def cmd_setup(args, updating=False):
         else:
             st = _ntsync_step(args, ntsync_tried)
             steps.append({"step": "ntsync", "ok": True, "status": st, "detail": NTSYNC_DETAIL.get(st)})
+    # What is installed now, on record before any prefix is touched: an update cut off after this knew only the runtime
+    # from before, so the next one, without a network, called the new release a test build and told to go back.
+    try:
+        _save_installed(inst)
+    except OSError:
+        pass                                          # the record at the end says so
     if updating:
         step("programs_added", lambda: {k: v for k, v in _record_start_menu_programs_everywhere().items()
                                         if k not in ("step", "ok")})
