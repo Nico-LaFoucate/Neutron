@@ -20038,6 +20038,37 @@ def _fetch_piece(piece, dest, as_json, src_dir=None):
     return rel["version"]
 
 
+def _piece_version(name, path):
+    """The version Mud Hut or Collider at `path` gives itself (`--version`: "mudhut 0.3.17 build ...", "Collider
+    0.1.27"), or None when it gives none. Collider answers without opening a window; it is asked without a display, so
+    that a file that does not know the question cannot open one either."""
+    if not os.path.isfile(path):
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
+    try:
+        r = subprocess.run([path, "--version"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.match(re.escape(name) + r" v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)(?:\s|$)", r.stdout, re.I)
+    return m.group(1) if m and r.returncode == 0 else None
+
+
+def _update_piece(piece, name, dest, inst, as_json, src=None, updating=False):
+    """Setup's and update's Mud Hut or Collider: `dest` becomes the latest release (or the one in the folder `src`), and
+    inst[piece] its version. One newer than the latest release, a test version put there by hand, is kept: returns
+    {"note"} that says so, else {}. The record alone cannot tell: it names what Neutron installed last."""
+    latest = None if src else _gh_latest(RELEASE_PIECES[piece][0])["version"]
+    have = _piece_version(name, dest) if latest else None
+    if have and _release_version_key(have) > _release_version_key(latest):
+        inst[piece] = have
+        return {"note": f"kept: newer than the latest release ({latest})"}
+    if not (updating and latest and inst.get(piece) == latest and os.path.isfile(dest) and have in (None, latest)):
+        ver = _fetch_piece(piece, dest, as_json, src)
+        inst[piece] = ver or "local"
+    return {}
+
+
 def _link_on_path(name, target):
     """~/.local/bin/<name> -> target. Never replaces a file that is not a symlink (someone's own
     wrapper); says so instead. Returns a short status string."""
@@ -20841,25 +20872,19 @@ def cmd_setup(args, updating=False):
 
     def do_mudhut():
         dest = os.path.join(NEUTRON_BIN_DIR, "mudhut")
-        latest = None if src else _gh_latest("Mud-Hut")["version"]
-        if not (updating and latest and inst.get("mudhut") == latest and os.path.isfile(dest)):
-            ver = _fetch_piece("mudhut", dest, args.json, src)
-            inst["mudhut"] = ver or "local"
+        kept = _update_piece("mudhut", "mudhut", dest, inst, args.json, src, updating)
         link = _link_on_path("mudhut", dest)
         r = subprocess.run([dest, "accc"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            text=True, timeout=900)
         if r.returncode != 0:
             raise RuntimeError("Adobe's Creative Cloud package could not be downloaded: "
                                + (r.stderr.strip().splitlines() or ["unknown error"])[-1])
-        return {"version": inst["mudhut"], "path": dest, "link": link, "accc": "ready"}
+        return {"version": inst["mudhut"], "path": dest, "link": link, "accc": "ready", **kept}
 
     def do_collider():
         dest = os.path.join(NEUTRON_COLLIDER_DIR, "Collider.AppImage")
-        latest = None if src else _gh_latest("Collider")["version"]
-        if not (updating and latest and inst.get("collider") == latest and os.path.isfile(dest)):
-            ver = _fetch_piece("collider", dest, args.json, src)
-            inst["collider"] = ver or "local"
-        return {"version": inst["collider"], "path": dest, "menu": _collider_desktop_entry(dest)}
+        kept = _update_piece("collider", "Collider", dest, inst, args.json, src, updating)
+        return {"version": inst["collider"], "path": dest, "menu": _collider_desktop_entry(dest), **kept}
 
     if PACKAGED:
         adopt = _adopt_per_user_install(args)
