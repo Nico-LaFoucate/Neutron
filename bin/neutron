@@ -8961,11 +8961,28 @@ def _provision_incomplete(prefix):
     return os.path.lexists(os.path.join(prefix, PROVISION_INCOMPLETE))
 
 
-def _mark_provision_incomplete(prefix, incomplete):
+def _provision_cut_off(prefix):
+    """None when the prefix's last provision ended well, else the runtime version it was setting the prefix up for, ""
+    when that is not known. Without a mark (an older CLI's), menu entries that start a runtime the prefix is not on say
+    it too: `launch` refuses those, so nobody chose them."""
+    try:
+        with open(os.path.join(prefix, PROVISION_INCOMPLETE), encoding="utf-8", errors="replace") as f:
+            return f.read(100).strip()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return ""
+    on = _runtimes_matching_stamp(_prefix_stamp(prefix))
+    return "" if on and any(v not in on for v in _menu_pins(prefix)) else None
+
+
+def _mark_provision_incomplete(prefix, incomplete, version=None):
+    """`version`: the runtime the prefix is being set up for, for _provision_cut_off."""
     path = os.path.join(prefix, PROVISION_INCOMPLETE)
     try:
         if incomplete:
-            open(path, "w").close()
+            with open(path, "w") as f:
+                f.write(version or "")
         elif os.path.lexists(path):
             os.remove(path)
     except OSError as e:
@@ -9072,7 +9089,7 @@ def cmd_prefix_provision(args):
     wineboot_log = None
     full = not getattr(args, "microsoft_only", False)
     if full and not fresh:
-        _mark_provision_incomplete(prefix, True)
+        _mark_provision_incomplete(prefix, True, _runtime_version_of(wine))
 
     def still_working():
         msg = "Still working. The first Wine start can take a while on a slow computer."
@@ -9154,7 +9171,7 @@ def cmd_prefix_provision(args):
              "fix": "Run `WINEPREFIX=%s %s wineboot --init` to see Wine's full output." % (prefix, wine)},
             EX_FAIL, args.json)
     if full:
-        _mark_provision_incomplete(prefix, True)
+        _mark_provision_incomplete(prefix, True, _runtime_version_of(wine))
 
     # 1b. The graphics driver, FIRST after wineboot: every Wine process started after this reads it. ⛔ Never x11
     # on a guess: Wayland unless the session itself is X11 (below). This wrote `x11` whenever provision ran without a Wayland session (over SSH, from
@@ -9618,7 +9635,7 @@ def cmd_prefix_provision(args):
     failed = _failed_steps(steps)
     fine = {st["step"] for st in steps if st.get("predates")}
     broken = [f for f in failed if f["step"] in PROVISION_REQUIRED and f["step"] not in fine]
-    _mark_provision_incomplete(prefix, bool(broken))
+    _mark_provision_incomplete(prefix, bool(broken), _runtime_version_of(wine))
     emit({
         "ok": not broken,
         **({"reason": "the prefix is not ready: " + "; ".join("%s: %s" % (f["step"], f["detail"]) for f in broken)
@@ -20867,7 +20884,7 @@ def cmd_setup(args, updating=False):
     if inst.get("neutron_wine") and os.path.isfile(os.path.join(
             NEUTRON_RUNTIMES_DIR, f"neutron-wine-{inst['neutron_wine']}", "bin", "wine")):
         event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
-        moved = next((s.get("moved") or [] for s in steps if s["step"] == "prefixes"), [])
+        moved = next(((s.get("moved") or []) + (s.get("finished") or []) for s in steps if s["step"] == "prefixes"), [])
         kept = _restore_kept_prefixes(inst["neutron_wine"], args.json,
                                       waiting=waiting, done=moved)
         if kept:
@@ -21237,27 +21254,38 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     it is and named with the command that moves it (_left_on_test_build).
     A prefix whose stamp already is the new runtime's is moved too when its menu entries pin another runtime
     (_pinned_elsewhere): runtimes that share a stamp (a point release and its base) need the re-pin only.
-    One whose last provision did not finish (PROVISION_INCOMPLETE) is provisioned again."""
-    moved, skipped, failed, left = [], [], [], []
+    One whose last provision did not finish (PROVISION_INCOMPLETE) is provisioned again. So is one that stays on a test
+    build (`finished`), on that build: cut off between Wine's stamp and the menu entries, it had entries that start the
+    runtime from before, and those do not launch (_provision_cut_off)."""
+    moved, skipped, failed, left, finished = [], [], [], [], []
     newest = os.path.join(NEUTRON_RUNTIMES_DIR, f"neutron-wine-{version}", "bin", "wine")
     for p in neutron_prefixes():
         behind = stamp_mismatch(p, newest) or _pinned_elsewhere(p, version)
         if not behind and not _provision_incomplete(p):
             continue
-        why = _left_on_test_build(p, version, online) if keep_test_builds and behind else None
+        cut_off = _provision_cut_off(p)
+        why = _left_on_test_build(p, version, online) if keep_test_builds and behind and cut_off != version else None
         if why:
+            if cut_off in _runtimes_matching_stamp(_prefix_stamp(p)):
+                why["runtime"] = cut_off
             left.append({"prefix": p, **why, "latest": version,
                          "command": _move_to_latest_command(p, version)})
-            continue
+            if cut_off is None:
+                continue
         running = _busy_for_provision(p)
         if running:
             skipped.append({"prefix": p, "running": running})
+            continue
+        if why:
+            if not as_json:
+                log(f"finishing the setup of {p} on neutron-wine {why['runtime']}, which was cut off")
+            (finished if _provision_quietly(p, why["runtime"]) else failed).append(p)
             continue
         if not as_json:
             log(f"moving {p} to neutron-wine {version}")
         (moved if _provision_quietly(p, version) else failed).append(p)
     step = {"step": "prefixes", "ok": not failed, "moved": moved, "skipped": skipped,
-            "failed": failed, "left": left}
+            "failed": failed, "left": left, "finished": finished}
     detail = []
     if skipped:
         detail.append("not moved while an app runs in them: "
@@ -21266,7 +21294,9 @@ def _reprovision_prefixes(version, as_json, keep_test_builds=False, online=False
     if left:
         detail.append("left on a test build: " + "; ".join(f'{x["prefix"]} ({x["runtime"]})' for x in left)
                       + ".")
-    detail += _provision_problems_detail(moved, failed, "Run `neutron update` again.")
+    if finished:
+        detail.append("finished what was cut off earlier in " + ", ".join(finished) + ".")
+    detail += _provision_problems_detail(moved + finished, failed, "Run `neutron update` again.")
     if detail:
         step["detail"] = " ".join(detail)
     return step

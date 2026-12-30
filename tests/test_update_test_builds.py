@@ -287,6 +287,68 @@ class UpdateLeavesTestBuilds(RuntimesOnDisk):
             self.assertEqual(N._left_on_test_build(p, "11.10-231.1")["runtime"], "11.10-231.2")
 
 
+class CutOffBetweenStampAndMenuEntries(RuntimesOnDisk):
+    """2026-12-30 (cli65): a provision stopped between Wine's stamp and the menu entries leaves entries that start the
+    runtime from before, and `launch` refuses them. An update finishes it: on Latest as any prefix that is behind, and
+    now also in a prefix it leaves on another runtime (a test build; or the newest release while GitHub cannot be
+    reached, when update knows only the runtime recorded before), which it used to pass over with its dead entries."""
+
+    STAMPS = {"11.10-276": 3001, "11.10-278": 3002, "11.10-279": 3003, "11.10-279x": 3003}
+    ORIGIN = {"11.10-276": "published", "11.10-278": "published", "11.10-279": "published", "11.10-279x": "local"}
+
+    def _cut_off(self, on, pin, marker=True):
+        p = self._prefix(on)
+        if marker:
+            N._mark_provision_incomplete(p, True, on)
+        return p, {on: pin}
+
+    def test_on_latest_the_next_update_finishes_it(self):
+        for marker in (True, False):
+            p, pins = self._cut_off("11.10-278", "11.10-276", marker)
+            step, calls, behind = self._update(latest="11.10-278", pins=pins)
+            self.assertEqual((calls, step["moved"], behind), ([(p, "11.10-278")], [p], []))
+            self.assertEqual(self._pins(p), ["11.10-278"])
+
+    def test_on_a_runtime_update_leaves_it_is_finished_there(self):
+        for marker in (True, False):                 # False: cut off by a CLI from before the marker
+            p, pins = self._cut_off("11.10-279", "11.10-276", marker)
+            os.rename(os.path.join(self.rt, "neutron-wine-11.10-279x"), os.path.join(self.t, "away"))
+            try:
+                step, calls, behind = self._update(latest="11.10-278", pins=pins)
+            finally:
+                os.rename(os.path.join(self.t, "away"), os.path.join(self.rt, "neutron-wine-11.10-279x"))
+            self.assertEqual(calls, [(p, "11.10-279")])
+            self.assertEqual((step["ok"], step["finished"], step["moved"], behind), (True, [p], [], []))
+            self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-279"])
+            self.assertIn("finished what was cut off", step["detail"])
+            self.assertEqual(self._pins(p), ["11.10-279"])
+
+    def test_the_runtime_it_was_being_moved_to_is_the_one_it_gets(self):
+        # 279 and the test build 279x share a stamp: the note in the prefix tells them apart, both ways
+        p, pins = self._cut_off("11.10-279", "11.10-276")
+        step, calls, _ = self._update(latest="11.10-279", pins=pins)
+        self.assertEqual((calls, step["left"]), ([(p, "11.10-279")], []))
+        N._mark_provision_incomplete(p, True, "11.10-279x")
+        step, calls, _ = self._update(latest="11.10-278", pins=pins)
+        self.assertEqual(calls, [(p, "11.10-279x")])
+        self.assertEqual([x["runtime"] for x in step["left"]], ["11.10-279x"])
+
+    def test_one_that_is_open_waits_and_says_so(self):
+        p, pins = self._cut_off("11.10-279", "11.10-276")
+        with mock.patch.object(N, "_busy_for_provision", lambda _p: ["photoshop"]):
+            step, calls, _ = self._update(latest="11.10-278", pins=pins)
+        self.assertEqual((calls, [x["prefix"] for x in step["skipped"]]), ([], [p]))
+
+    def test_a_whole_prefix_on_a_test_build_is_not_touched(self):
+        self._prefix("11.10-279")
+        step, calls, _ = self._update(latest="11.10-278", pins={"11.10-279": "11.10-279"})
+        self.assertEqual((calls, step["finished"], len(step["left"])), ([], [], 1))
+
+    def _pins(self, p):
+        with mock.patch.object(N, "APPS_DIR", os.path.join(self.t, "apps")):
+            return N._menu_pins(p)
+
+
 class PointReleases(RuntimesOnDisk):
     """2026-12-03 (DECISIONS C908/C909): with the hotfix 11.10-238.1 as Latest, CLI beta.44 installed it and moved
     no prefix: the version regex had no point, so 238.1 was never installed/newest/default, and 238.1 kept 238's
