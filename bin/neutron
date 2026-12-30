@@ -13077,7 +13077,19 @@ def _menu_runtime_version():
     return NEUTRON_WINE_VERSION
 
 
-def register_app_desktop_entries(prefix):
+def _keep_hidden(desktop, body):
+    """`body`, the menu entry about to be written to `desktop`, with the NoDisplay/Hidden lines the entry there has now:
+    an entry hidden in the desktop's menu editor stays hidden when it is written again."""
+    try:
+        with open(desktop, encoding="utf-8", errors="replace") as f:
+            head = re.split(r"(?m)^\[(?!Desktop Entry\])", f.read(), maxsplit=1)[0]
+    except OSError:
+        return body
+    return body + "".join(m + "=true\n" for m in ("NoDisplay", "Hidden")
+                          if re.search(r"(?m)^%s\s*=\s*true\s*$" % m, head))
+
+
+def register_app_desktop_entries(prefix, pinned_version=None):
     """Give every installed app its OWN desktop identity: a .desktop entry + an icon.
 
     TWO problems, one fix.
@@ -13096,9 +13108,10 @@ def register_app_desktop_entries(prefix):
     ⚖️ Icons are extracted from the user's OWN installed copy, on their OWN machine, at provision
     time. We never redistribute an Adobe icon.
 
-    Idempotent; safe to run on every provision. Returns a per-app summary.
+    Idempotent; safe to run on every provision. `pinned_version`: the runtime the entries start (default:
+    _menu_runtime_version). Returns a per-app summary.
     """
-    pinned_version = _menu_runtime_version()
+    pinned_version = pinned_version or _menu_runtime_version()
 
     apps_dir = APPS_DIR
     icon_dir = os.path.join(DATA_HOME, "icons", "hicolor", "256x256", "apps")
@@ -13258,6 +13271,7 @@ def register_app_desktop_entries(prefix):
                APP_CATEGORIES.get(app_id, "Graphics;"),
                ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "",
                wm_class))
+        body = _keep_hidden(desktop, body)
         try:
             prev = ""
             if os.path.isfile(desktop):
@@ -17076,6 +17090,66 @@ def _record_start_menu_programs_everywhere():
     return step
 
 
+def _missing_menu_entries(prefix):
+    """[{"name", "file"}] of the Adobe apps and recorded programs that are in `prefix` and have no menu entry. A hidden
+    entry (_keep_hidden) is there; an app or program removed through Neutron is not in the prefix or has no record."""
+    out, want = [], os.path.realpath(prefix)
+    for app_id, p in APP_PROFILES.items():
+        exe = _resolve_app_exe(prefix, p["exe"])
+        if not (exe and os.path.isfile(exe)):
+            continue
+        name = "neutron-%s-%s.desktop" % (app_id, _prefix_slug(prefix))
+        # An entry under a name an earlier version gave it is this app's too.
+        older = ("neutron-%s-%s.desktop" % (app_id, _prefix_name_slug(prefix)), "neutron-%s.desktop" % app_id)
+        if not os.path.lexists(os.path.join(APPS_DIR, name)) and not any(
+                want in (os.path.realpath(x) for x in _exec_prefixes(os.path.join(APPS_DIR, o))) for o in older):
+            out.append({"name": p["name"].replace(" (experimental)", ""), "file": name})
+    for prog in _merge_program_records(_load_programs(prefix)):
+        entry = _program_entry_path(prefix, prog["id"])
+        if not os.path.lexists(entry) and _program_now(prefix, prog)["path"]:
+            out.append({"name": prog["name"], "file": os.path.basename(entry)})
+    return out
+
+
+def _restore_menu_entries(version, done=()):
+    """`neutron update` writes the menu entries that are missing again (GitHub Neutron#95: an entry deleted by hand came
+    back with `prefix provision` or the next runtime, never with an update that had no prefix to move). Moving a prefix
+    has always written them all, so an entry deleted on purpose came back then too; one HIDDEN in the desktop's menu
+    editor stays hidden (_keep_hidden), and the step says so. Entries that are there are not looked at any further.
+    `done`: the prefixes this run provisioned. A prefix that is being changed, was cut off half-way or has no installed
+    runtime of its stamp is left for its provision. Returns the step, or None when nothing was missing."""
+    done, restored, failed = {os.path.realpath(p) for p in done}, [], []
+    for pfx in neutron_prefixes():
+        if os.path.realpath(pfx) in done or _provision_incomplete(pfx) or mudhut_busy(pfx) is not None \
+                or _locked_elsewhere(pfx):
+            continue
+        on = _runtime_prefix_is_on(pfx, version)
+        if on not in _runtimes_matching_stamp(_prefix_stamp(pfx)):
+            continue
+        missing = _missing_menu_entries(pfx)
+        if not missing:
+            continue
+        why = "it could not be written"
+        try:
+            register_app_desktop_entries(pfx, on)
+        except OSError as e:
+            why = str(e)
+        for m in missing:
+            there = os.path.lexists(os.path.join(APPS_DIR, m["file"]))
+            (restored if there else failed).append({"prefix": pfx, **m, **({} if there else {"why": why})})
+    if not restored and not failed:
+        return None
+    detail = []
+    if restored:
+        detail.append("put back in the menu, where it was missing: %s. To keep an entry out of the menu, hide it in "
+                      "your desktop's menu editor instead of deleting it." % ", ".join(m["name"] for m in restored))
+    if failed:
+        detail.append("still missing from the menu: "
+                      + ", ".join("%s (%s)" % (m["name"], m["why"]) for m in failed) + ".")
+    return {"step": "menu_entries", "ok": not failed, "restored": restored, "failed": failed,
+            "detail": " ".join(detail)}
+
+
 def _load_programs(prefix):
     """The programs recorded in this prefix (<prefix>/neutron-programs.json), [] when there are none."""
     try:
@@ -17689,6 +17763,7 @@ def register_program_desktop_entries(prefix, pinned_version=None, refresh=True):
                    _program_categories(prefix, dict(prog, exe=now["exe"]), classes),
                    ("MimeType=%s\n" % "".join(m + ";" for m in mimes)) if mimes else "", ident))
         desktop = os.path.join(APPS_DIR, entry_file)
+        body = _keep_hidden(desktop, body)
         try:
             prev = ""
             if os.path.isfile(desktop):
@@ -20788,6 +20863,7 @@ def cmd_setup(args, updating=False):
     recorded = [os.path.realpath(p) for p in _recorded_prefixes()]
     waiting = recorded if not updating and not inst.get("installed_at") else \
         [p for p in inst.get("restore_pending") or [] if p in recorded]
+    provisioned = []
     if inst.get("neutron_wine") and os.path.isfile(os.path.join(
             NEUTRON_RUNTIMES_DIR, f"neutron-wine-{inst['neutron_wine']}", "bin", "wine")):
         event(args, event="progress", stage="prefixes", msg=f"{what}: checking the prefixes Neutron kept")
@@ -20796,7 +20872,8 @@ def cmd_setup(args, updating=False):
                                       waiting=waiting, done=moved)
         if kept:
             steps.append(kept)
-        waiting = [p for p in waiting if p not in moved + (kept or {}).get("restored", [])]
+        provisioned = moved + (kept or {}).get("restored", [])
+        waiting = [p for p in waiting if p not in provisioned]
     inst.pop("restore_pending", None)
     if waiting:
         inst["restore_pending"] = waiting
@@ -20813,6 +20890,13 @@ def cmd_setup(args, updating=False):
                 + [f"added to {p}: {', '.join(os.path.basename(a) for a in a_)}" for p, a_ in pu["added"].items()]
                 + [f"{p}: later (Mud Hut is installing into it)" for p in pu["waiting"]])
         steps.append(pu)
+    if updating:
+        try:
+            menu = _restore_menu_entries(inst.get("neutron_wine"), provisioned)
+        except Exception as e:                        # the rest of the update stands
+            menu = {"step": "menu_entries", "ok": False, "detail": f"{type(e).__name__}: {e}"}
+        if menu:
+            steps.append(menu)
     inst["updated_at" if updating else "installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _save_installed(inst)
 
