@@ -6,13 +6,13 @@
     "hash": "sha256-RxTa43+0aWFUrOyBbNDqSfJit/MItjjo/lmOzDVmJkU="
   },
   "mudhut": {
-    "version": "0.3.16",
-    "url": "https://github.com/Nico-LaFoucate/Mud-Hut/releases/download/v0.3.16/mudhut",
-    "hash": "sha256-TzVGH+S090kBmAcrYENWmR1Rc9Xnce6CxgmKezr43/A="
+    "version": "0.3.17",
+    "url": "https://github.com/Nico-LaFoucate/Mud-Hut/releases/download/v0.3.17/mudhut",
+    "hash": "sha256-h5vDTgi0JBATYDrxxDdguZue/QgG//NaJr82kn8i9vI="
   },
   "collider": {
-    "version": "0.1.26",
-    "url": "https://github.com/Nico-LaFoucate/Collider/releases/download/v0.1.26/Collider-x86_64.AppImage",
-    "hash": "sha256-gFUqk136zjonWbWrajdW0smBrRon5xc3pdnLWmVhDEY="
+    "version": "0.1.27",
+    "url": "https://github.com/Nico-LaFoucate/Collider/releases/download/v0.1.27/Collider-x86_64.AppImage",
+    "hash": "sha256-8LWIdNrJr7Py0ygnk2vCIC78NH0ElhxtuJAQKY6Y94A="
   }
 }

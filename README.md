@@ -155,8 +155,8 @@ The table above is the 2025 line; the 2026 and 2027 lines are below.
 | **Animate 2027** | 🟢 `Works` | Runs on this release the same as 2026: canvas, drawing, frames and playback. |
 | **Audition 2027** | 🟢 `Works` | `neutron launch audition`: playback with level meters, effects and multitrack sessions, the same as 2026. |
 | **InDesign 2027** | 🟢 `Works` | `neutron launch indesign`: new documents, typing, the Type → Font menu and PDF export. On its first launch InDesign analyzes every installed font once for its Find Similar Fonts feature. This runs in the background on one CPU core for about 10 to 15 minutes, and InDesign can be used meanwhile. If InDesign is closed before it finishes, it starts over on the next launch. |
-| **Bridge 2027** | 🟢 `Works` | `mudhut install bridge --method download --prefix <your Adobe prefix>`: Adobe's file browser, which brings Camera Raw with it. On Neutron's tested list (17.0.0.92). Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
-| **InCopy 2027** | 🟢 `Works` | `mudhut install incopy --method download --prefix <your Adobe prefix>`: InDesign's companion for editors. On Neutron's tested list (22.0.0.104). Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **Bridge 2027** | 🟢 `Works` | `mudhut install bridge --method download --prefix <your Adobe prefix>`: Adobe's file browser, which brings Camera Raw with it. Camera Raw from Bridge runs at about 60 frames per second when you pan or drag a slider. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
+| **InCopy 2027** | 🟢 `Works` | `mudhut install incopy --method download --prefix <your Adobe prefix>`: InDesign's companion for editors. Installing it needs Mud Hut 0.3.13 or later (`neutron update` installs it). |
 | **Acrobat** | 🔬 `Experimental` | `neutron launch acrobat`. Acrobat's Protected Mode sandbox cannot run under Wine, and with it on Acrobat does not open, so Neutron turns Protected Mode off when it sets up the prefix and at each launch. Needs Neutron 1.0.0-beta.44 or later. |
 | **Lightroom CC** | 🟢 `Works` | The cloud app, distinct from Lightroom Classic: `neutron launch lightroomcc`. Lightroom 10 needs runtime 11.10-206 or later; earlier runtimes stop at startup. Its cloud and local libraries open, photos can be edited, and its round buttons draw correctly. |
 
@@ -185,7 +185,7 @@ entry in your app menu. They need Neutron 1.0.0-beta.44 or newer, and their fixe
 | **CapCut** | 🟢 `Works` | |
 | **Filmora** | 🟢 `Works` | |
 | **VSDC** | 🟢 `Works` | |
-| **Topaz Photo** | `Up to sign-in` | Installs and opens; we tested it up to sign-in. |
+| **Topaz Photo** | 🟢 `Works` | Confirmed by a user, with the cloud and the local models. The local models Denoise MAX and Wonder need runtime 11.10-279 or later. We tested it up to sign-in ourselves. |
 
 The [status board](https://neutronproject.org) tracks every release and is the canonical view. [What Neutron does today](https://neutronproject.org/wiki/start/basics/what-neutron-does/) covers the rest: installing and updating apps straight from Adobe, GPU acceleration, pen tablets, plugins and more.
 
