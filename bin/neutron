@@ -2704,6 +2704,39 @@ def _display_fix_targets(prefix, user, label):
     return out
 
 
+def _display_fix_waits(vdir):
+    """True when this installed year has no Debug Database yet and another year of the app, installed or removed, has
+    settings: nothing is created for it then. Adobe's app may offer to take over the older version's settings only while
+    its own folder does not exist, and After Effects 2026+ ignores a file it did not write
+    (AFTEREFFECTS_DIRECTX_DISPLAY_FROM). The value goes in at the first launch after the app has written its own file.
+    A folder that holds nothing but the one-line file this CLI creates is not a year with settings."""
+    def major(d):
+        m = re.match(r"(\d+)(\.\d+)*$", os.path.basename(d))
+        return int(m.group(1)) if m else 0
+
+    def has_settings(d):
+        try:
+            names = os.listdir(d)
+            if names != ["Debug Database.txt"]:
+                return bool(names)
+            with open(os.path.join(d, names[0]), "r", encoding="utf-8", errors="replace") as f:
+                return any(ln.strip() and not ln.startswith(DISPLAY_FIX_KEY + "\t") for ln in f)
+        except OSError:
+            return False
+    if os.path.isfile(os.path.join(vdir, "Debug Database.txt")):
+        return False
+    return any(major(d) not in (0, major(vdir)) and has_settings(d)
+               for d in glob.glob(os.path.join(glob.escape(os.path.dirname(vdir)), "*")) if os.path.isdir(d))
+
+
+def _premiere_display_fix_waiting(prefix, user):
+    """What doctor and prefix info say about installed Premiere years whose value waits for their first start
+    (_display_fix_waits), or None. A year that keeps Adobe's default waits for nothing."""
+    waiting = [os.path.basename(v) for v, dbs in _display_fix_targets(prefix, user, "premiere")
+               if not dbs and _display_fix_waits(v) and _display_fix_wanted("premiere", v, prefix) != DISPLAY_FIX_DEFAULT]
+    return "Premiere %s: applied automatically after the first start" % ", ".join(waiting) if waiting else None
+
+
 def find_debug_databases(prefix, user):
     """Every DVA app's live Debug Database.txt, plus whether that app is installed.
 
@@ -7165,6 +7198,8 @@ def cmd_prefix_info(args):
         "debug_database": dbg,
         "display_fix_applied": display_fix_applied,
         "display_fix_needed": display_fix_needed,   # False: Premiere 2026+, nothing to fix (Collider shows no pill)
+        # Set while the value waits for the first start of an installed Premiere year (not an error), else null.
+        "display_fix_pending": _premiere_display_fix_waiting(prefix, user),
         # The Adobe apps installed here (APP_PROFILES ids), and "programs" for a prefix with none: one `prefix create`
         # made, or one whose Adobe apps were all removed. Collider shows such a prefix's Programs without an empty
         # Adobe app grid above them ("No apps detected" read as a broken prefix).
@@ -7251,6 +7286,10 @@ def _apply_display_fix_apps(prefix, user, running):
             if want == DISPLAY_FIX_DEFAULT:
                 # Premiere 2026+ wants Adobe's default, which an absent file already is.
                 results.append({"app": label, "state": "already", "value": DISPLAY_FIX_DEFAULT})
+                continue
+            if _display_fix_waits(vdir):
+                results.append({"app": label, "state": "pending-first-run",
+                                "reason": "applied automatically after the first start"})
                 continue
             try:
                 os.makedirs(vdir, exist_ok=True)
@@ -15023,10 +15062,11 @@ def doctor_checks(prefix_arg=None):
             if _app_exe_variants(prefix, PREMIERE_SUBPATH):
                 years = _display_fix_targets(prefix, user, "premiere") if user else []
                 dbgs = [dbs[0] for _vdir, dbs in years if dbs]
+                waiting = _premiere_display_fix_waiting(prefix, user) if user else None
                 if not dbgs:
                     # Premiere writes its Debug Database on first launch; the display fix is
                     # applied right after. Nothing is wrong yet.
-                    _p = "pending — applied automatically on Premiere's first launch"
+                    _p = "pending — " + (waiting or "applied automatically on Premiere's first launch")
                     check("debug-database", True, _p, pending=True)
                     check("display_fix", True, _p, pending=True)
                 else:
@@ -15039,9 +15079,9 @@ def doctor_checks(prefix_arg=None):
                         except OSError:
                             return False
                     applied = all(map(_applied, dbgs))
-                    check("display_fix", applied, None if applied else
+                    check("display_fix", applied, ("pending — " + waiting if waiting else None) if applied else
                           "Premiere has run but the display fix is missing — run "
-                          "`neutron prefix apply-display-fix <prefix>`")
+                          "`neutron prefix apply-display-fix <prefix>`", pending=bool(applied and waiting))
 
     return checks
 

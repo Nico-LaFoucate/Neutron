@@ -175,12 +175,63 @@ class InstalledYears(unittest.TestCase):
         self.launch()
         self.assertEqual([self.value(f) for f in (a, b, c)], ["true", "false", "false"])
 
-    def test_never_run_year_beside_a_leftover_gets_its_own_file(self):
-        self.install("mediaencoder", 2026)
-        left = self.db("mediaencoder", "27.0")
+    def folder(self, label, ver):
+        return os.path.dirname(self.path(label, ver))
+
+    def test_never_run_year_beside_used_settings_gets_nothing_before_its_first_start(self):
+        """Adobe may offer to take over the older settings only while the new version's folder does not exist."""
+        for label, removed in (("aftereffects", False), ("mediaencoder", True), ("premiere", True)):
+            with self.subTest(label):
+                if not removed:
+                    self.install(label, 2024)
+                self.install(label, 2025)
+                old = self.db(label, "24.0")
+                before = open(old).read()
+                self.launch()
+                self.assertFalse(os.path.exists(self.folder(label, "25.0")))
+                if removed:
+                    self.assertEqual(open(old).read(), before)
+                else:
+                    self.assertEqual(self.value(old), "true")
+                new = self.db(label, "25.0", "false")                                # its first start wrote this
+                self.launch()
+                self.assertEqual(self.value(new), "true")
+
+    def test_other_prefs_without_a_database_are_settings_too(self):
+        self.install("aftereffects", 2025)
+        os.makedirs(self.folder("aftereffects", "24.0"))
+        open(os.path.join(self.folder("aftereffects", "24.0"), "Adobe After Effects 24.0 Prefs.txt"), "w").close()
         self.launch()
-        self.assertIsNone(self.value(left))
-        self.assertEqual(self.value(self.path("mediaencoder", "26.0")), "true")
+        self.assertFalse(os.path.exists(self.folder("aftereffects", "25.0")))
+
+    def test_the_file_is_still_created_when_no_year_has_settings(self):
+        self.install("mediaencoder", 2025)
+        self.launch()
+        self.install("mediaencoder", 2026)       # 25.0 holds only the one-line file the CLI made: no settings
+        self.launch()
+        for ver in ("25.0", "26.0"):
+            self.assertEqual(open(self.path("mediaencoder", ver)).read(), "DS.DisableDirectXDisplay\ttrue\tfalse\n")
+
+    def test_waiting_for_the_first_start_is_not_an_error(self):
+        says = "Premiere 25.0: applied automatically after the first start"
+        self.install("premiere", 2025)
+        self.db("premiere", "24.0", "true")                                          # 2024 removed, or beside it
+        for beside in (False, True):
+            with self.subTest(beside=beside):
+                if beside:
+                    self.install("premiere", 2024)
+                info = self.command(self.cli.cmd_prefix_info)
+                self.assertEqual((info["display_fix_pending"], info["display_fix_needed"], info["display_fix_applied"]),
+                                 (says, True, False))
+                fix = self.doctor()["display_fix"]
+                self.assertEqual((fix["ok"], fix.get("pending"), fix["detail"]), (True, True, "pending — " + says))
+                out = self.command(self.cli.cmd_apply_display_fix)
+                self.assertTrue(out["ok"])
+                self.assertIn(("pending-first-run", "applied automatically after the first start"),
+                              [(r["state"], r.get("reason")) for r in out["apps"] if r["app"] == "premiere"])
+        self.db("premiere", "25.0", "true")
+        self.assertIsNone(self.command(self.cli.cmd_prefix_info)["display_fix_pending"])
+        self.assertEqual((self.doctor()["display_fix"]["ok"], self.doctor()["display_fix"].get("pending")), (True, None))
 
     def test_years_before_2022_have_their_own_numbers(self):
         for label, ver in (("premiere", "14.0"), ("aftereffects", "17.0"), ("mediaencoder", "14.0")):
