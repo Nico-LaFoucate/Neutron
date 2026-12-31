@@ -15267,7 +15267,11 @@ def _plugin_kind(path):
         found = []
         for root, _dirs, files in os.walk(p):
             found += [os.path.splitext(f)[1].lower() for f in files]
-        for s in (".aex", ".prm", ".8bf", ".8li", ".aip"):
+        # Every suffix PLUGIN_TYPES places by folder kind, not a hand-kept
+        # subset: a folder holding only .8ba was refused as unknown while
+        # the error message listed .8ba as supported.
+        for s in (sfx for sfx, (_label, kind) in PLUGIN_TYPES.items()
+                  if kind in ("shared", "photoshop", "illustrator")):
             if s in found:
                 return (s,) + PLUGIN_TYPES[s]
     return (suffix, None, None)
@@ -15806,7 +15810,7 @@ def cmd_plugins_install(args):
             r.update(ok=False, reason="no such file")
         elif kind is None:
             r.update(ok=False, reason="not a plugin type Neutron knows (%s). Supported: %s, or a folder "
-                     "holding .aex, .prm, .8bf or .aip files." % (
+                     "holding plugin files of those types." % (
                          suffix or "no extension",
                          " ".join(sorted(PLUGIN_TYPES))))
         elif kind == "uxp":
