@@ -16369,15 +16369,20 @@ def cmd_plugins_folder(args):
                 folders["%s-%s" % (app_id, k)] = d
     if args.app:
         # An unknown --app used to fall back to every folder, exit 0,
-        # indistinguishable from no --app at all.
-        if args.app not in ("aftereffects", "photoshop", "illustrator"):
+        # indistinguishable from no --app at all. The names are APP_PROFILES
+        # keys; Premiere Pro and Media Encoder load their plugins from the
+        # shared MediaCore folder, so that is the folder they show.
+        if args.app in ("premiere", "mediaencoder"):
+            folders = {"shared": folders["shared"]}
+        elif args.app in ("aftereffects", "photoshop", "illustrator"):
+            folders = {k: v for k, v in folders.items() if k.startswith(args.app + "-")}
+            if not folders:
+                die({"ok": False, "reason": f"{args.app} is not installed in this prefix"},
+                    EX_FAIL, args.json)
+        else:
             die({"ok": False,
                  "reason": f"unknown app {args.app!r}: plugins folder knows "
-                           "aftereffects, photoshop and illustrator"},
-                EX_FAIL, args.json)
-        folders = {k: v for k, v in folders.items() if k.startswith(args.app + "-")}
-        if not folders:
-            die({"ok": False, "reason": f"{args.app} is not installed in this prefix"},
+                           "aftereffects, photoshop, illustrator, premiere and mediaencoder"},
                 EX_FAIL, args.json)
     if args.json:
         emit({"ok": True, "prefix": prefix, "folders": folders}, True)

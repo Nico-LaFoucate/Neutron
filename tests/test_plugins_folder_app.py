@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """`plugins folder --app <invalid>` must not silently return every folder.
 
+Premiere Pro and Media Encoder (`premiere`, `mediaencoder` in APP_PROFILES)
+load their plugins from the shared MediaCore folder, so they show that
+folder instead of an error.
+
 Run:  python3 -m unittest test_plugins_folder_app   (from tests/)
 """
 import isolated_home  # noqa: F401  (FIRST: HOME and the XDG folders -> a throwaway folder; see isolated_home.py)
@@ -32,10 +36,15 @@ class PluginsFolderApp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = os.path.join(tmp, "prefix")
             os.makedirs(os.path.join(prefix, "drive_c"))
-            for app in ("bogus", "premiere", "Photoshop"):
+            for app in ("bogus", "Photoshop"):
                 rc, out = self.run_folder(prefix, "--app", app)
                 self.assertNotEqual(rc, 0, app)
                 self.assertIn("unknown app", out, app)
+            for app in ("premiere", "mediaencoder"):
+                rc, out = self.run_folder(prefix, "--app", app)
+                self.assertEqual(rc, 0, (app, out))
+                self.assertIn('"shared"', out, app)
+                self.assertIn("MediaCore", out, app)
             rc, out = self.run_folder(prefix, "--app", "photoshop")
             self.assertNotEqual(rc, 0)
             self.assertIn("not installed", out)
