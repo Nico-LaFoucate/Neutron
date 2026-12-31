@@ -2857,6 +2857,11 @@ def _prefix_file_problems(prefix):
         except OSError as e:
             out.append("%s cannot be checked (%s)" % (name, e.strerror))
             continue
+        if not os.path.isfile(path):
+            # A directory (or fifo/socket) where Wine keeps a registry file:
+            # stat/access pass, Wine still cannot run the prefix.
+            out.append("%s is not a file" % name)
+            continue
         cannot = ("" if os.access(path, os.R_OK | os.W_OK) else
                   "write" if os.access(path, os.R_OK) else "read")
         if st.st_uid != me:
@@ -14786,10 +14791,12 @@ def doctor_checks(prefix_arg=None):
     # Doctor checks ONLY what can affect launching and running the apps. A step that simply has
     # not happened yet (e.g. the display fix before an app's first launch) is `pending`, not a
     # failure: ok stays True so a fresh install reads healthy.
-    def check(name, ok, detail=None, pending=False):
+    def check(name, ok, detail=None, pending=False, warning=False):
         c = {"name": name, "ok": bool(ok)}
         if pending:
             c["pending"] = True
+        if warning:
+            c["warning"] = True
         if detail:
             c["detail"] = detail
         checks.append(c)
@@ -15074,9 +15081,13 @@ def doctor_checks(prefix_arg=None):
                       "the font replacements are in place; Adobe Clean, which they point "
                       "at, comes with the first Adobe app installed in this prefix", pending=True)
             else:
+                # A "warn" verdict (the map is unknown, e.g. user.reg
+                # unreadable) must not read as a plain ok: doctor's point
+                # is not passing what it cannot read (issue #29).
                 check("font-replacements", _rep["status"] != "bad",
                       _rep["detail"] + ("" if _rep["status"] != "bad" else
-                                        "  Run `neutron fonts repair --prefix <prefix>`."))
+                                        "  Run `neutron fonts repair --prefix <prefix>`."),
+                      warning=_rep["status"] == "warn")
             # CEP extension signatures. CEP refuses an extension whose signed files are missing or
             # changed, and the only trace is "Signature verification failed" in CEP12-<HOST>.log:
             # the panel never opens (Light Equalizer, 119 signed files missing, 2026-10-12).
