@@ -5132,6 +5132,29 @@ def ensure_gdiplus_cjk_links(wine, prefix, substitutes):
             **({} if on else {"detail": "NEUTRON_GDIPLUS_CJK_LINKS=0"})}
 
 
+def missing_gdiplus_cjk_links(wine, prefix):
+    """The families Microsoft's GDI+ resolves a UI font to whose links lack the runtime's TrueType CJK font, for
+    `fonts check`; [] when nothing is missing, the switch is off or the runtime ships no such font. Read-only.
+    Photoshop draws its layer names, among other panel text, with Microsoft's GDI+ in Tahoma (Neutron #48,
+    2026-12-31): without the link they are boxes in a prefix whose font names are all mapped. A prefix set up before
+    beta.44 has no link until it is provisioned or repaired again, and nothing said so."""
+    cjk = runtime_cjk_truetype_family(wine)
+    reg = os.path.join(prefix, "system.reg")
+    links = _reg_section_values(reg, SYSTEM_LINK_KEY.split("\\", 1)[1], multi=True)
+    if not cjk or not links or not gdiplus_cjk_links_enabled(prefix):
+        return []
+    subs = _reg_section_values(reg, FONT_SUBSTITUTES_KEY.split("\\", 1)[1]) or {}
+    missing = []
+    for fam in gdiplus_link_families(subs):
+        value = links.get(fam, ())
+        have = {e.lower() for e in (value if isinstance(value, (tuple, list)) else [value])}
+        if fam == "Tahoma" and not have:        # Wine writes this one; ensure_gdiplus_cjk_links leaves it alone too
+            continue
+        if any(("%s,%s" % (GDIPLUS_CJK_FONT_FILE, name)).lower() not in have for name in cjk):
+            missing.append(fam)
+    return missing
+
+
 # --- System text settings, as Windows has them (2026-11-19; the Beta 2 prefix default, his decision 2026-11-20) ---------
 #
 # Two per-user Windows settings that a new Wine prefix starts with in their Windows 95 state:
@@ -5621,6 +5644,7 @@ def fonts_verdict(prefix):
 
     # 4c. Windows' Japanese, Chinese and Korean UI fonts -> the Linux CJK families.
     cjk_have = _prefix_font_replacements(prefix)
+    cjk_unlinked = missing_gdiplus_cjk_links(resolve_wine()[0], prefix)     # ... and the links GDI+ needs besides
     if cjk_have is None:
         add("cjk-fonts", "warn", "user.reg is unreadable, so whether Windows' CJK fonts are mapped is unknown")
     else:
@@ -5632,6 +5656,15 @@ def fonts_verdict(prefix):
                 "those languages can draw as boxes. Repair maps them." % (len(cjk_missing), len(CJK_FONT_REPLACEMENTS), shown),
                 missing=cjk_missing)
             repair.append("map %d Japanese, Chinese and Korean font names" % len(cjk_missing))
+        elif cjk_unlinked:
+            add("cjk-fonts", "warn",
+                "Windows' %d Japanese, Chinese and Korean UI fonts are mapped, but %s %s no link to a font with those "
+                "characters, so such text can draw as boxes where a program draws it with GDI+ (Photoshop's layer "
+                "names). Repair adds the link%s."
+                % (len(CJK_FONT_REPLACEMENTS), ", ".join(cjk_unlinked), "has" if len(cjk_unlinked) == 1 else "have",
+                   "" if len(cjk_unlinked) == 1 else "s"), missing=[], unlinked=cjk_unlinked)
+            repair.append("link %d font%s to a Japanese, Chinese and Korean font"
+                          % (len(cjk_unlinked), "" if len(cjk_unlinked) == 1 else "s"))
         else:
             add("cjk-fonts", "good", "Windows' %d Japanese, Chinese and Korean UI fonts are mapped" % len(CJK_FONT_REPLACEMENTS),
                 missing=[])
@@ -5698,7 +5731,9 @@ def fonts_verdict(prefix):
         summary = ("%d font replacement%s differ from the runtime's map; the apps start, Repair "
                    "restores it" % (len(rep_differ), "" if len(rep_differ) == 1 else "s"))
     elif by["cjk-fonts"]["status"] == "warn":
-        summary = "Japanese, Chinese and Korean text can draw as boxes: Windows' CJK font names are not mapped"
+        summary = ("Japanese, Chinese and Korean text can draw as boxes: "
+                   + ("fonts lack their link to one with those characters (Photoshop's layer names)"
+                      if by["cjk-fonts"].get("unlinked") else "Windows' CJK font names are not mapped"))
     elif by["icon-font"]["status"] == "warn":
         summary = ("Window-button symbols will be wrong in programs such as Topaz Photo: Windows' icon "
                    "font is not mapped to %s" % ICON_FONT_FAMILY)

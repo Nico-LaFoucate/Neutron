@@ -180,6 +180,33 @@ class GdiplusCjkLinks(unittest.TestCase):
         self.assertEqual(N.gdiplus_link_families({"Segoe UI": "Adobe Clean"}), ["Adobe Clean", "Tahoma"])
         self.assertEqual(N.gdiplus_link_families(None), ["Tahoma"])
 
+    def reg(self, links, subs=(("Segoe UI", "Selawik"), ("Microsoft Sans Serif", "Arial"))):
+        self.links(links)
+        with open(os.path.join(self.prefix, "system.reg"), "a") as f:
+            f.write("\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes] 1795963694\n")
+            for name, fam in subs:
+                f.write('"%s"="%s"\n' % (name, fam))
+
+    def test_the_check_names_the_families_without_the_link(self):      # KNOWN-BAD: #48's prefix read "all mapped"
+        """Photoshop's layer names (Neutron #48): GDI+ in Tahoma, and Tahoma's own list names only absent fonts."""
+        self.reg({"Tahoma": WESTERN})
+        self.assertEqual(N.missing_gdiplus_cjk_links(self.wine, self.prefix), FAMILIES)
+        self.reg({**{fam: WESTERN + OURS for fam in FAMILIES}, "Tahoma": WESTERN})
+        self.assertEqual(N.missing_gdiplus_cjk_links(self.wine, self.prefix), ["Tahoma"])
+
+    def test_the_check_is_quiet_after_provision_or_repair(self):
+        self.reg({"Tahoma": WESTERN})
+        N.ensure_gdiplus_cjk_links(self.wine, self.prefix, SUBS)
+        self.reg(self.writes)
+        self.assertEqual(N.missing_gdiplus_cjk_links(self.wine, self.prefix), [])
+
+    def test_the_check_is_quiet_where_nothing_would_be_written(self):
+        self.reg({"Tahoma": WESTERN})
+        with mock.patch.dict(os.environ, {"NEUTRON_GDIPLUS_CJK_LINKS": "0"}):
+            self.assertEqual(N.missing_gdiplus_cjk_links(self.wine, self.prefix), [])
+        self.cjk_font(None)                                             # a runtime without the font
+        self.assertEqual(N.missing_gdiplus_cjk_links(self.wine, self.prefix), [])
+
     def test_provision_and_fonts_repair_run_it_after_the_substitutes(self):
         with open(_CLI) as f:
             src = f.read()
