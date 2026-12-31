@@ -17317,7 +17317,24 @@ def _load_programs(prefix):
             progs = json.load(f).get("programs") or []
     except (OSError, ValueError, AttributeError):
         return []
-    return [p for p in progs if isinstance(p, dict) and p.get("id") and p.get("exe")]
+    # A hand-edited/corrupted file must degrade, not crash: a record without
+    # a name KeyError'd `programs list`, and duplicate ids made
+    # `programs remove` refuse with "say which one by its id" for the id
+    # already given. Keep the first of each id; name defaults to the id.
+    out, seen = [], set()
+    for p in progs if isinstance(progs, list) else []:
+        if not isinstance(p, dict):
+            continue
+        pid, exe = p.get("id"), p.get("exe")
+        if not (isinstance(pid, str) and pid and isinstance(exe, str) and exe):
+            continue
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if not isinstance(p.get("name"), str) or not p["name"]:
+            p = {**p, "name": pid}
+        out.append(p)
+    return out
 
 
 def _programs_file(prefix):
