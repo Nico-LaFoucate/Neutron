@@ -57,6 +57,27 @@ class FontNames(unittest.TestCase):
                 mock.patch.object(N, "log", side_effect=self.logged.append):
             return func(*args)
 
+    def test_a_failed_reg_import_registers_nothing(self):
+        # register_prefix_fonts used to return the entry count whatever
+        # `reg import` did, so repair recorded success for unregistered fonts.
+        self.prefix_font(b"plain.ttf")
+        def run(cmd, **kw):
+            if cmd[0] == "fc-list":
+                return subprocess.CompletedProcess(cmd, 0, b"", None)
+            return subprocess.CompletedProcess(cmd, 7, b"", None)
+        with mock.patch.object(N.subprocess, "run", side_effect=run), \
+                mock.patch.object(N, "log", side_effect=self.logged.append):
+            self.assertIsNone(N.register_prefix_fonts("/x/wine", self.p.root))
+        self.assertIn("reg import exited 7", "\n".join(self.logged))
+        # The step repair/provision record must say so, not "0 fonts, ok".
+        self.assertEqual(N._font_register_step(None),
+                         {"step": "font_register", "ok": False, "count": 0})
+
+    def test_no_fonts_to_register_is_not_a_failure(self):
+        self.assertEqual(self.run_with(N.register_prefix_fonts, "/x/wine", self.p.root), 0)
+        self.assertEqual(N._font_register_step(0),
+                         {"step": "font_register", "ok": True, "count": 0})
+
     def reg_file(self):
         with open(os.path.join(self.p.root, "drive_c", "windows", "temp", "neutron-fonts.reg"), "rb") as f:
             return f.read()

@@ -172,7 +172,7 @@ class UiFontSubstitute(unittest.TestCase):
         prov = src[src.index("def cmd_prefix_provision("):]
         prov = prov[:prov.index("\ndef ", 1)]
         self.assertIn('steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, fonts)})', prov)
-        self.assertLess(prov.index('"step": "font_register"'), prov.index('"step": "ui_font_substitutes"'))
+        self.assertLess(prov.index("_font_register_step("), prov.index('"step": "ui_font_substitutes"'))
         self.assertIn('steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, expected)})', src)
         self.assertEqual(src.count("**ensure_ui_font_substitutes(wine, prefix,"), 2)
 
