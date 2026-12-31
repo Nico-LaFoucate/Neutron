@@ -54,6 +54,13 @@ class PrefixFiles(unittest.TestCase):
         self.assertTrue(any("chmod u+rw" in p for p in got), got)
         self.assertFalse(any("system.reg" in p for p in got), got)
 
+    def test_a_directory_where_a_registry_file_belongs_is_named(self):
+        # stat/access pass on a directory; Wine still cannot run the prefix,
+        # and doctor's font-replacements row read ok with the map unknown.
+        os.remove(os.path.join(self.prefix, "user.reg"))
+        os.makedirs(os.path.join(self.prefix, "user.reg"))
+        self.assertIn("user.reg is not a file", N._prefix_file_problems(self.prefix))
+
     def test_missing_stamp_points_at_provision(self):
         os.remove(os.path.join(self.prefix, ".update-timestamp"))
         got = N._prefix_file_problems(self.prefix)
