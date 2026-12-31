@@ -15071,10 +15071,13 @@ def display_info():
     # `scale`/`dpi`/`source` stay the DESKTOP's scale (Collider's "Auto" readout shows them);
     # `collider_scale` is Collider's manual setting, which every launch uses when set.
     setting = collider_manual_scale()
-    out = {"ok": bool(info), **(info or {}), "outputs": _wayland_outputs() or [],
+    # A manual Collider setting is a scale launches will use even when the
+    # desktop's own scale cannot be detected: that is not a failure, and
+    # telling the user to "set it in Collider" when they already have is wrong.
+    out = {"ok": bool(info or setting), **(info or {}), "outputs": _wayland_outputs() or [],
            "warning": windows_step_warning(info["dpi"]) if info else None,
            "collider_scale": setting}
-    if not info:
+    if not info and not setting:
         out["reason"] = ("could not detect the display scale; pass --scale to `neutron launch` "
                          "or set it in Collider")
     return out
@@ -15082,10 +15085,10 @@ def display_info():
 
 def display_text(out):
     lines = []
-    if out["ok"]:
+    if out.get("scale"):
         lines.append("scale %s%%  (%d dpi)  on %s  via %s" % (round(out["scale"] * 100, 2),
                      out["dpi"], out.get("output") or "?", out["source"]))
-    else:
+    elif not out.get("collider_scale"):
         lines.append(out["reason"])
     setting = out.get("collider_scale")
     if setting:
