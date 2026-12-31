@@ -15866,6 +15866,12 @@ def cmd_plugins_install(args):
                         r["note"] = VST_SCAN_NOTE
                 except OSError as e:
                     r.update(ok=False, reason=str(e))
+        if args.app and kind != "script" and r.get("ok"):
+            # --app only scopes scripts; say so instead of silently
+            # installing into the shared/app folder as if it applied.
+            note = ("--app %s has no effect for a %s: it was installed where "
+                    "that type goes" % (args.app, label or kind))
+            r["note"] = ((r["note"] + " ") if r.get("note") else "") + note
         results.append(r)
 
     ok = all(r.get("ok") for r in results)
