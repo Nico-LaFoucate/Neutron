@@ -10795,6 +10795,14 @@ def cmd_runtime_install(args):
     import hashlib, tarfile, tempfile
     import urllib.error
 
+    # An empty value is a caller bug (an unset shell variable), not "use the
+    # default": silently installing the default looks like success for a
+    # version nobody asked for.
+    for flag, value in (("--version", args.version), ("--manifest", args.manifest),
+                        ("--repo", args.repo)):
+        if value == "":
+            die({"ok": False, "reason": f"{flag} is empty; pass a value or leave it out"},
+                EX_FAIL, args.json)
     version = args.version or NEUTRON_WINE_VERSION
     repo = args.repo or NEUTRON_WINE_REPO
     manifest = None
@@ -10808,7 +10816,7 @@ def cmd_runtime_install(args):
     # Resolve the manifest FIRST when it is the authority, and keep what we parsed so the
     # main path below does not fetch it twice. A failure here is left to the main path,
     # which reports it properly.
-    if args.manifest and not args.version:
+    if args.manifest:
         try:
             with tempfile.TemporaryDirectory(prefix=".mf-") as mdir:
                 mp = os.path.join(mdir, "manifest.json")
@@ -10816,6 +10824,15 @@ def cmd_runtime_install(args):
                 with open(mp) as f:
                     manifest = json.load(f)
             mver = manifest.get("version")
+            if mver and args.version and str(mver) != args.version:
+                # Both given and they disagree: installing the manifest's
+                # contents under --version's name would mislabel the runtime
+                # (folder, origin record, menu pins all trust the name).
+                die({"ok": False,
+                     "reason": f"--version {args.version} does not match the manifest's "
+                               f"version {mver}; pass only one of them, or make them agree",
+                     "manifest": args.manifest},
+                    EX_FAIL, args.json)
             if mver and str(mver) != version:
                 if not args.json and version:
                     log(f"manifest names version {mver} (CLI default {version}) - installing {mver}")
