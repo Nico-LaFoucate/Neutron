@@ -21344,7 +21344,10 @@ def cmd_uninstall(args):
                      if _is_neutron_entry(e))
     mime = [m for m in (os.path.join(DATA_HOME, "mime", "packages", n)
                         for n in ("neutron-adobe.xml", "neutron-file-icons.xml")) if os.path.exists(m)]
-    _icon_names = {_entry_icon(e) for e in entries}
+    # Older versions wrote neutron-<app>.png / neutron-collider.png icons no
+    # menu entry may name anymore; those are Neutron's own too.
+    _icon_names = ({_entry_icon(e) for e in entries} | {"neutron-collider"}
+                   | {"neutron-" + app for app in APP_PROFILES})
     icons = sorted(i for i in glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "apps", "neutron-*.png"))
                    if os.path.splitext(os.path.basename(i))[0] in _icon_names)
     if any(os.path.basename(m) == "neutron-file-icons.xml" for m in mime):
