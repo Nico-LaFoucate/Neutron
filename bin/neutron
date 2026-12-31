@@ -10805,6 +10805,11 @@ def _sync_tree(path):
         log(f"sync: {e}")
 
 
+def _plain_file_name(value):
+    """True for a name that stays in the folder it is joined to: no folder separator, not . or .."""
+    return isinstance(value, str) and value not in ("", ".", "..") and not re.search(r"[/\\\0]", value)
+
+
 def cmd_runtime_install(args):
     """Download + verify + unpack a neutron-wine release so `launch` runs the
     patched, Neutron-owned wine. Resolves the release manifest (download URL +
@@ -10861,6 +10866,8 @@ def cmd_runtime_install(args):
             EX_FAIL, getattr(args, "json", False))
 
     name = f"neutron-wine-{version}"
+    if not _plain_file_name(name):
+        die({"ok": False, "reason": "%r is not a runtime version" % str(version)}, EX_FAIL, args.json)
     dest_root = NEUTRON_RUNTIMES_DIR
     install_dir = os.path.join(dest_root, name)
 
@@ -10923,6 +10930,12 @@ def cmd_runtime_install(args):
         art_url = manifest.get("url") or (
             f"https://github.com/{repo}/releases/download/v{version}/{artifact}")
         unpack_root = manifest.get("unpack_root") or name
+        # Both become paths in our download folder, before the checksum says anything about the manifest's download: a name
+        # like ../x or /home/me/x would write outside it.
+        for key, value in (("artifact", artifact), ("unpack_root", unpack_root)):
+            if not _plain_file_name(value):
+                die({"ok": False, "reason": f"the manifest's {key} is not a plain file name: {value!r}",
+                     "manifest": manifest_src}, EX_FAIL, args.json)
         if not sha_want:
             die({"ok": False, "reason": "manifest has no sha256"}, EX_FAIL, args.json)
 
@@ -19357,6 +19370,9 @@ _SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
     # placeholder is in the way.
     (r"""(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:(?:\\*/){2}[^\s"'<>?#]*[?#])[^\s"'<>]+""", r"\1<query removed>"),
     (r"""([?&#](?:code|state)=)[^\s"'<>&]+""", r"\1<redacted>"),
+    # The user name and password in a link (https://user:password@host/), or a token alone (https://token@github.com/).
+    (r"""(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:(?:\\*/){2})[^\s"'<>/?#\\]+@""", r"\1<redacted>@"),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----END )[\s\S])*(?:-----END [A-Z ]*PRIVATE KEY-----)?", "<private key>"),
     (r"\beyJ[\w-]{8,}(?:\.[\w-]*)*", "<token>"),                      # a JWT, also one that was cut short
     (r"""\bBearer\s+[^\s"'\\<>,;]+""", "Bearer <token>"),
     # Headers whose whole value is the secret: to the end of the line.
@@ -19364,7 +19380,7 @@ _SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
     (r"(cookies?2?%s)[^\n]+" % _SECRET_SEP, r"\1<redacted>"),
     # Any ...token but .NET's PublicKeyToken, which names an assembly. A quoted value goes up to its closing quote.
     (r"""(?P<k>(?:(?<![\w-])(?!public_?key_?token)[\w-]*token|client[_-]?secret|password|passwd|api[_-]?key"""
-     r"""|session[_-]?id)%s)"""
+     r"""|session[_-]?id|(?<![a-z0-9])(?:secret|secret[_-]?key|private[_-]?key))%s)"""
      r"""(?:(?P<e>\\*)(?P<q>["'])(?:(?!(?P=e)(?P=q))(?:\\[^\n]|[^\\\n]))+|(?:\\(?!["'])|[^\s"',&;\\])+)""" % _SECRET_SEP,
      r"\g<k>\g<e>\g<q><redacted>"),
     # A sign-in code is long and mixes letters and digits; an exit or error code (0xc0000005, ERR_HTTP2_PROTOCOL_ERROR)
@@ -19372,7 +19388,14 @@ _SECRET_RULES = [(re.compile(rx, re.I), to) for rx, to in (
     (r"""((?<![a-z0-9])(?:auth(?:orization)?[_-]?)?code%s\\*["']?)(?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![\w.~+/=%%-]))"""
      r"""(?=[^\s"']*[a-z])(?=[^\s"']*[0-9])[\w.~+/=%%-]{20,}"""
      % _SECRET_SEP, r"\1<redacted>"),
+    # Keys that also stand before ordinary words ("Session: wayland", "auth: Negotiate"): only a value that is no word.
+    (r"""((?<![a-z0-9])(?:session|sid|auth)%s\\*["']?)(?!0x[0-9a-f]+(?!\w))(?!(?-i:[A-Z]?[a-z]+)(?![\w.~+/=%%-]))[\w.~+/=%%-]{6,}"""
+     % _SECRET_SEP, r"\1<redacted>"),
+    (r"""((?<![a-z0-9])otp%s\\*["']?)[\w-]{4,}""" % _SECRET_SEP, r"\1<redacted>"),
 )]
+# User names that are everyday words in a log: they name nobody, and replacing them everywhere would make it unreadable.
+_COMMON_USER_NAMES = {"user", "root", "admin", "wine", "adobe", "neutron", "linux", "windows", "local", "home", "system",
+                      "default", "test", "guest", "public", "desktop"}
 
 
 def redact(text, ident=None):
@@ -19382,11 +19405,15 @@ def redact(text, ident=None):
     for rx, to in _SECRET_RULES:
         text = rx.sub(to, text)
     for h in homes:
-        text = text.replace(h, "~")
+        # /home/me2 and /home/me.old are other folders: not "~2", and not the user name either.
+        text = re.sub(re.escape(h) + r"(?![\w-]|\.\w)", "~", text)
+        text = text.replace(h, os.path.join(os.path.dirname(h), "<user>"))
     if user:
         # Wherever the name is a path component: C:\users\<user>, Z:\home\<user>, /run/user/...
         text = re.sub(r"(?<=[\\/])%s(?=[\\/\s\"'.:,;)\]]|$)" % re.escape(user), "<user>", text,
                       flags=re.I | re.M)
+        if len(user) >= 3 and user.lower() not in _COMMON_USER_NAMES:      # on its own: "logged in as me"
+            text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(user), "<user>", text, flags=re.I)
     for n in names:
         text = re.sub(r"\b%s\b" % re.escape(n), "<name>", text, flags=re.I)
     if len(host) >= 3:

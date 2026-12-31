@@ -62,8 +62,31 @@ class Redact(tr.FakeHome):
             self.assertNotIn("eyJzdWIi", out, raw)
             self.assertEqual(self.cli.redact(out, IDENT), out, "a second pass changes nothing")
 
+    def test_links_with_a_password_and_more_keys(self):
+        for raw in ("https://user:SECRET@host/path", "proxy http://SECRET@github.com/x", r'"https:\/\/user:SECRET@host\/x"',
+                    "https://user:SECRET@host:8080/a?b=1", "secret=SECRET", '"secret_key": "SECRET"', "private_key=SECRET",
+                    "session=SECRET123", "sid: SECRET_abc", "auth=SECRET.abc", "otp=SECRET", "OTP: SECRET",
+                    "-----BEGIN RSA PRIVATE KEY-----\nSECRET\nSECRET\n-----END RSA PRIVATE KEY-----",
+                    "-----BEGIN PRIVATE KEY-----\nSECRET"):
+            out = self.cli.redact(raw, IDENT)
+            self.assertNotIn("SECRET", out, raw)
+            self.assertEqual(self.cli.redact(out, IDENT), out, "a second pass changes nothing")
+        self.assertEqual(self.cli.redact("otp=123456", IDENT), "otp=<redacted>")
+
+    def test_user_name_on_its_own_and_other_folders(self):
+        for raw, want in (("logged in as jdoe", "logged in as <user>"), ("uid=1000(jdoe)", "uid=1000(<user>)"),
+                          ("/home/jdoe/file", "~/file"), ("/home/jdoe", "~"), ("HOME=/home/jdoe.", "HOME=~."),
+                          ("/home/jdoe2/file", "/home/<user>2/file"), ("/home/jdoe-old/x", "/home/<user>-old/x"),
+                          ("jdoefoo stays", "jdoefoo stays")):
+            self.assertEqual(self.cli.redact(raw, IDENT), want)
+        line = "wine: the wine prefix of C:\\\\users\\\\wine\\\\x"
+        self.assertEqual(self.cli.redact(line, (["/home/wine"], "wine", [], "pc")),
+                         "wine: the wine prefix of C:\\\\users\\\\<user>\\\\x")
+
     def test_what_a_bug_report_needs_stays(self):
-        for line in ("process exited with exit code: 1", "error code=0xc0000005 status code = 404",
+        for line in ("Session: wayland (KDE)", "XDG_SESSION_TYPE=wayland", "session: 1", "neutron-session: 0x000a01b2 restored", "auth: Negotiate", "sid = 7",
+                     "author: someone.else1", "secretary=busy", "session=interactive",
+                     "process exited with exit code: 1", "error code=0xc0000005 status code = 404",
                      '"code":"ERR_CONNECTION_REFUSED"', '"code": "ENOENT", "path": "x"', "Exception code: c0000005",
                      '"code":"ERR_HTTP2_PROTOCOL_ERROR"', "code=STATUS_STACK_BUFFER_OVERRUN_0XC0000409",
                      "mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089",
