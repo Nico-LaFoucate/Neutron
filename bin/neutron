@@ -1162,10 +1162,14 @@ def _project_arg(project):
     """The file to open, as the app should get it: a Windows path unchanged (Collider passes one); a Linux path (a .desktop
     %f, or typed in a terminal) as Z:\\... -- absolute first, because the app starts in its own folder, not in the one
     `neutron` was started from."""
-    if not project or re.match(r"^[A-Za-z]:[\\/]", project):
+    if not project or re.match(r"^[A-Za-z]:", project) or _url_scheme(project):
+        # A Windows path (drive-relative C:foo included: it resolves against
+        # the app's own drive folder, as on Windows) or a program's link.
         return project
-    if not project.startswith("/") and os.path.exists(project):
-        project = os.path.abspath(project)
+    # ~ and a relative path are the caller's, made absolute whether or not
+    # the file exists yet: the app starts in its own folder, so a relative
+    # path passed through would open nothing, or the wrong file.
+    project = os.path.abspath(os.path.expanduser(project))
     if project.startswith("/"):
         # Wine maps Z:\ to the filesystem root, so an absolute Linux path becomes Z:\... -- Adobe apps need a
         # Windows-style path.
@@ -11640,6 +11644,16 @@ def cmd_launch(args):
     whole suite launches through this ONE path (Premiere stays byte-identical).
     A program (`neutron programs launch`) arrives with its profile in args.program_profile: its exe, an absolute path
     that no year is resolved in, its shortcut's arguments and its working folder."""
+    # Contradictory launch arguments are refused, not silently resolved:
+    # --project used to drop the positional file, --no-log beat --log
+    # although its help says "ALWAYS write a session log".
+    if getattr(args, "project", None) and getattr(args, "project_file", None):
+        die({"launched": False,
+             "reason": "give the file to open once: --project or the positional file, not both"},
+            EX_FAIL, args.json)
+    if getattr(args, "log", False) and getattr(args, "no_log", False):
+        die({"launched": False, "reason": "--log and --no-log contradict each other"},
+            EX_FAIL, args.json)
     prefix = resolve_prefix(args.prefix)
     if not prefix and args.prefix is not None:
         die({"launched": False, "app": args.app, "tried": [args.prefix], **bad_prefix_reason(args.prefix)},
@@ -13352,6 +13366,16 @@ def cmd_apps(args):
     """List the Adobe apps Neutron can launch + their install status in a prefix.
     Powers Collider's app catalog (one tinted widget per installed app). Never
     launches anything — pure detection (scan the prefix for each profile's exe)."""
+    # Contradictory launch arguments are refused, not silently resolved:
+    # --project used to drop the positional file, --no-log beat --log
+    # although its help says "ALWAYS write a session log".
+    if getattr(args, "project", None) and getattr(args, "project_file", None):
+        die({"launched": False,
+             "reason": "give the file to open once: --project or the positional file, not both"},
+            EX_FAIL, args.json)
+    if getattr(args, "log", False) and getattr(args, "no_log", False):
+        die({"launched": False, "reason": "--log and --no-log contradict each other"},
+            EX_FAIL, args.json)
     prefix = resolve_prefix(args.prefix)
     if not prefix and args.prefix is not None:
         # A prefix that was named and is not one is refused like everywhere else. It used to list every app as not
