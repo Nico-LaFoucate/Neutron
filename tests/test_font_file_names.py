@@ -67,8 +67,16 @@ class FontNames(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 7, b"", None)
         with mock.patch.object(N.subprocess, "run", side_effect=run), \
                 mock.patch.object(N, "log", side_effect=self.logged.append):
-            self.assertEqual(N.register_prefix_fonts("/x/wine", self.p.root), 0)
+            self.assertIsNone(N.register_prefix_fonts("/x/wine", self.p.root))
         self.assertIn("reg import exited 7", "\n".join(self.logged))
+        # The step repair/provision record must say so, not "0 fonts, ok".
+        self.assertEqual(N._font_register_step(None),
+                         {"step": "font_register", "ok": False, "count": 0})
+
+    def test_no_fonts_to_register_is_not_a_failure(self):
+        self.assertEqual(self.run_with(N.register_prefix_fonts, "/x/wine", self.p.root), 0)
+        self.assertEqual(N._font_register_step(0),
+                         {"step": "font_register", "ok": True, "count": 0})
 
     def reg_file(self):
         with open(os.path.join(self.p.root, "drive_c", "windows", "temp", "neutron-fonts.reg"), "rb") as f:

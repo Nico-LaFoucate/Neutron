@@ -4479,7 +4479,10 @@ def _wine_fonts_dir(wine):
 def register_prefix_fonts(wine, prefix):
     """Populate HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts with
     (1) the fonts staged under drive_c/windows/Fonts and (2) the host machine's
-    fonts (fontconfig). Returns the number of entries written.
+    fonts (fontconfig). Returns the number of entries written -- 0 when there
+    was nothing to register, which is not a failure -- or None when writing or
+    importing the registry file failed, so callers recording a step can tell
+    "no fonts" from "fonts were not registered".
 
     Two failures this prevents, both because Wine does NOT auto-register fonts a
     prefix merely *has*:
@@ -4569,7 +4572,7 @@ def register_prefix_fonts(wine, prefix):
             f.write(b"\xff\xfe" + body.encode("utf-16-le"))
     except OSError as e:
         log(f"font registry file write failed (non-fatal): {e}")
-        return 0
+        return None
     try:
         env = dict(os.environ)
         env["WINEPREFIX"] = prefix
@@ -4582,11 +4585,17 @@ def register_prefix_fonts(wine, prefix):
             # import did, so repair/provision recorded success for fonts
             # that were never registered.
             log(f"font registry import failed (non-fatal): reg import exited {r.returncode}")
-            return 0
+            return None
     except Exception as e:
         log(f"font registry import failed (non-fatal): {e}")
-        return 0
+        return None
     return len(entries)
+
+
+def _font_register_step(count):
+    """The font_register step for a register_prefix_fonts() result: None (the
+    import failed) is not ok; 0 (no fonts to register) is."""
+    return {"step": "font_register", "ok": count is not None, "count": count or 0}
 
 
 
@@ -5788,8 +5797,7 @@ def repair_prefix_fonts(wine, prefix):
     steps.append({"step": "adobe_clean", **seed_adobe_clean(prefix)})
 
     # Always: idempotent, and it is the only way a hand-copied font becomes visible.
-    n = register_prefix_fonts(wine, prefix)
-    steps.append({"step": "font_register", "ok": n > 0, "count": n})
+    steps.append(_font_register_step(register_prefix_fonts(wine, prefix)))
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, expected)})
     # ... and Japanese, Chinese and Korean text in those fonts for Microsoft's GDI+ (see ensure_gdiplus_cjk_links).
     steps.append({"step": "gdiplus_cjk_links", **ensure_gdiplus_cjk_links(wine, prefix, steps[-1].get("written"))})
@@ -9342,8 +9350,7 @@ def cmd_prefix_provision(args):
     # Wine never registers them, so the replacement targets (Adobe Clean) stay
     # invisible to dwrite and the suite deadlocks on first text layout. Register
     # them explicitly in the HKLM Fonts key.
-    nfonts = register_prefix_fonts(wine, prefix)
-    steps.append({"step": "font_register", "count": nfonts, "ok": True})
+    steps.append(_font_register_step(register_prefix_fonts(wine, prefix)))
     # Segoe UI as a Windows font substitute too, so Microsoft's GDI+ finds it (see UI_FONT_SUBSTITUTES).
     steps.append({"step": "ui_font_substitutes", **ensure_ui_font_substitutes(wine, prefix, fonts)})
     # ... and Japanese, Chinese and Korean text in those fonts for Microsoft's GDI+ (see ensure_gdiplus_cjk_links).
