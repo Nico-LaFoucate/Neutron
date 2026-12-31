@@ -11756,6 +11756,21 @@ def cmd_launch(args):
     whole suite launches through this ONE path (Premiere stays byte-identical).
     A program (`neutron programs launch`) arrives with its profile in args.program_profile: its exe, an absolute path
     that no year is resolved in, its shortcut's arguments and its working folder."""
+    # Gates first: an unknown or contradictory --with/--without is a typo in
+    # the command, and reporting it after prefix/exe/Wine checks (or silently
+    # resolving --with X --without X to ON, because all --without entries are
+    # applied before all --with) wastes the bisect it was meant for.
+    _both = set(getattr(args, "with_", None) or []) & set(getattr(args, "without", None) or [])
+    if _both:
+        die({"launched": False,
+             "reason": "gate(s) given to both --with and --without: %s" % ", ".join(sorted(_both))},
+            EX_FAIL, args.json)
+    for _name in (getattr(args, "without", None) or []) + (getattr(args, "with_", None) or []):
+        try:
+            gate_env(_name, True)
+        except ValueError as e:
+            die({"launched": False, "reason": str(e),
+                 "known_gates": sorted(NEUTRON_GATES)}, EX_FAIL, args.json)
     prefix = resolve_prefix(args.prefix)
     if not prefix and args.prefix is not None:
         die({"launched": False, "app": args.app, "tried": [args.prefix], **bad_prefix_reason(args.prefix)},
