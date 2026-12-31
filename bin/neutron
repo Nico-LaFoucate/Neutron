@@ -9791,6 +9791,15 @@ def cmd_prefix_create(args):
     if os.path.isdir(path) and not os.path.isdir(os.path.join(path, "drive_c")) and os.listdir(path):
         die({"ok": False, "prefix": path,
              "reason": "%s is not empty. Choose a new or empty folder for the prefix." % path}, EX_FAIL, args.json)
+    # An ancestor that is a file can never hold the prefix; --dry-run used
+    # to say ok:true for such a path and the real run failed at makedirs.
+    _ancestor = os.path.dirname(path)
+    while _ancestor and not os.path.lexists(_ancestor):
+        _ancestor = os.path.dirname(_ancestor)
+    if _ancestor and not os.path.isdir(_ancestor):
+        die({"ok": False, "prefix": path,
+             "reason": "%s is a file, so %s cannot be made under it" % (_ancestor, path)},
+            EX_FAIL, args.json)
     if getattr(args, "dry_run", False):
         emit({"ok": True, "prefix": path, "dry_run": True}, args.json)
         return EX_OK
