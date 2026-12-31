@@ -2215,6 +2215,31 @@ def _exec_prefixes(entry_path):
     return out
 
 
+def _is_neutron_entry(entry_path):
+    """True when a .desktop file's Exec runs Neutron (its menu entries do:
+    `env ... neutron launch <app> --prefix ...`). A user's own launcher that
+    merely starts with neutron- is not Neutron's to delete on uninstall."""
+    try:
+        with open(entry_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Exec="):
+                    toks = desktop_exec_args(line[len("Exec="):])
+                    return any(os.path.basename(t) == "neutron" for t in toks)
+    except OSError:
+        pass
+    return False
+
+
+def _entry_icon(entry_path):
+    """The Icon= name a .desktop file names, or None."""
+    try:
+        with open(entry_path, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^Icon=(.*)$", f.read(), re.M)
+            return m.group(1).strip() if m else None
+    except OSError:
+        return None
+
+
 def _named_prefixes():
     """Every prefix the record or a Neutron menu entry names, there or not."""
     out = []
@@ -21313,11 +21338,18 @@ def cmd_uninstall(args):
              if os.path.islink(os.path.join(LOCAL_BIN, n))
              and os.path.realpath(os.path.join(LOCAL_BIN, n)).startswith(
                  os.path.realpath(NEUTRON_DATA_DIR) + os.sep)]
-    entries = sorted(glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop")))
-    icons = sorted(glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "apps", "neutron-*.png"))
-                   + glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "mimetypes", "neutron-file-*.png")))
+    # Only Neutron's own entries/icons: a user's launcher or icon that
+    # merely starts with neutron- is theirs, not uninstall's to delete.
+    entries = sorted(e for e in glob.glob(os.path.join(APPS_DIR, "neutron-*.desktop"))
+                     if _is_neutron_entry(e))
     mime = [m for m in (os.path.join(DATA_HOME, "mime", "packages", n)
                         for n in ("neutron-adobe.xml", "neutron-file-icons.xml")) if os.path.exists(m)]
+    _icon_names = {_entry_icon(e) for e in entries}
+    icons = sorted(i for i in glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "apps", "neutron-*.png"))
+                   if os.path.splitext(os.path.basename(i))[0] in _icon_names)
+    if any(os.path.basename(m) == "neutron-file-icons.xml" for m in mime):
+        icons += sorted(glob.glob(os.path.join(DATA_HOME, "icons", "hicolor", "*", "mimetypes",
+                                               "neutron-file-*.png")))
     plan = {"remove": remove + links + entries + icons + mime,
             "kept_because_a_prefix_is_inside": keep,
             "kept_for_your_prefixes": kept_for(not del_prefixes), "prefixes_not_there": away}

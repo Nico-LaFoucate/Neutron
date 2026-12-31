@@ -152,6 +152,25 @@ class Uninstall(Base):
         self.assertFalse(os.path.exists(entry))
         self.assertEqual(self.cli._recorded_prefixes(), [gone])
 
+    def test_the_users_own_neutron_named_entry_and_icon_stay(self):
+        # Uninstall globbed neutron-*.desktop / neutron-*.png with no
+        # ownership check, so a user's own launcher/icon was deleted too.
+        os.makedirs(self.cli.APPS_DIR)
+        own = os.path.join(self.cli.APPS_DIR, "neutron-my-own-app.desktop")
+        with open(own, "w") as f:
+            f.write("[Desktop Entry]\nExec=/bin/true\nIcon=neutron-my-own\n")
+        icon_dir = os.path.join(self.cli.DATA_HOME, "icons", "hicolor", "48x48", "apps")
+        os.makedirs(icon_dir)
+        icon = os.path.join(icon_dir, "neutron-my-own.png")
+        open(icon, "w").close()
+        rc, text = self.call("--json", "uninstall")
+        self.assertNotIn(own, text)
+        self.assertNotIn(icon, text)
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertTrue(os.path.exists(own))
+        self.assertTrue(os.path.exists(icon))
+
     def test_no_prefix_no_leftovers(self):
         self.shared_webview2()
         rc, text = self.call("--json", "uninstall", "--yes")
