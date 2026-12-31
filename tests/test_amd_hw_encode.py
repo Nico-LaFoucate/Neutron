@@ -321,13 +321,14 @@ class DoctorOutput(Base):
     def test_a_crash_in_the_check_does_not_take_doctor_down(self):
         self.r.amd_desktop()
         self.staged().touch(PREMIERE)
-        saved = N.os_release
+        saved = N.os_release, N.lib32_install_command
         N.os_release = lambda *a, **k: 1 / 0
+        N.lib32_install_command = lambda *a, **k: ""    # reads the distribution too, on a computer without 32-bit libraries
         try:
             self.report(NO_CODECS)
             c = self.doctor()["amd-hw-encode"]
         finally:
-            N.os_release = saved
+            N.os_release, N.lib32_install_command = saved
         self.assertTrue(c["ok"])
         self.assertTrue(c["warning"])
         self.assertIn("could not check AMD hardware encoding", c["detail"])

@@ -55,6 +55,8 @@ fi
 # The work: hands its last part to a later stage that outlives it by 2 s (an installer's second stage).
 setsid bash -c 'exec -a "C:\\windows\\temp\\stage2.exe" sleep 2' </dev/null >/dev/null 2>&1 &
 echo $! > "$WINEPREFIX/stage.pid"
+# until it carries its Windows name: before that it is a bash, and no process of the prefix
+for _ in {1..200}; do grep -qa stage2 "/proc/$!/cmdline" && break; sleep 0.01; done
 exit 0
 '''
 

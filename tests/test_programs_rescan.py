@@ -61,9 +61,10 @@ class ProgramsRescan(unittest.TestCase):
         out = io.StringIO()
         # NEUTRON_POST_UPDATE=0: these fake prefixes have none of Microsoft's files (tests/test_post_update.py).
         with mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0", **(env or {})}), \
-             mock.patch.object(self.cli, "_setup_checks", return_value=([], [])), \
-             mock.patch.object(self.cli, "prereq_plan", return_value={}), \
-             mock.patch.object(self.cli, "_plan_with_ntsync", return_value={}), \
+             mock.patch.multiple(self.cli, _setup_checks=mock.Mock(return_value=([], [])),   # one block: Python before 3.15 allows 20
+                                 prereq_plan=mock.Mock(return_value={}),
+                                 _plan_with_ntsync=mock.Mock(return_value={}),
+                                 _kwin_home_rule_remove=mock.Mock(return_value=False)), \
              mock.patch.object(self.cli, "_installed", return_value={"neutron_wine": "11.10-231"}), \
              mock.patch.object(self.cli, "_save_installed"), \
              mock.patch.object(self.cli, "_gh_latest", return_value={"version": self.cli.CLI_VERSION}), \
@@ -71,7 +72,6 @@ class ProgramsRescan(unittest.TestCase):
              mock.patch.object(self.cli, "_link_on_path", return_value=None), \
              mock.patch.object(self.cli, "_install_runtime", return_value=("11.10-231", "present")), \
              mock.patch.object(self.cli, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
-             mock.patch.object(self.cli, "_kwin_home_rule_remove", return_value=False), \
              mock.patch.object(self.cli, "_reprovision_prefixes", return_value={"step": "prefixes", "ok": True}), \
              mock.patch.object(self.cli, "_prefixes_behind", return_value=[]), \
              mock.patch.object(self.cli, "neutron_prefixes", return_value=[self.prefix]), \

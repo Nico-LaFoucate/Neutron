@@ -195,7 +195,7 @@ class Years(unittest.TestCase):
             self._app(p, 2025)
             self._app(p, 2026)
             argv0 = "C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\Photoshop.exe"
-            child = subprocess.Popen(["sh", "-c", "exec -a '%s' sleep 30" % argv0], env=dict(os.environ, WINEPREFIX=p))
+            child = subprocess.Popen(["bash", "-c", "exec -a '%s' sleep 30" % argv0], env=dict(os.environ, WINEPREFIX=p))
             try:
                 time.sleep(0.3)
                 self.assertIn("photoshop", N._running_app_ids(p))

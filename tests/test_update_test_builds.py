@@ -537,9 +537,10 @@ def _run_update(args, cli_latest, prefixes_step=None, fetched=None, repo=None):
     with tempfile.TemporaryDirectory() as t, \
             mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0"}), \
             mock.patch.object(N, "NEUTRON_REPO", repo or t), \
-            mock.patch.object(N, "_setup_checks", return_value=([], [])), \
-            mock.patch.object(N, "prereq_plan", return_value={}), \
-            mock.patch.object(N, "_plan_with_ntsync", return_value={}), \
+            mock.patch.multiple(N, _setup_checks=mock.Mock(return_value=([], [])),   # one block: Python before 3.15 allows 20
+                                prereq_plan=mock.Mock(return_value={}),
+                                _plan_with_ntsync=mock.Mock(return_value={}),
+                                _kwin_home_rule_remove=mock.Mock(return_value=False)), \
             mock.patch.object(N, "_installed", return_value={"neutron_wine": "11.10-246", "cli": N.CLI_VERSION}), \
             mock.patch.object(N, "_save_installed"), \
             mock.patch.object(N, "_gh_latest", return_value={"version": cli_latest, "assets": {}}), \
@@ -548,7 +549,6 @@ def _run_update(args, cli_latest, prefixes_step=None, fetched=None, repo=None):
             mock.patch.object(N, "_link_on_path", return_value="linked"), \
             mock.patch.object(N, "_install_runtime", return_value=("11.10-246", "already-installed")), \
             mock.patch.object(N, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
-            mock.patch.object(N, "_kwin_home_rule_remove", return_value=False), \
             mock.patch.object(N, "_record_start_menu_programs_everywhere", return_value={}), \
             mock.patch.object(N, "_reprovision_prefixes", return_value=step), \
             mock.patch.object(N, "_restore_kept_prefixes", return_value=None), \
@@ -577,9 +577,10 @@ class RequestedRuntimeNotInstalled(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(out), \
                 mock.patch.dict(os.environ, {"NEUTRON_POST_UPDATE": "0"}), \
                 mock.patch.object(N, "NEUTRON_REPO", t), mock.patch.object(N, "NEUTRON_DATA_DIR", t), \
-                mock.patch.object(N, "_setup_checks", return_value=([], [])), \
-                mock.patch.object(N, "prereq_plan", return_value={}), \
-                mock.patch.object(N, "_plan_with_ntsync", return_value={}), \
+                mock.patch.multiple(N, _setup_checks=mock.Mock(return_value=([], [])),   # one block: Python before 3.15 allows 20
+                                    prereq_plan=mock.Mock(return_value={}),
+                                    _plan_with_ntsync=mock.Mock(return_value={}),
+                                    _kwin_home_rule_remove=mock.Mock(return_value=False)), \
                 mock.patch.object(N, "_installed", return_value={"neutron_wine": "11.10-256", "installed_at": "x"}), \
                 mock.patch.object(N, "_installed_runtime_versions", return_value=["11.10-256"]), \
                 mock.patch.object(N, "_save_installed", side_effect=saved.update), \
@@ -588,7 +589,6 @@ class RequestedRuntimeNotInstalled(unittest.TestCase):
                 mock.patch.object(N, "_link_on_path", return_value="linked"), \
                 mock.patch.object(N, "_install_runtime", side_effect=result), \
                 mock.patch.object(N, "ms_fetch", return_value={"ok": True, "fetched": [], "present": []}), \
-                mock.patch.object(N, "_kwin_home_rule_remove", return_value=False), \
                 mock.patch.object(N, "_record_start_menu_programs_everywhere", return_value={}), \
                 mock.patch.object(N, "_reprovision_prefixes", side_effect=reprovision), \
                 mock.patch.object(N, "_prefixes_behind", return_value=[{"prefix": "/p"}]):
