@@ -19564,9 +19564,14 @@ def _newest_log(app=None, prefix=None):
             continue
         if slug:
             # The whole stem, not a substring: "-adobe-" is inside
-            # "photoshop-my-adobe-...", which is another prefix's log.
-            stem = (re.escape(app) + "-" if app else r"[^-]+-") + re.escape(slug)
-            if not re.match(r"^%s-\d{8}-\d{6}\.log$" % stem, name):
+            # "photoshop-my-adobe-...", which is another prefix's log. Without
+            # an app, the stem is an APP_PROFILES name exactly, or a program's
+            # `program-<id>` -- ids carry dashes of their own
+            # ("program-native-access-nativeaccess-..."), so they need the
+            # wider rule, anchored on this prefix's slug and the timestamp.
+            stem = (re.escape(app) if app else
+                    r"(?:%s|program-.+)" % "|".join(re.escape(a) for a in APP_PROFILES))
+            if not re.match(r"^%s-%s-\d{8}-\d{6}\.log$" % (stem, re.escape(slug)), name):
                 continue
         elif app and not name.startswith(app + "-"):
             continue
