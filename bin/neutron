@@ -21878,6 +21878,19 @@ def cmd_uninstall(args):
 
 # --- argument plumbing -----------------------------------------------------
 
+def _grace_arg(value):
+    """argparse type for teardown --grace: seconds, 0..600. Negative meant
+    no wait at all and a huge value waited that long with an app open."""
+    try:
+        v = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid grace period: {value!r}")
+    if not 0 <= v <= 600:
+        raise argparse.ArgumentTypeError(
+            f"grace period {value} is out of range (0 to 600 seconds)")
+    return v
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="neutron",
@@ -22021,7 +22034,7 @@ def build_parser():
                          "running. This is the routine case -- all apps share one prefix, so the "
                          "default full teardown would take them all down. When the last app exits, "
                          "the shared daemons + wineserver are swept automatically.")
-    pt.add_argument("--grace", type=int, default=25,
+    pt.add_argument("--grace", type=_grace_arg, default=25,
                     help="seconds to wait for apps to close after asking them to (default 25)")
     pt.add_argument("--force", action="store_true",
                     help="end the apps without asking them to close; unsaved work and preferences are LOST. Also ends a "

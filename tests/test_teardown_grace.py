@@ -98,5 +98,15 @@ class AppTeardownGrace(unittest.TestCase):
             self.assertGreaterEqual(took, GRACE)
 
 
+class GraceRange(unittest.TestCase):
+    def test_out_of_range_grace_is_refused(self):
+        # Negative meant no wait at all; a huge value waited that long.
+        for bad in ("-1", "601", "99999", "soon"):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
+                N._grace_arg(bad)
+        for good in ("0", "25", "600"):
+            self.assertEqual(N._grace_arg(good), int(good))
+
+
 if __name__ == "__main__":
     unittest.main()
