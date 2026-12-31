@@ -83,6 +83,15 @@ class ScaleSetting(unittest.TestCase):
             self.assertIsNone(N.collider_manual_scale(), bad)
             self.assertEqual(N.resolve_launch_scale(None), (1.25, "gnome"), bad)
 
+    def test_scale_flag_range_is_validated(self):
+        # --scale 0 used to fall through to detection, a negative scale was
+        # silently ignored, and --scale 100 wrote LogPixels=9600.
+        for bad in ("0", "-1", "100", "nan", "inf", "big"):
+            with self.assertRaises(N.argparse.ArgumentTypeError, msg=bad):
+                N._scale_arg(bad)
+        for good in ("0.5", "1", "1.25", "8"):
+            self.assertEqual(N._scale_arg(good), float(good))
+
     def test_nothing_known(self):
         N.detect_scale_info = lambda: None
         self.assertEqual(N.resolve_launch_scale(None), (None, None))
