@@ -22069,9 +22069,35 @@ def _timeout_reason(args, e):
          % (" --prefix " + _sh(prefix) if prefix else "")) if is_wine else ""))
 
 
+def _parse_args(parser, argv):
+    """Parse, allowing an optional positional after the options.
+
+    argparse cannot intermix an optional positional (`nargs="?"`) with options on
+    Python 3.12: `launch photoshop --prefix P file.psd` dies with "unrecognized
+    arguments: file.psd". That is exactly the order Neutron's own menu entries
+    generate (`neutron launch <app> --prefix <prefix> %f`, and the same with %u
+    for programs), so double-clicking a file failed on a supported distribution
+    (Ubuntu 24.04 ships Python 3.12). When exactly one bare extra remains and
+    the command's optional positional (`project_file`, or `path` for the prefix
+    subcommands) is still unset, that extra is the positional. It is assigned
+    where it stands, never moved: with the options before the app name
+    (`launch --prefix P photoshop --log file.psd`) a moved file would land
+    right after `--prefix` and become the prefix. Anything else is the usual
+    error."""
+    args, extras = parser.parse_known_args(argv)
+    if not extras:
+        return args
+    if len(extras) == 1 and not extras[0].startswith("-"):
+        for attr in ("project_file", "path"):
+            if hasattr(args, attr) and getattr(args, attr) is None:
+                setattr(args, attr, extras[0])
+                return args
+    parser.error("unrecognized arguments: %s" % " ".join(extras))
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = _parse_args(parser, argv)
     if args.show_version:
         return cmd_version(args)
     if not args.cmd:
