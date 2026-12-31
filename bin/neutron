@@ -19562,9 +19562,13 @@ def _newest_log(app=None, prefix=None):
         name = os.path.basename(path)
         if name.startswith("wineboot-"):
             continue
-        if app and not name.startswith(app + "-"):
-            continue
-        if slug and ("-%s-" % slug) not in name:
+        if slug:
+            # The whole stem, not a substring: "-adobe-" is inside
+            # "photoshop-my-adobe-...", which is another prefix's log.
+            stem = (re.escape(app) + "-" if app else r"[^-]+-") + re.escape(slug)
+            if not re.match(r"^%s-\d{8}-\d{6}\.log$" % stem, name):
+                continue
+        elif app and not name.startswith(app + "-"):
             continue
         try:
             m = os.path.getmtime(path)
