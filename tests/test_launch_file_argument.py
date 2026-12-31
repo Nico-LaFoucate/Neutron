@@ -36,6 +36,14 @@ class FileAfterOptions(unittest.TestCase):
         self.assertEqual((args.app, args.prefix, args.project_file),
                          ("photoshop", "/tmp/pfx", "/tmp/a.psd"))
 
+    def test_launch_options_before_the_app_name(self):
+        # The file must stay the file: moved earlier in argv it would land
+        # right after `--prefix` and become the prefix instead.
+        args = parse(["launch", "--prefix", "P", "photoshop", "--log", "file.psd"])
+        self.assertEqual((args.app, args.prefix, args.project_file),
+                         ("photoshop", "P", "file.psd"))
+        self.assertTrue(args.log)
+
     def test_launch_file_before_options_still_works(self):
         args = parse(["launch", "photoshop", "/tmp/a.psd", "--prefix", "/tmp/pfx"])
         self.assertEqual(args.project_file, "/tmp/a.psd")

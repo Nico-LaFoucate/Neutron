@@ -21791,34 +21791,20 @@ def _parse_args(parser, argv):
     arguments: file.psd". That is exactly the order Neutron's own menu entries
     generate (`neutron launch <app> --prefix <prefix> %f`, and the same with %u
     for programs), so double-clicking a file failed on a supported distribution
-    (Ubuntu 24.04 ships Python 3.12). When exactly one bare extra remains for a
-    command that takes an optional positional, move it to where argparse
-    accepts it and parse again; anything else is the usual error."""
+    (Ubuntu 24.04 ships Python 3.12). When exactly one bare extra remains and
+    the command's optional positional (`project_file`, or `path` for the prefix
+    subcommands) is still unset, that extra is the positional. It is assigned
+    where it stands, never moved: with the options before the app name
+    (`launch --prefix P photoshop --log file.psd`) a moved file would land
+    right after `--prefix` and become the prefix. Anything else is the usual
+    error."""
     args, extras = parser.parse_known_args(argv)
     if not extras:
         return args
-    argv = list(sys.argv[1:] if argv is None else argv)
     if len(extras) == 1 and not extras[0].startswith("-"):
-        # Where the optional positional belongs: after the app/program name, or
-        # after the prefix subcommand. Global flags may precede the command.
-        i = 0
-        while i < len(argv) and argv[i] in ("--json", "--progress", "--version"):
-            i += 1
-        insert = None
-        if argv[i:i + 1] == ["launch"] and len(argv) > i + 1:
-            insert = i + 2
-        elif argv[i:i + 2] == ["programs", "launch"] and len(argv) > i + 2:
-            insert = i + 3
-        elif (argv[i:i + 1] == ["prefix"] and len(argv) > i + 1
-              and argv[i + 1] in ("info", "apply-display-fix", "provision", "create",
-                                  "winecfg", "regedit")):
-            insert = i + 2
-        if insert is not None:
-            moved = list(argv)
-            del moved[len(moved) - 1 - moved[::-1].index(extras[0])]
-            moved.insert(min(insert, len(moved)), extras[0])
-            args, extras = parser.parse_known_args(moved)
-            if not extras:
+        for attr in ("project_file", "path"):
+            if hasattr(args, attr) and getattr(args, attr) is None:
+                setattr(args, attr, extras[0])
                 return args
     parser.error("unrecognized arguments: %s" % " ".join(extras))
 
