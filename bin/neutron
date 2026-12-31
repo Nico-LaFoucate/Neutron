@@ -14915,6 +14915,10 @@ def doctor_checks(prefix_arg=None):
         check("gpu", True, "could not read the GPUs: %s" % e)
         checks[-1]["warning"] = True
 
+    # Tag the boundary: the machine checks above can differ in count when a
+    # prefix is given (the AMD OpenCL check reads the prefix's
+    # neutron-env.conf), so `report` must not slice by len(machine checks).
+    _machine_count = len(checks)
     if prefix_arg is not None:
         prefix = resolve_prefix(prefix_arg)
         if not prefix:
@@ -15194,6 +15198,8 @@ def doctor_checks(prefix_arg=None):
                           "Premiere has run but the display fix is missing — run "
                           "`neutron prefix apply-display-fix <prefix>`")
 
+    for i, c in enumerate(checks):
+        c["scope"] = "machine" if i < _machine_count else "prefix"
     return checks
 
 
@@ -19967,7 +19973,7 @@ def cmd_report(args):
     doc = [doctor_text(machine)]
     for p in prefixes:
         checks = doctor_checks(p)
-        doc.append("\n" + doctor_text(checks[len(machine):]).replace(
+        doc.append("\n" + doctor_text([c for c in checks if c.get("scope") == "prefix"]).replace(
             "Neutron doctor: ", "Prefix %s: " % p, 1))
     if not prefixes:
         doc.append("\nNo Neutron prefix found. Pass --prefix with the folder that holds drive_c.")
