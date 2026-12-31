@@ -49,6 +49,10 @@ class LaunchArguments(unittest.TestCase):
         self.assertTrue(N._project_arg("~/missing.psd").startswith("Z:\\"))
         self.assertNotIn("~", N._project_arg("~/missing.psd"))
         self.assertEqual(N._project_arg(r"C:\work\a.psd"), r"C:\work\a.psd")
+        # A UNC network path is a Windows path too: unchanged, not made
+        # absolute against the current folder.
+        self.assertEqual(N._project_arg(r"\\server\share\file.psd"),
+                         r"\\server\share\file.psd")
         self.assertEqual(N._project_arg("cavalry://auth/callback?code=x"),
                          "cavalry://auth/callback?code=x")
 
