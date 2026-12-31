@@ -152,6 +152,45 @@ class Uninstall(Base):
         self.assertFalse(os.path.exists(entry))
         self.assertEqual(self.cli._recorded_prefixes(), [gone])
 
+    def test_the_users_own_neutron_named_entry_and_icon_stay(self):
+        # Uninstall globbed neutron-*.desktop / neutron-*.png with no
+        # ownership check, so a user's own launcher/icon was deleted too.
+        os.makedirs(self.cli.APPS_DIR)
+        own = os.path.join(self.cli.APPS_DIR, "neutron-my-own-app.desktop")
+        with open(own, "w") as f:
+            f.write("[Desktop Entry]\nExec=/bin/true\nIcon=neutron-my-own\n")
+        icon_dir = os.path.join(self.cli.DATA_HOME, "icons", "hicolor", "48x48", "apps")
+        os.makedirs(icon_dir)
+        icon = os.path.join(icon_dir, "neutron-my-own.png")
+        open(icon, "w").close()
+        rc, text = self.call("--json", "uninstall")
+        self.assertNotIn(own, text)
+        self.assertNotIn(icon, text)
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertTrue(os.path.exists(own))
+        self.assertTrue(os.path.exists(icon))
+
+    def test_neutrons_own_unnamed_icons_go_but_the_users_stays(self):
+        # Older versions wrote neutron-<app>.png (and neutron-collider.png)
+        # icons no menu entry names anymore: still Neutron's to remove,
+        # while a user's own neutron-my-own.png stays.
+        icon_dir = os.path.join(self.cli.DATA_HOME, "icons", "hicolor", "48x48", "apps")
+        os.makedirs(icon_dir)
+        icons = {}
+        for name in ("neutron-photoshop.png", "neutron-collider.png", "neutron-my-own.png"):
+            icons[name] = os.path.join(icon_dir, name)
+            open(icons[name], "w").close()
+        rc, text = self.call("--json", "uninstall")
+        self.assertIn(icons["neutron-photoshop.png"], text)
+        self.assertIn(icons["neutron-collider.png"], text)
+        self.assertNotIn(icons["neutron-my-own.png"], text)
+        rc, text = self.call("--json", "uninstall", "--yes")
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(icons["neutron-photoshop.png"]))
+        self.assertFalse(os.path.exists(icons["neutron-collider.png"]))
+        self.assertTrue(os.path.exists(icons["neutron-my-own.png"]))
+
     def test_no_prefix_no_leftovers(self):
         self.shared_webview2()
         rc, text = self.call("--json", "uninstall", "--yes")
