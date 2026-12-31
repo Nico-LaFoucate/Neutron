@@ -3958,9 +3958,16 @@ def _roman_default_status(prefix):
     trebuc/comic/andalemo) precisely because they cannot collide — which is
     exactly why it reports 6/6 on a prefix with all three Roman defaults faked."""
     fd = os.path.join(prefix, "drive_c", "windows", "Fonts")
+    # Windows/Wine resolve font filenames case-insensitively, and a prefix
+    # copied from Windows can carry Arial.ttf/ARIAL.TTF: resolve through a
+    # lowercase map, as _ms_core_fonts_status already does.
+    try:
+        by_lower = {n.lower(): n for n in os.listdir(fd)}
+    except OSError:
+        by_lower = {}
     rows = []
     for fn, want in _ROMAN_DEFAULTS.items():
-        path = os.path.join(fd, fn)
+        path = os.path.join(fd, by_lower.get(fn, fn))
         if not os.path.isfile(path):
             rows.append((fn, "missing", f"{fn} not in windows/Fonts"))
             continue
