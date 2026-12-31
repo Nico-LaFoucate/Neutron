@@ -15921,8 +15921,13 @@ def _listdir(d):
 def plugins_inventory(prefix):
     """What third-party plugins the prefix holds, by place."""
     inv = {"extensions": [], "uxp": [], "shared": [], "vst3": [], "programs": _installed_programs(prefix), "apps": {}}
-    for d in sorted(glob.glob(os.path.join(glob.escape(plugin_dir(prefix, "uxp")), "*")) +
-                    glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, "*"))):
+    # plugin_dir falls back to the all-users folder when the prefix has no
+    # user folder yet, so the two globs can name the same directory: dedupe,
+    # or every UXP plugin is listed twice and removal refuses as ambiguous.
+    uxp_dirs = {os.path.realpath(d): d for d in
+                glob.glob(os.path.join(glob.escape(plugin_dir(prefix, "uxp")), "*")) +
+                glob.glob(os.path.join(glob.escape(prefix), "drive_c", *PLUGIN_UXP_DIR, "*"))}
+    for d in sorted(uxp_dirs.values()):
         m = _uxp_manifest(d)
         if m and not os.path.basename(d).startswith("."):
             inv["uxp"].append({"id": m.get("id"), "name": m.get("name") or m.get("id"),
