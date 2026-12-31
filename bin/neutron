@@ -6179,6 +6179,21 @@ def collider_manual_scale():
     return v if 0.5 <= v <= 8 else None
 
 
+def _scale_arg(value):
+    """argparse type for --scale: a display scale in the same range Collider's
+    manual setting accepts. Without this, --scale 0 silently fell through to
+    detection, a negative scale was silently ignored by apply_launch_dpi, and
+    --scale 100 wrote LogPixels=9600 into the prefix."""
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid display scale: {value!r}")
+    if not 0.5 <= v <= 8:
+        raise argparse.ArgumentTypeError(
+            f"display scale {value} is out of range (0.5 to 8, e.g. 1.25 for 125%)")
+    return v
+
+
 def resolve_launch_scale(cli_scale=None):
     """(scale, source) for a launch: --scale, then Collider's manual setting, then the desktop's
     own scale. Every launch surface goes through here, so they all agree. (None, None) when
@@ -21484,7 +21499,7 @@ def build_parser():
         ptl.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
         ptl.add_argument("--verbose", action="store_true", help="in a terminal, show all of its output, as `launch --verbose`")
         ptl.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
-        ptl.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
+        ptl.add_argument("--scale", type=_scale_arg, default=None, help="display scale, as `launch --scale`")
         ptl.set_defaults(func=cmd_prefix_tool)
 
     prm = psub.add_parser("remove", help="move one of Neutron's prefixes to the trash, with its menu entries and its "
@@ -21540,7 +21555,7 @@ def build_parser():
     pl.add_argument("project_file", nargs="?", default=None,
                     help="optional file to open, e.g. from a .desktop file association "
                          "(a Linux path is translated to a Windows Z:\\ path)")
-    pl.add_argument("--scale", type=float, default=None,
+    pl.add_argument("--scale", type=_scale_arg, default=None,
                     help="display scale (e.g. 1.75); on Wayland Neutron sets "
                          "LogPixels=round(96*scale). Collider passes this; else auto-detect.")
     grp = pl.add_mutually_exclusive_group()
@@ -21656,7 +21671,7 @@ def build_parser():
                                            "program it puts in the Start menu to your app menu")
     pgi.add_argument("file", metavar="INSTALLER")
     pgi.add_argument("--prefix", default=None)
-    pgi.add_argument("--scale", type=float, default=None, help="display scale for the installer and the program it "
+    pgi.add_argument("--scale", type=_scale_arg, default=None, help="display scale for the installer and the program it "
                                                                 "starts, as `launch --scale`")
     pgi.set_defaults(func=cmd_programs_install)
     pgl = pgsub.add_parser("list", help="the programs `programs install` added to a prefix")
@@ -21673,7 +21688,7 @@ def build_parser():
     pgr.add_argument("--console", action="store_true", help="show its output until it closes, as `launch --console`")
     pgr.add_argument("--verbose", action="store_true", help="in a terminal, show all of its output, as `launch --verbose`")
     pgr.add_argument("--debug", metavar="CHANNELS", default=None, help="Wine debug channels, as `launch --debug`")
-    pgr.add_argument("--scale", type=float, default=None, help="display scale, as `launch --scale`")
+    pgr.add_argument("--scale", type=_scale_arg, default=None, help="display scale, as `launch --scale`")
     pgr.set_defaults(func=cmd_programs_launch, project=None, software=False, gpu=False, with_=None, without=None)
     pgo = pgsub.add_parser("open-link", help="open a link in a URL scheme a program in the prefix registered, as "
                                              "Windows does (what the prefix's link handler runs)")
@@ -21693,7 +21708,7 @@ def build_parser():
     pgx.add_argument("--quiet", action="store_true",
                      help="run the uninstaller without its window, where its installer recorded a quiet command")
     pgx.add_argument("--yes", action="store_true", help="do not ask for confirmation")
-    pgx.add_argument("--scale", type=float, default=None, help="display scale for the uninstaller, as `launch --scale`")
+    pgx.add_argument("--scale", type=_scale_arg, default=None, help="display scale for the uninstaller, as `launch --scale`")
     pgx.set_defaults(func=cmd_programs_remove)
     pgd = pgsub.add_parser("dotnet", help="add Microsoft .NET Framework 4.8 to the prefix, for programs that need it "
                                           "(about 120 MB from Microsoft, a few minutes)")
