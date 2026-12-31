@@ -2642,29 +2642,12 @@ def documents_paths(prefix, user):
 
 
 def find_debug_database(prefix, user):
-    """Locate the LIVE Debug Database.txt (the pref file apply-display-fix writes).
-
-    Globs the versioned Premiere Pro dir; excludes the .bak copy and the
-    Team Projects Local Hub copy, which are not the live prefs.
-    """
-    base = os.path.join(
-        prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe"
-    )
-    hits = glob.glob(os.path.join(glob.escape(base), "Premiere Pro", "*", "Debug Database.txt"))
-    # Exclude non-live copies defensively (glob above already avoids .bak,
-    # but be explicit in case of odd layouts).
-    hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
-    if not hits:
-        return None
-    # If multiple version dirs exist, pick the highest version number.
-    def vkey(p):
-        ver = os.path.basename(os.path.dirname(p))
-        try:
-            return tuple(int(x) for x in ver.split("."))
-        except ValueError:
-            return (0,)
-    hits.sort(key=vkey, reverse=True)
-    return hits[0]
+    """The Debug Database.txt of the Premiere `launch` starts (the newest installed year), or None when that year has
+    never written one or Premiere is not installed. An older installed year's, or one a removed year left behind, is
+    not it."""
+    for _vdir, dbs in _display_fix_targets(prefix, user, "premiere"):
+        return dbs[0] if dbs else None
+    return None
 
 
 def _premiere_display_fix_needed(prefix, user, dbg=None):
@@ -2677,85 +2660,135 @@ def _premiere_display_fix_needed(prefix, user, dbg=None):
     return not (where and _display_fix_wanted("premiere", where, prefix) == DISPLAY_FIX_DEFAULT)
 
 
+def _installed_majors(prefix, label):
+    """The major versions (After Effects 2026 -> 26) of one DISPLAY_FIX_APPS app installed in this prefix, newest
+    first: the first is the one `launch` starts (_resolve_app_exe). Empty when none is installed, or none names a year.
+
+    A year counts when its exe is there, the same rule `launch` has: an uninstall can leave the app's folder behind
+    (third-party plug-ins in it). Only when no year has an exe do the folders count. Adobe's version numbers follow
+    the year since 2022; before, Premiere and Media Encoder 2020 are 14 and After Effects 2020 is 17."""
+    instglob = next(g for l, _s, g in DISPLAY_FIX_APPS if l == label)
+    adobe = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
+    copies = (_app_exe_variants(prefix, APP_PROFILES[label]["exe"])
+              or glob.glob(os.path.join(glob.escape(adobe), instglob)))
+    majors = set()
+    for c in copies:
+        m = re.search(r"(?<!\d)20\d\d(?!\d)", os.path.relpath(c, adobe).split(os.sep)[0])
+        if m:
+            year = int(m.group(0))
+            majors.add(year - 2000 if year >= 2022 else year - (2003 if label == "aftereffects" else 2006))
+    return sorted(majors, reverse=True)
+
+
+def _display_fix_targets(prefix, user, label):
+    """Where each installed year of a DISPLAY_FIX_APPS app keeps its Debug Database: [(prefs dir, [its Debug
+    Databases, the live one first])], newest year first. The list of files is empty for a year that has never written
+    one; the prefs dir is then the one it has already created (an app usually writes other prefs before this one),
+    else the one Adobe names after the year (Adobe Media Encoder 2025 -> 25.0).
+
+    🚨 2026-12-30 — ONLY THE INSTALLED YEARS, AND EACH OF THEM. This used to take the newest settings folder, whatever
+    was installed. Adobe's uninstaller leaves the settings folder, so with After Effects or Media Encoder 2027 removed
+    again, every launch of 2026 wrote the value into the leftover 27.0 and 2026 never got it (measured: 2026 kept the
+    other display). With two years installed only the newest got it, but another app can start the older one. A
+    leftover folder is ignored, never deleted: it is the user's settings for when that year comes back.
+
+    An installed copy that names no year cannot be matched to a folder: every version with a database counts then."""
+    subdir, instglob = next((s, g) for l, s, g in DISPLAY_FIX_APPS if l == label)
+    base = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe", subdir)
+
+    def version(d):
+        try:
+            return tuple(int(x) for x in os.path.basename(d).split("."))
+        except ValueError:
+            return (0,)
+
+    # Pick the REAL database, not the highest version number.
+    #
+    # After Effects 2026 keeps TWO: the genuine one at 26.0 (184 keys, carrying AEDebugDatabaseVersion) and a 3-line
+    # stub at 26.3. Sorting by version descending picked the STUB, so `apply-display-fix` wrote
+    # DS.DisableDirectXDisplay into a file AE never reads -- and AE 2026's composition panel stayed black while 2025's
+    # worked. 2025 was right only by luck: it has a single database (25.0), so there was nothing to choose between.
+    # Rank within one major version: has the AEDebugDatabaseVersion marker > more keys > higher version.
+    def rank(p):
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+        except OSError:
+            raw = b""
+        return (b"AEDebugDatabaseVersion" in raw, raw.count(b"\n"), version(os.path.dirname(p)))
+
+    dirs = sorted((d for d in glob.glob(os.path.join(glob.escape(base), "*"))
+                   if os.path.isdir(d) and version(d)[0]),      # not a backup copy ("26.0.bak")
+                  key=version, reverse=True)
+    files = {d: os.path.join(d, "Debug Database.txt") for d in dirs
+             if os.path.isfile(os.path.join(d, "Debug Database.txt"))}
+    majors = _installed_majors(prefix, label)
+    if not majors and glob.glob(os.path.join(glob.escape(prefix), "drive_c", "Program Files", "Adobe", instglob)):
+        majors = (sorted({version(d)[0] for d in files}, reverse=True)
+                  or [version(d)[0] for d in dirs[:1]])
+    out = []
+    for major in majors:
+        own = [d for d in dirs if version(d)[0] == major]
+        dbs = sorted((files[d] for d in own if d in files), key=rank, reverse=True)
+        vdir = os.path.dirname(dbs[0]) if dbs else own[0] if own else os.path.join(base, f"{major}.0")
+        out.append((vdir, dbs))
+    return out
+
+
+def _display_fix_waits(vdir):
+    """True when this installed year has no Debug Database yet and another year of the app, installed or removed, has
+    settings: nothing is created for it then. Adobe's app may offer to take over the older version's settings only while
+    its own folder does not exist, and After Effects 2026+ ignores a file it did not write
+    (AFTEREFFECTS_DIRECTX_DISPLAY_FROM). The value goes in at the first launch after the app has written its own file.
+    A folder that holds nothing but the one-line file this CLI creates is not a year with settings."""
+    def major(d):
+        m = re.match(r"(\d+)(\.\d+)*$", os.path.basename(d))
+        return int(m.group(1)) if m else 0
+
+    def has_settings(d):
+        try:
+            names = os.listdir(d)
+            if names != ["Debug Database.txt"]:
+                return bool(names)
+            with open(os.path.join(d, names[0]), "r", encoding="utf-8", errors="replace") as f:
+                return any(ln.strip() and not ln.startswith(DISPLAY_FIX_KEY + "\t") for ln in f)
+        except OSError:
+            return False
+    if os.path.isfile(os.path.join(vdir, "Debug Database.txt")):
+        return False
+    return any(major(d) not in (0, major(vdir)) and has_settings(d)
+               for d in glob.glob(os.path.join(glob.escape(os.path.dirname(vdir)), "*")) if os.path.isdir(d))
+
+
+def _premiere_display_fix_waiting(prefix, user):
+    """What doctor and prefix info say about installed Premiere years whose value waits for their first start
+    (_display_fix_waits), or None. A year that keeps Adobe's default waits for nothing."""
+    waiting = [os.path.basename(v) for v, dbs in _display_fix_targets(prefix, user, "premiere")
+               if not dbs and _display_fix_waits(v) and _display_fix_wanted("premiere", v, prefix) != DISPLAY_FIX_DEFAULT]
+    return "Premiere %s: applied automatically after the first start" % ", ".join(waiting) if waiting else None
+
+
 def find_debug_databases(prefix, user):
     """Every DVA app's live Debug Database.txt, plus whether that app is installed.
 
-    Returns a list of (label, path_or_None, installed). `path` is None when the app has
-    never been run (Adobe writes this file itself on a clean exit) or is not installed.
+    Returns a list of (label, path_or_None, installed), one per app: `path` is the newest installed year's, the one
+    `launch` starts, and None when that year has never written one (Adobe writes this file itself on a clean exit) or
+    the app is not installed. _display_fix_targets has every installed year.
     See DISPLAY_FIX_APPS for why this is not Premiere-only.
     """
-    base = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe")
     appsdir = os.path.join(prefix, "drive_c", "Program Files", "Adobe")
     out = []
-    for label, subdir, instglob in DISPLAY_FIX_APPS:
+    for label, _subdir, instglob in DISPLAY_FIX_APPS:
         installed = bool(glob.glob(os.path.join(glob.escape(appsdir), instglob)))
-        hits = glob.glob(os.path.join(glob.escape(base), subdir, "*", "Debug Database.txt"))
-        hits = [h for h in hits if ".bak" not in h and "Team Projects" not in h]
-
-        # 🚨 Pick the REAL database, not the highest version number.
-        #
-        # After Effects 2026 keeps TWO: the genuine one at 26.0 (184 keys, carrying
-        # AEDebugDatabaseVersion) and a 3-line stub at 26.3. Sorting by version
-        # descending picked the STUB, so `apply-display-fix` wrote
-        # DS.DisableDirectXDisplay into a file AE never reads -- and AE 2026's
-        # composition panel stayed black while 2025's worked. 2025 was right only
-        # by luck: it has a single database (25.0), so there was nothing to choose
-        # between. Collider re-applies this on every launch, so the fix was being
-        # written to the wrong file over and over.
-        #
-        # Rank: has the AEDebugDatabaseVersion marker > newer MAJOR (yearly) version > more keys > higher version.
-        def rank(p):
-            try:
-                with open(p, "rb") as f:
-                    raw = f.read()
-            except OSError:
-                raw = b""
-            real = b"AEDebugDatabaseVersion" in raw
-            keys = raw.count(b"\n")
-            ver = os.path.basename(os.path.dirname(p))
-            try:
-                v = tuple(int(x) for x in ver.split("."))
-            except ValueError:
-                v = (0,)
-            # The MAJOR version ranks before the key count: with two yearly versions installed
-            # (After Effects 2026 beside 2027, both genuine databases) `launch` starts the newest
-            # year (_resolve_app_exe), so its database is the live one. Counting keys first picked
-            # 26.0 (207 lines) over 27.0 (206) -- measured 2026-11-14 in a lab prefix. The 26.0-vs-26.3
-            # stub case above still resolves by the marker and then by keys within one major.
-            return (real, v[0], keys, v)
-
-        hits.sort(key=rank, reverse=True)
-        out.append((label, hits[0] if hits else None, installed))
+        dbs = next((d for _v, d in _display_fix_targets(prefix, user, label)), [])
+        out.append((label, dbs[0] if dbs else None, installed))
     return out
 
 
 def _display_fix_pref_dir(prefix, user, label):
-    """Versioned prefs dir for an app that has never written a Debug Database.
-
-    Prefers a version dir the app has already created (it usually writes other prefs before
-    it ever writes this one); falls back to deriving it from the install directory's year,
-    which is how Adobe names these (Adobe Media Encoder 2025 -> 25.0). None if undecidable.
-    """
-    entry = next((e for e in DISPLAY_FIX_APPS if e[0] == label), None)
-    if not entry:
-        return None
-    _, subdir, instglob = entry
-    base = os.path.join(prefix, "drive_c", "users", user, "AppData", "Roaming", "Adobe", subdir)
-    existing = [d for d in glob.glob(os.path.join(glob.escape(base), "*")) if os.path.isdir(d)]
-    if existing:
-        def vkey(p):
-            try:
-                return tuple(int(x) for x in os.path.basename(p).split("."))
-            except ValueError:
-                return (0,)
-        existing.sort(key=vkey, reverse=True)
-        return existing[0]
-    inst = glob.glob(os.path.join(glob.escape(prefix), "drive_c", "Program Files", "Adobe", instglob))
-    for d in inst:
-        m = re.search(r"\b(20\d\d)\b", os.path.basename(d))
-        if m:
-            return os.path.join(base, f"{int(m.group(1)) - 2000}.0")
-    return None
+    """The versioned prefs dir of the newest installed year of an app, whether it exists yet or not
+    (_display_fix_targets). None if undecidable."""
+    return next((v for v, _dbs in _display_fix_targets(prefix, user, label)), None)
 
 
 def _apply_display_fix_to(dbg, want=DISPLAY_FIX_CURRENT):
@@ -7272,6 +7305,8 @@ def cmd_prefix_info(args):
         "debug_database": dbg,
         "display_fix_applied": display_fix_applied,
         "display_fix_needed": display_fix_needed,   # False: Premiere 2026+, nothing to fix (Collider shows no pill)
+        # Set while the value waits for the first start of an installed Premiere year (not an error), else null.
+        "display_fix_pending": _premiere_display_fix_waiting(prefix, user),
         # The Adobe apps installed here (APP_PROFILES ids), and "programs" for a prefix with none: one `prefix create`
         # made, or one whose Adobe apps were all removed. Collider shows such a prefix's Programs without an empty
         # Adobe app grid above them ("No apps detected" read as a broken prefix).
@@ -7316,11 +7351,11 @@ def _has_marker(path, marker):
 
 
 def _apply_display_fix_apps(prefix, user, running):
-    """Apply the display fix to every DVA app (Premiere, After Effects, Media Encoder) installed in
+    """Apply the display fix to every installed year of every DVA app (Premiere, After Effects, Media Encoder) in
     `prefix`, skipping any that is running. No output. Returns (results, any_changed, any_target).
     Shared by `prefix apply-display-fix` and `launch`."""
     results, any_changed, any_target = [], False, False
-    for label, dbg, installed in find_debug_databases(prefix, user):
+    for label, _dbg, installed in find_debug_databases(prefix, user):
         if not installed:
             results.append({"app": label, "state": "not-installed"})
             continue
@@ -7330,16 +7365,15 @@ def _apply_display_fix_apps(prefix, user, running):
                             "reason": "%s is running in this prefix; its prefs are left "
                                       "alone until it exits" % label})
             continue
-        # Premiere keeps one Debug Database PER VERSION (Premiere Pro/25.0, 26.0) and the value differs by
-        # version (PREMIERE_DIRECTX_DISPLAY_FROM), so every one is set, not only the highest.
-        dbgs = [dbg] if dbg else []
-        if label == "premiere" and dbg:
-            dbgs = sorted(h for h in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(dbg))), "*",
-                                                            "Debug Database.txt"))
-                          if ".bak" not in h and "Team Projects" not in h)
-        if dbgs:
-            for one in dbgs:
-                want = _display_fix_wanted(label, one, prefix)
+        # Every installed year keeps its own Debug Database (Premiere Pro/25.0, 26.0) and the value differs by version
+        # (PREMIERE_DIRECTX_DISPLAY_FROM, AFTEREFFECTS_DIRECTX_DISPLAY_FROM), so each one is set.
+        targets = _display_fix_targets(prefix, user, label)
+        if not targets:
+            results.append({"app": label, "state": "pending-first-run"})
+        for vdir, dbgs in targets:
+            want = _display_fix_wanted(label, vdir, prefix)
+            # Premiere's databases carry no marker that tells a stub from the live one: all of that year's are set.
+            for one in dbgs if label == "premiere" else dbgs[:1]:
                 try:
                     state = _apply_display_fix_to(one, want)
                 except OSError as e:
@@ -7348,20 +7382,21 @@ def _apply_display_fix_apps(prefix, user, running):
                 any_changed |= (state == "changed")
                 results.append({"app": label, "state": state, "debug_database": one,
                                 "value": want})
-        else:
-            # The app is installed but has never written its prefs. Adobe creates this file
+            if dbgs:
+                continue
+            # This year is installed but has never written its prefs. Adobe creates this file
             # itself on a clean exit, so on a never-run app there is nothing to edit -- which
             # is exactly the state Media Encoder was found in on a real install. Create it
             # carrying only our line; these are debug OVERRIDES, so absent keys simply take
             # their defaults, and the app rewrites the file in its own style when it exits.
             # Proven 2026-08-09 by deleting Premiere's, writing a one-line file and launching.
-            vdir = _display_fix_pref_dir(prefix, user, label)
-            if not vdir:
-                results.append({"app": label, "state": "pending-first-run"})
-                continue
-            if _display_fix_wanted(label, vdir, prefix) == DISPLAY_FIX_DEFAULT:
+            if want == DISPLAY_FIX_DEFAULT:
                 # Premiere 2026+ wants Adobe's default, which an absent file already is.
                 results.append({"app": label, "state": "already", "value": DISPLAY_FIX_DEFAULT})
+                continue
+            if _display_fix_waits(vdir):
+                results.append({"app": label, "state": "pending-first-run",
+                                "reason": "applied automatically after the first start"})
                 continue
             try:
                 os.makedirs(vdir, exist_ok=True)
@@ -7419,7 +7454,7 @@ def cmd_apply_display_fix(args):
     if user:
         results, any_changed, any_target = _apply_display_fix_apps(prefix, user, running)
 
-        prem = next((r for r in results if r["app"] == "premiere"), {})
+        prem = next((r for r in results if r["app"] == "premiere" and r.get("debug_database")), {})
         payload = {"ok": True, "changed": any_changed,
                    "already_applied": bool(any_target) and not any_changed,
                    "premiere_running": False,
@@ -15204,24 +15239,29 @@ def doctor_checks(prefix_arg=None):
                 checks[-1].update({"warning": True, "third_party": True, "extensions": vendor})
             # Premiere-only checks (Debug Database display fix) apply ONLY when
             # Premiere is installed; they must not fail a Photoshop/other prefix.
-            if os.path.isfile(os.path.join(prefix, PREMIERE_SUBPATH)):
-                dbg = find_debug_database(prefix, user) if user else None
-                if not (dbg and os.path.isfile(dbg)):
+            if _app_exe_variants(prefix, PREMIERE_SUBPATH):
+                years = _display_fix_targets(prefix, user, "premiere") if user else []
+                dbgs = [dbs[0] for _vdir, dbs in years if dbs]
+                waiting = _premiere_display_fix_waiting(prefix, user) if user else None
+                if not dbgs:
                     # Premiere writes its Debug Database on first launch; the display fix is
                     # applied right after. Nothing is wrong yet.
-                    _p = "pending — applied automatically on Premiere's first launch"
+                    _p = "pending — " + (waiting or "applied automatically on Premiere's first launch")
                     check("debug-database", True, _p, pending=True)
                     check("display_fix", True, _p, pending=True)
                 else:
-                    check("debug-database", True, dbg)
-                    try:
-                        with open(dbg, "r", encoding="utf-8", errors="replace") as f:
-                            applied = _display_fix_matches(f.read(), _display_fix_wanted("premiere", dbg, prefix))
-                    except OSError:
-                        applied = False
-                    check("display_fix", applied, None if applied else
+                    check("debug-database", True, ", ".join(dbgs))
+
+                    def _applied(dbg):
+                        try:
+                            with open(dbg, "r", encoding="utf-8", errors="replace") as f:
+                                return _display_fix_matches(f.read(), _display_fix_wanted("premiere", dbg, prefix))
+                        except OSError:
+                            return False
+                    applied = all(map(_applied, dbgs))
+                    check("display_fix", applied, ("pending — " + waiting if waiting else None) if applied else
                           "Premiere has run but the display fix is missing — run "
-                          "`neutron prefix apply-display-fix <prefix>`")
+                          "`neutron prefix apply-display-fix <prefix>`", pending=bool(applied and waiting))
 
     for i, c in enumerate(checks):
         c["scope"] = "machine" if i < _machine_count else "prefix"
