@@ -21783,9 +21783,49 @@ def _timeout_reason(args, e):
          % (" --prefix " + _sh(prefix) if prefix else "")) if is_wine else ""))
 
 
+def _parse_args(parser, argv):
+    """Parse, allowing an optional positional after the options.
+
+    argparse cannot intermix an optional positional (`nargs="?"`) with options on
+    Python 3.12: `launch photoshop --prefix P file.psd` dies with "unrecognized
+    arguments: file.psd". That is exactly the order Neutron's own menu entries
+    generate (`neutron launch <app> --prefix <prefix> %f`, and the same with %u
+    for programs), so double-clicking a file failed on a supported distribution
+    (Ubuntu 24.04 ships Python 3.12). When exactly one bare extra remains for a
+    command that takes an optional positional, move it to where argparse
+    accepts it and parse again; anything else is the usual error."""
+    args, extras = parser.parse_known_args(argv)
+    if not extras:
+        return args
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(extras) == 1 and not extras[0].startswith("-"):
+        # Where the optional positional belongs: after the app/program name, or
+        # after the prefix subcommand. Global flags may precede the command.
+        i = 0
+        while i < len(argv) and argv[i] in ("--json", "--progress", "--version"):
+            i += 1
+        insert = None
+        if argv[i:i + 1] == ["launch"] and len(argv) > i + 1:
+            insert = i + 2
+        elif argv[i:i + 2] == ["programs", "launch"] and len(argv) > i + 2:
+            insert = i + 3
+        elif (argv[i:i + 1] == ["prefix"] and len(argv) > i + 1
+              and argv[i + 1] in ("info", "apply-display-fix", "provision", "create",
+                                  "winecfg", "regedit")):
+            insert = i + 2
+        if insert is not None:
+            moved = list(argv)
+            del moved[len(moved) - 1 - moved[::-1].index(extras[0])]
+            moved.insert(min(insert, len(moved)), extras[0])
+            args, extras = parser.parse_known_args(moved)
+            if not extras:
+                return args
+    parser.error("unrecognized arguments: %s" % " ".join(extras))
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = _parse_args(parser, argv)
     if args.show_version:
         return cmd_version(args)
     if not args.cmd:

@@ -153,7 +153,7 @@ class LaunchConsole(unittest.TestCase):
             st.enter_context(mock.patch.dict(os.environ, env or {}))
             st.enter_context(mock.patch("sys.stdout", stdout))
             parser = N.build_parser()
-            args = parser.parse_args(list(argv))
+            args = N._parse_args(parser, list(argv))   # as main() parses: a file may follow the options
             args.program_profile = {**N._program_profile(self.prefix), "name": "Tool", "exe": self.exe, "args": ["/x"],
                                     "cwd": None, "tool": True}
             try:
