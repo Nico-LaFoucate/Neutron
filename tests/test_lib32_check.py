@@ -101,7 +101,8 @@ class Lib32Check(unittest.TestCase):
         with mock.patch.object(N, "lib32_problem", return_value="the 32-bit C library is missing"):
             checks = N.doctor_checks(None)
         lib32 = [c for c in checks if c["name"] == "lib32"]
-        self.assertEqual(lib32, [{"name": "lib32", "ok": False, "detail": "the 32-bit C library is missing"}])
+        self.assertEqual(lib32, [{"name": "lib32", "ok": False, "detail": "the 32-bit C library is missing",
+                                  "scope": "machine"}])
         self.assertFalse(N.doctor_healthy(checks))
 
 

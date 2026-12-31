@@ -305,7 +305,7 @@ class DoctorOutput(Base):
         c = self.doctor()["amd-hw-encode"]
         self.assertTrue(c["ok"])
         self.assertTrue(c["warning"])
-        self.assertLessEqual(set(c), {"name", "ok", "detail", "warning", "pending"})
+        self.assertLessEqual(set(c), {"name", "ok", "detail", "warning", "pending", "scope"})
 
     def test_pending_in_doctor(self):
         self.r.amd_desktop()

@@ -185,7 +185,8 @@ class Vc14Outcome(unittest.TestCase):
             checks = N.doctor_checks(self.prefix)
         ms = [c for c in checks if c["name"] == "microsoft-components"]
         self.assertEqual(ms, [{"name": "microsoft-components", "ok": True,
-                               "detail": "VC++ runtimes, UCRT, d3dcompiler_47, GDI+ and core fonts in place"}])
+                               "detail": "VC++ runtimes, UCRT, d3dcompiler_47, GDI+ and core fonts in place",
+                               "scope": "prefix"}])
 
 
 if __name__ == "__main__":

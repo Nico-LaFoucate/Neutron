@@ -562,7 +562,7 @@ class DoctorOutput(Base):
             self.assertTrue(c[name]["ok"], name)
         self.assertTrue(c["amd-rocm-opencl"]["warning"])
         self.assertTrue(c["amd-gfx-override"]["warning"])
-        allowed = {"name", "ok", "detail", "warning", "pending", "gpus"}
+        allowed = {"name", "ok", "detail", "warning", "pending", "gpus", "scope"}
         for x in d["checks"]:
             if x["name"] in ("gpu", "amd-rocm-opencl", "opencl-loader", "amd-gfx-override"):
                 self.assertLessEqual(set(x), allowed, x["name"])
