@@ -193,6 +193,7 @@ class Pieces(FakeHome):
             for i in range(200000):
                 f.write("line %d\n" % i)
         self.assertEqual(self.cli._tail_lines(log, 3), ["line 199997", "line 199998", "line 199999"])
+        self.assertEqual(self.cli._tail_lines(log, 0), [])
 
 
 class Report(FakeHome):
@@ -202,6 +203,19 @@ class Report(FakeHome):
         with mock.patch.dict(os.environ, self.env), redirect_stdout(buf):
             rc = self.cli.cmd_report(args)
         return rc, buf.getvalue()
+
+    def test_lines_0_leaves_the_log_out(self):
+        log = os.path.join(self.home, "fake.log")
+        with open(log, "w") as f:
+            f.write("".join("secret line %d\n" % i for i in range(5000)))
+        rc, text = self.run_report("--log", log, "--lines", "0")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("secret line", text)
+        self.assertIn("== Log ==\nleft out (--lines 0)", text)
+        self.assertEqual(self.run_report("--log", log, "--lines", "5")[1].count("secret line"), 5)
+        for bad in ("-5", "many"):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                self.run_report("--log", log, "--lines=" + bad)
 
     def test_report_has_the_form_fields_and_no_home(self):
         prefix = self.fake_prefix("My Prefix")
