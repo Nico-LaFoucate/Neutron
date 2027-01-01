@@ -242,7 +242,7 @@ class Report(FakeHome):
                 f.write("app line %d\n" % i)
         rc, text = self.run_report("--prefix", prefix, "--app", "photoshop", "--lines", "5")
         self.assertEqual(rc, 0)
-        self.assertIn("(2026-", text)
+        self.assertRegex(text, r"\(20\d\d-")
         self.assertIn("header and last 5 lines)", text)
         self.assertIn("(hybrid: __NV_PRIME_RENDER_OFFLOAD=1)\n" + self.cli.LOG_HEADER_END + "\n…\napp line 495\n", text)
         self.assertIn("    prefix  : ~/Pfx  (stamp 1)", text)
