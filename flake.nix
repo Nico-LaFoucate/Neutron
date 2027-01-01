@@ -30,12 +30,12 @@
         default = {
           type = "app";
           program = "${neutron-collider}/bin/neutron-collider";
-          meta.description = "Neutron Collider (the app)";
+          meta.description = "Collider (the app)";
         };
         neutron-collider = {
           type = "app";
           program = "${neutron-collider}/bin/neutron-collider";
-          meta.description = "Neutron Collider (the app)";
+          meta.description = "Collider (the app)";
         };
         neutron = {
           type = "app";

@@ -107,7 +107,7 @@ symlinkJoin {
     cat > $out/share/applications/neutron-collider.desktop <<'EOF'
     [Desktop Entry]
     Type=Application
-    Name=Neutron Collider
+    Name=Collider
     GenericName=Adobe Creative Cloud
     Comment=Install and run Adobe Creative Cloud apps on Linux
     Exec=neutron-collider

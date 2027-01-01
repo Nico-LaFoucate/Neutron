@@ -268,7 +268,7 @@ class NixFhs(unittest.TestCase):
 
 class PerUser:
     """An earlier per-user install in a fake home: links, copies, the AppImage, its menu entry, an app entry."""
-    def __init__(self, tmp):
+    def __init__(self, tmp, collider_name="Neutron Collider"):   # the entry's name up to 1.0.0-beta.65
         self.home = os.path.join(tmp, "home")
         self.data = os.path.join(self.home, ".local", "share", "neutron")
         self.local_bin = os.path.join(self.home, ".local", "bin")
@@ -284,8 +284,8 @@ class PerUser:
         os.makedirs(self.apps)
         self.old_path = "PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % N.HOME
         with open(os.path.join(self.apps, "neutron-collider.desktop"), "w") as f:   # as _collider_desktop_entry
-            f.write("[Desktop Entry]\nName=Neutron Collider\nExec=env %s %s\n"
-                    % (N.desktop_exec_arg(self.old_path), os.path.join(self.collider, "Collider.AppImage")))
+            f.write("[Desktop Entry]\nName=%s\nExec=env %s %s\n"
+                    % (collider_name, N.desktop_exec_arg(self.old_path), os.path.join(self.collider, "Collider.AppImage")))
         self.entry = os.path.join(self.apps, "neutron-photoshop.desktop")
         self.entry_text = ("[Desktop Entry]\nName=Photoshop\nExec=env %s NEUTRON_WINE_VERSION=11.10-247 neutron "
                            "launch photoshop --prefix /p\nIcon=x\n" % N.desktop_exec_arg(self.old_path))
@@ -305,6 +305,39 @@ class PerUser:
 
 
 class Adopt(unittest.TestCase):
+    def test_moves_the_menu_entry_under_both_names(self):
+        """Left behind, it would hide the package's entry (same file name) and start an AppImage that is gone."""
+        for name in ("Neutron Collider", "Collider"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                lay = Layout(tmp)
+                u = PerUser(tmp, name)
+                entry = os.path.join(u.apps, "neutron-collider.desktop")
+                with u.patched(), mock.patch.object(N, "PACKAGED", lay.packaged()):
+                    step = N._adopt_per_user_install(SimpleNamespace(json=True, yes=True))
+                self.assertIn(entry, step["moved"])
+                self.assertFalse(os.path.lexists(entry))
+
+    def test_recognizes_the_entry_setup_writes(self):
+        """The name setup writes and the name the check knows can't drift apart."""
+        with tempfile.TemporaryDirectory() as tmp:
+            u = PerUser(tmp)
+            entry = os.path.join(u.apps, "neutron-collider.desktop")
+            os.unlink(entry)
+            with u.patched():
+                N._collider_desktop_entry(os.path.join(u.collider, "Collider.AppImage"))
+                self.assertTrue(N._ours_collider_entry(entry))
+
+    def test_leaves_an_entry_of_the_users_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u = PerUser(tmp, "Collider")
+            entry = os.path.join(u.apps, "neutron-collider.desktop")
+            for text in ("[Desktop Entry]\nName=Collider\nExec=/opt/mine/collider\n",
+                         "[Desktop Entry]\nName=My Collider\nExec=%s/Collider.AppImage\n" % u.collider):
+                with open(entry, "w") as f:
+                    f.write(text)
+                with u.patched():
+                    self.assertFalse(N._ours_collider_entry(entry), text)
+
     def test_moves_aside_never_deletes(self):
         with tempfile.TemporaryDirectory() as tmp:
             lay = Layout(tmp)

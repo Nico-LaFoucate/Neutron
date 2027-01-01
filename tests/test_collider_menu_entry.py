@@ -45,6 +45,7 @@ class ColliderEntry(unittest.TestCase):
             with open(os.path.join(apps, "neutron-collider.desktop")) as f:
                 lines = f.read().splitlines()
             self.assertIn("StartupWMClass=collider", lines)
+            self.assertIn("Name=Collider", lines)   # the app's name; "Neutron Collider" up to 1.0.0-beta.65
 
 
     def _write(self, tmp, keep_own=False):

@@ -251,7 +251,7 @@ runtimes and GDI+ from Microsoft, Microsoft's core fonts and d3dcompiler_47 from
 Microsoft's original files (each checked against a pinned checksum), and Adobe's Creative Cloud
 package from Adobe, and installs [Collider](https://github.com/Nico-LaFoucate/Collider) with a menu
 entry. It may ask for your password once, to turn on ntsync, which makes the apps much faster. Then
-open **Neutron Collider** and install your apps from its Mud Hut tab.
+open **Collider** and install your apps from its Mud Hut tab.
 
 `neutron update` updates everything and moves your prefixes to the new runtime. A prefix on a
 test build (a build newer than the release, or one you were given to test) stays where it is;

@@ -20469,7 +20469,7 @@ def _install_runtime(args, src_dir=None, version=None):
 
 
 def _collider_desktop_entry(appimage):
-    """Neutron Collider in the application menu. PATH is spelled out because a menu launch may
+    """Collider in the application menu. PATH is spelled out because a menu launch may
     not include ~/.local/bin, and Collider runs `neutron` and `mudhut` from PATH.
     StartupWMClass is Collider's window class (its binary name, as in the AppImage's own
     Collider.desktop): without it GNOME could not tie the window to this entry and showed a gear
@@ -20496,7 +20496,7 @@ def _collider_desktop_entry(appimage):
     path = menu_path(LOCAL_BIN)
     os.makedirs(APPS_DIR, exist_ok=True)
     with open(os.path.join(APPS_DIR, "neutron-collider.desktop"), "w") as f:
-        f.write("[Desktop Entry]\nType=Application\nName=Neutron Collider\n"
+        f.write("[Desktop Entry]\nType=Application\nName=Collider\n"
                 "GenericName=Adobe Creative Cloud\n"
                 "Comment=Install and run Adobe Creative Cloud apps on Linux\n"
                 f"Exec=env {desktop_exec_arg('PATH=' + path)} {desktop_exec_arg(appimage)}\n"
@@ -20509,14 +20509,17 @@ def _collider_desktop_entry(appimage):
 # --- packaged mode: setup's pieces (PACKAGED, near the top) -------------------------------------------------------
 def _ours_collider_entry(path):
     """True when `path` is the Collider menu entry a per-user setup wrote (_collider_desktop_entry: it runs the
-    per-user AppImage). A user's own entry, or the package's, is never ours."""
+    per-user AppImage). A user's own entry, or the package's, is never ours. Setup called it "Neutron Collider" up
+    to 1.0.0-beta.65, so both names count: an entry left behind would hide the package's and start a file that is
+    gone."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError:
         return False
-    return "Name=Neutron Collider" in text and any(
-        l.startswith("Exec=") and "Collider.AppImage" in l for l in text.splitlines())
+    lines = text.splitlines()
+    return any(l in ("Name=Collider", "Name=Neutron Collider") for l in lines) and any(
+        l.startswith("Exec=") and "Collider.AppImage" in l for l in lines)
 
 
 def _per_user_copies():
@@ -21337,7 +21340,7 @@ def setup_done_lines(updating, first):
     terminal: never on `update`, a repeated setup, `--json` (Collider reads that) or `launch`."""
     if updating:
         return []
-    lines = ["Done. Open Neutron Collider from your application menu to install the Adobe apps."]
+    lines = ["Done. Open Collider from your application menu to install the Adobe apps."]
     if first:
         lines.append(SUPPORT_LINE)
     return lines

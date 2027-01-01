@@ -7,7 +7,7 @@
 
 pkgname=neutron-collider
 pkgver=1.0.0beta65
-pkgrel=2
+pkgrel=3
 _cli=1.0.0-beta.65
 _mudhut=0.3.17
 _collider=0.1.27

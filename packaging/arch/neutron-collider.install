@@ -1,6 +1,6 @@
 # ntsync needs no step here: systemd's own pacman hook loads what is new in modules-load.d.
 post_install() {
-  echo ">>> Open Neutron Collider from your app menu and click Set up, or run: neutron setup"
+  echo ">>> Open Collider from your app menu and click Set up, or run: neutron setup"
   echo ">>> Did you already use Neutron without this package? Run this once: /usr/bin/neutron setup"
 }
 
