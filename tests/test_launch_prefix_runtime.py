@@ -193,6 +193,101 @@ class LaunchRuntime(unittest.TestCase):
         self.assertFalse(c["ok"])                                        # no entry names a runtime: launch refuses
         self.assertIn("neutron prefix provision", c["detail"])
 
+    # --- An update stopped between Wine's stamp and the menu entries (lab, 2026-12-28): the entries name the old runtime ---
+    def cut_off(self, marker=True):
+        """On 257 by its stamp, its menu entry still on 256, which is what starts it."""
+        os.environ["NEUTRON_WINE_VERSION"] = "11.10-256"
+        cli = self.load()
+        self.set_up_prefix(STAMPS["11.10-257"], ["11.10-256"])
+        if marker:
+            cli._mark_provision_incomplete(self.prefix, True, "11.10-257")
+        return cli
+
+    def test_a_cut_off_update_is_named_at_launch(self):
+        for marker in (True, False):                # False: a CLI from before the marker
+            self.cut_off(marker)
+            out = self.launch()
+            self.assertTrue(out["setup_incomplete"])
+            self.assertIn("stopped before it was finished", out["reason"])
+            self.assertIn("`neutron update`", out["fix"])
+            self.assertNotIn("RE-STAMP", out["reason"])
+            shutil.rmtree(self.prefix)
+
+    def test_a_setup_running_right_now_is_not_called_cut_off(self):
+        cli = self.cut_off()
+        with mock.patch.object(cli, "_locked_elsewhere", return_value=True):
+            self.assertIn("is updating this prefix", self.launch()["reason"])
+            with mock.patch.object(cli, "lib32_problem", return_value=None):
+                self.assertNotIn("setup-finished", [c["name"] for c in cli.doctor_checks(self.prefix)])
+
+    def test_doctor_names_a_cut_off_update_once(self):
+        self.cut_off()
+        for pin in ("11.10-256", "11.10-257"):       # the entries not written yet, and written
+            os.environ["NEUTRON_WINE_VERSION"] = pin
+            cli = self.load()
+            with mock.patch.object(cli, "lib32_problem", return_value=None):
+                checks = {c["name"]: c for c in cli.doctor_checks(self.prefix)}
+            self.assertFalse(checks["setup-finished"]["ok"])
+            self.assertIn("neutron update", checks["setup-finished"]["detail"])
+            self.assertTrue(checks.get("runtime-prefix-stamp", {"ok": True})["ok"])
+        cli._mark_provision_incomplete(self.prefix, False)          # finished, on 257
+        with mock.patch.object(cli, "lib32_problem", return_value=None):
+            self.assertNotIn("setup-finished", [c["name"] for c in cli.doctor_checks(self.prefix)])
+
+    def ctrl_c(self, *argv, half=True):
+        """What `neutron ARGV` says when Ctrl+C ends it: (exit code, stdout, the log's text)."""
+        cli, out, said = self.cli, io.StringIO(), []
+
+        def stopped(*_a, **_k):
+            raise KeyboardInterrupt
+        with mock.patch.object(cli, "cmd_setup", stopped), mock.patch.object(cli, "_lock_folder", stopped), \
+                mock.patch.object(cli, "cmd_version", stopped), mock.patch.object(cli, "log", said.append), \
+                mock.patch.object(cli, "neutron_prefixes", lambda: [self.prefix] if half else []), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.main(list(argv))
+        return rc, out.getvalue(), " ".join(said)
+
+    def test_ctrl_c_says_what_is_half_done_and_how_to_finish(self):
+        cli = self.cut_off()
+        os.environ.pop("NEUTRON_WINE_VERSION")
+        rc, out, said = self.ctrl_c("update")
+        self.assertEqual((rc, out), (cli.EX_FAIL, ""))
+        self.assertIn("Half done: %s." % self.prefix, said)
+        self.assertIn("Run `neutron update` again", said)
+        self.assertIn("`neutron update --runtime-version 11.10-257`",
+                      self.ctrl_c("update", "--runtime-version", "11.10-257")[2])
+        self.assertIn("Run `neutron update`", self.ctrl_c("prefix", "provision", self.prefix)[2])
+        rc, out, said = self.ctrl_c("--json", "update")
+        self.assertEqual((said, json.loads(out)["interrupted"], json.loads(out)["ok"]), ("", True, False))
+        cli._mark_provision_incomplete(self.prefix, False)
+        said = self.ctrl_c("update")[2]
+        self.assertNotIn("Half done", said)
+        self.assertIn("Run `neutron update` again", said)
+
+    def test_ctrl_c_in_any_other_command_says_nothing(self):
+        cli = self.cut_off()
+
+        def stopped(_args):
+            raise KeyboardInterrupt
+        with mock.patch.object(cli, "cmd_doctor", stopped), mock.patch.object(cli, "log") as log:
+            self.assertEqual(cli.main(["doctor"]), cli.EX_FAIL)
+        log.assert_not_called()
+
+    # --- `neutron --version`: a Collider put there by hand (2026-12-30: it said 0.1.21 for 0.1.27) ------------------------
+    def test_version_names_the_collider_that_is_there(self):
+        cli = self.load()
+        os.makedirs(os.path.dirname(cli.NEUTRON_INSTALLED_JSON), exist_ok=True)
+        with open(cli.NEUTRON_INSTALLED_JSON, "w") as f:
+            json.dump({"collider": "0.1.21"}, f)
+        self.assertEqual(cli.version_info()["collider"], "0.1.21")      # none there, or one that does not answer
+        os.makedirs(cli.NEUTRON_COLLIDER_DIR, exist_ok=True)
+        app = os.path.join(cli.NEUTRON_COLLIDER_DIR, "Collider.AppImage")
+        for text, want in (("Collider 0.1.28", "0.1.28"), ("dlopen(): error loading libfuse.so.2", "0.1.21")):
+            with open(app, "w") as f:
+                f.write("#!/bin/sh\necho '%s'\n" % text)
+            os.chmod(app, 0o755)
+            self.assertEqual(cli.version_info()["collider"], want)
+
     def test_a_wine_tools_refusal_names_the_command_that_opens_it(self):
         cli = self.load()
         self.set_up_prefix(STAMPS["11.10-256"])

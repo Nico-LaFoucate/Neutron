@@ -9141,6 +9141,32 @@ def _provision_cut_off(prefix):
     return "" if on and any(v not in on for v in _menu_pins(prefix)) else None
 
 
+CUT_OFF_REASON = "the last setup or update of this prefix was stopped before it was finished"
+CUT_OFF_FIX = "Run `neutron update`: it finishes it. Your apps, settings and files are not touched."
+
+
+def _interrupted_text(args):
+    """What Ctrl+C says for a command that sets things up, or None for every other command. It names the prefixes that
+    are half done: their apps may refuse to start until the setup is finished."""
+    if args.cmd in ("setup", "update"):
+        again = "neutron " + args.cmd
+        if getattr(args, "runtime_version", None):
+            again += " --runtime-version " + args.runtime_version
+    elif args.cmd == "prefix" and getattr(args, "func", None) is cmd_prefix_provision:
+        again = "neutron update"
+    else:
+        return None
+    half = [p for p in neutron_prefixes() if _provision_incomplete(p)]
+    until = time.monotonic() + 2                       # the same Ctrl+C is ending update's own child, which holds the lock
+    while any(_locked_elsewhere(p) for p in half) and time.monotonic() < until:
+        time.sleep(0.1)
+    half = [p for p in half if not _locked_elsewhere(p)]       # still locked: another command is at work in it
+    text = "stopped before it was finished. "
+    if half:
+        text += "Half done: %s. The apps in there may not start until it is finished. " % ", ".join(half)
+    return text + "Run `%s` again to finish it. Your apps, settings and files are not touched." % again
+
+
 def _mark_provision_incomplete(prefix, incomplete, version=None):
     """`version`: the runtime the prefix is being set up for, for _provision_cut_off."""
     path = os.path.join(prefix, PROVISION_INCOMPLETE)
@@ -11960,6 +11986,10 @@ def cmd_launch(args):
     # releases on purpose, so several runtimes share one and stamp-derived resolution silently
     # picks the wrong one -- that is what voided the first Animate test. Detect, explain, stop.
     mismatch = stamp_mismatch(prefix, wine)
+    if mismatch and not args.allow_restamp and _provision_cut_off(prefix) is not None:
+        die({"launched": False,                        # Collider shows the reason only
+             "reason": CUT_OFF_REASON + ", so its apps can't start yet. Update Neutron to finish it", "fix": CUT_OFF_FIX,
+             "setup_incomplete": True, **mismatch}, EX_FAIL, args.json)
     if mismatch and not args.allow_restamp:
         also = mismatch["prefix_runtimes"]
         on = max([v for v in _menu_pins(prefix) if v in also] or also, key=_runtime_version_key, default=None)
@@ -15042,7 +15072,14 @@ def doctor_checks(prefix_arg=None):
                 pass
             _mm = stamp_mismatch(prefix, _wine)
             _menu = _menu_runtime(prefix) if _mm is not None else None
-            if _menu:
+            # Not while another command is setting it up right now.
+            _cut = (_provision_incomplete(prefix) or _mm is not None and not _menu
+                    and _provision_cut_off(prefix) is not None) and not _locked_elsewhere(prefix)
+            if _cut:
+                check("setup-finished", False, CUT_OFF_REASON + ". " + CUT_OFF_FIX)
+            if _cut and _mm is not None:
+                pass                                   # the stamp is part of the same half-done setup
+            elif _menu:
                 check("runtime-prefix-stamp", True, "this prefix is kept on neutron-wine %s, which its menu entries and "
                       "every launch use (the newest installed is %s)" % (_menu[0], os.path.basename(_mm["runtime"])))
             elif _mm is not None:
@@ -15418,7 +15455,9 @@ def version_info():
            "neutron_wine": _runtime_version_of(wine),
            "neutron_wine_installed": _installed_runtime_versions(),
            "mudhut": mudhut or (pkg_versions.get("mudhut") if PACKAGED else installed.get("mudhut")),
-           "collider": pkg_versions.get("collider") if PACKAGED else installed.get("collider")}
+           # Collider says its own version: the record names what Neutron installed last, not a file put there by hand.
+           "collider": pkg_versions.get("collider") if PACKAGED else
+           _piece_version("Collider", os.path.join(NEUTRON_COLLIDER_DIR, "Collider.AppImage")) or installed.get("collider")}
     if PACKAGED:
         out["installed_by"] = packaged_info()
     return out
@@ -22387,6 +22426,15 @@ def main(argv=None):
     except BrokenPipeError:
         return EX_OK
     except KeyboardInterrupt:
+        try:
+            reason = _interrupted_text(args)
+        except (Exception, KeyboardInterrupt):        # a second Ctrl+C: just stop
+            reason = None
+        if reason and getattr(args, "json", False):
+            emit({"ok": False, "reason": reason, "interrupted": True, "error_code": EX_FAIL}, True)
+        elif reason:
+            print(file=sys.stderr)                     # the terminal's own ^C stands at the start of the line
+            log(reason)
         return EX_FAIL
     except subprocess.TimeoutExpired as e:
         # A Wine command that never finished is a stuck prefix, not a bug in the CLI, and it ended in a traceback
