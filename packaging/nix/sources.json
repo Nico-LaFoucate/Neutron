@@ -1,12 +1,12 @@
 {
   "_comment": "The released files that every package installs (the flake here, ../arch and ../debian through ../sources.py). Rewritten by the release automation after the owner's approval (packaging/nix/update-sources.py); hashes are the sha256 GitHub publishes for each asset (SRI form). Nothing else is downloaded by the build.",
   "package": {
-    "revision": 3
+    "revision": 1
   },
   "cli": {
-    "version": "1.0.0-beta.65",
-    "url": "https://github.com/Nico-LaFoucate/Neutron/releases/download/v1.0.0-beta.65/neutron",
-    "hash": "sha256-LGaMs0IykSjt7GS83Kry6IHaPuNFML5WZuCjIGNVQZc="
+    "version": "1.0.0-beta.66",
+    "url": "https://github.com/Nico-LaFoucate/Neutron/releases/download/v1.0.0-beta.66/neutron",
+    "hash": "sha256-2ZlEt+5rhGXRumx7sdGih3qX1FtAM93fc9FqlSLQzGU="
   },
   "mudhut": {
     "version": "0.3.17",
