@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+  echo "Your apps, their settings and the downloaded Wine runtime stay in your home folder."
+  echo "To remove those too, install this package again and run: neutron uninstall"
+fi

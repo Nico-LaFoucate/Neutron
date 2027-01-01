@@ -1,0 +1,10 @@
+# ntsync needs no step here: systemd's own pacman hook loads what is new in modules-load.d.
+post_install() {
+  echo ">>> Open Neutron Collider from your app menu and click Set up, or run: neutron setup"
+  echo ">>> Did you already use Neutron without this package? Run this once: /usr/bin/neutron setup"
+}
+
+pre_remove() {
+  echo ">>> Your apps, their settings and the downloaded Wine runtime stay in your home folder."
+  echo ">>> To remove those too, run this BEFORE you remove the package: neutron uninstall"
+}

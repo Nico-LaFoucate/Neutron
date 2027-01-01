@@ -1,0 +1,7 @@
+post_install() {
+  # Not on a system image where pacman's own key store was never set up.
+  if [ -s /etc/pacman.d/gnupg/trustdb.gpg ]; then
+    pacman-key --populate neutron
+  fi
+}
+post_upgrade() { post_install; }

@@ -5,7 +5,9 @@ by hand:
 
     python3 packaging/nix/update-sources.py --cli v1.0.0-beta.51 --mudhut v0.3.14 --collider v0.1.21
 
-A part left out keeps its current entry. GITHUB_TOKEN, when set, is sent (higher API rate limit)."""
+A part left out keeps its current entry. "package"/"revision" (Arch's pkgrel, Debian's revision) starts at 1 with every
+new CLI version and goes up by one when only Mud Hut or Collider changed. Run `sources.py pkgbuild` afterwards.
+GITHUB_TOKEN, when set, is sent (higher API rate limit)."""
 import argparse
 import base64
 import json
@@ -50,10 +52,15 @@ def main():
     args = ap.parse_args()
     with open(args.file, encoding="utf-8") as f:
         data = json.load(f)
+    before = {part: dict(data[part]) for part in PARTS}
     for part in PARTS:
         tag = getattr(args, part)
         if tag:
             data[part] = entry(part, tag)
+    if data["cli"]["version"] != before["cli"]["version"]:
+        data["package"] = {"revision": 1}
+    elif any(data[part] != before[part] for part in PARTS):
+        data["package"] = {"revision": data.get("package", {}).get("revision", 1) + 1}
     with open(args.file, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")

@@ -1,0 +1,60 @@
+# Maintainer: Neutron Project <https://neutronproject.org>
+# Neutron for Arch Linux and its relatives (CachyOS, EndeavourOS, Manjaro). Needs the [multilib] repository.
+# Repackages Neutron's released files and compiles nothing. The Wine runtime, Microsoft's components and Adobe's files are
+# not in this package: `neutron setup` downloads them into the user's home folder.
+# The lines from pkgver to _sha_collider come from ../nix/sources.json (python3 packaging/sources.py pkgbuild).
+# build.sh builds it for our own repository; build.sh --aur writes the folder for the AUR (neutron-collider-bin).
+
+pkgname=neutron-collider
+pkgver=1.0.0beta65
+pkgrel=2
+_cli=1.0.0-beta.65
+_mudhut=0.3.17
+_collider=0.1.27
+_sha_cli=2c668cb342329128edec64bcdcaaf2e881da3ee34530be5666e0a32063554197
+_sha_mudhut=879bc34e08b4241013603af1c43760b99b9efd0806fff35a26bf36927f22f6f2
+_sha_collider=f0b58874dac9afb3f2d32827936bc2202efc347d04961c6db89010298e98f780
+pkgdesc="Neutron: run Adobe Creative Cloud apps on Linux (CLI, Mud Hut, Collider). Not affiliated with Adobe"
+arch=('x86_64')
+url="https://neutronproject.org"
+license=('LGPL-2.1-or-later' 'Apache-2.0')
+depends=(
+  python bash cabextract xdg-utils hicolor-icon-theme desktop-file-utils shared-mime-info
+  # 32-bit libraries of the Wine runtime (LIB32_LIBS in the CLI), from [multilib]
+  lib32-glibc lib32-wayland lib32-libxkbcommon lib32-freetype2 lib32-fontconfig lib32-gnutls
+  lib32-libx11 lib32-libxext lib32-libxcb lib32-libxrender lib32-libxrandr lib32-libxi
+  lib32-libxcursor lib32-libxfixes lib32-libxcomposite
+  # the same in 64-bit, and what Collider takes from the system
+  glibc gcc-libs wayland libxkbcommon freetype2 fontconfig gnutls
+  libx11 libxext libxcb libxrender libxrandr libxi libxcursor libxfixes libxcomposite
+  vulkan-icd-loader libglvnd mesa libdrm expat fribidi harfbuzz gmp libgpg-error e2fsprogs zlib
+  ttf-font   # any font: without one Collider's window has no text
+)
+optdepends=(
+  'lib32-mesa: 32-bit programs that draw in 3D'
+  'lib32-vulkan-icd-loader: 32-bit programs that draw in 3D'
+  'vulkan-tools: graphics card details in neutron doctor'
+  'rocm-opencl-runtime: Premiere Pro GPU acceleration on AMD'
+  'intel-compute-runtime: OpenCL on Intel GPUs'
+  'intel-media-driver: hardware video on Intel GPUs'
+)
+provides=()
+conflicts=('neutron-collider-bin' 'neutron')   # neutron: a programming language in the AUR, also /usr/bin/neutron
+options=('!strip' '!debug')                    # the files we tested, unchanged
+install=neutron-collider.install
+source=(
+  "neutron-$_cli::https://github.com/Nico-LaFoucate/Neutron/releases/download/v$_cli/neutron"
+  "mudhut-$_mudhut::https://github.com/Nico-LaFoucate/Mud-Hut/releases/download/v$_mudhut/mudhut"
+  "Collider-$_collider.AppImage::https://github.com/Nico-LaFoucate/Collider/releases/download/v$_collider/Collider-x86_64.AppImage"
+  packaged.json neutron-collider.desktop neutron-collider.sh neutron-ntsync.conf layout.sh
+)
+noextract=("Collider-$_collider.AppImage")
+sha256sums=("$_sha_cli" "$_sha_mudhut" "$_sha_collider"
+            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')   # files of this recipe itself
+
+package() {
+  ln -sf "neutron-$_cli" neutron
+  ln -sf "mudhut-$_mudhut" mudhut
+  ln -sf "Collider-$_collider.AppImage" Collider-x86_64.AppImage
+  bash layout.sh "$srcdir" "$pkgdir"
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+  # ntsync (Wine's fast synchronization) loads at every start of the computer from now on; this turns it on right away.
+  modprobe -q ntsync 2>/dev/null || true
+  if [ -z "$2" ]; then
+    echo "Open Neutron Collider from your app menu and click Set up, or run: neutron setup"
+    echo "Did you already use Neutron without this package? Run this once: /usr/bin/neutron setup"
+  fi
+fi

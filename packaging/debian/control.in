@@ -1,0 +1,28 @@
+Package: neutron-collider
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Neutron Project <@MAINTAINER@>
+Installed-Size: @SIZE@
+Section: graphics
+Priority: optional
+Homepage: https://neutronproject.org
+Depends: python3, cabextract, xdg-utils, hicolor-icon-theme, desktop-file-utils, shared-mime-info, kmod,
+ libc6:i386, libwayland-client0:i386, libwayland-egl1:i386, libxkbcommon0:i386, libxkbregistry0:i386,
+ libfreetype6:i386, libfontconfig1:i386, libgnutls30t64:i386, libx11-6:i386, libxext6:i386, libxcb1:i386,
+ libxcb-randr0:i386, libxrender1:i386, libxrandr2:i386, libxi6:i386, libxcursor1:i386, libxfixes3:i386,
+ libxcomposite1:i386,
+ libc6 (>= 2.39), libgcc-s1, libstdc++6, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0,
+ libxkbregistry0, libfreetype6, libfontconfig1, libgnutls30t64, libx11-6, libx11-xcb1, libxext6, libxcb1,
+ libxcb-randr0, libxrender1, libxrandr2, libxi6, libxcursor1, libxfixes3, libxcomposite1, libvulkan1, libgl1, libegl1,
+ libgbm1, libdrm2, libexpat1, libfribidi0, libharfbuzz0b, libgmp10, libgpg-error0, libcom-err2, zlib1g
+Recommends: neutron-repository, mesa-vulkan-drivers, vulkan-tools
+Suggests: libgl1:i386, libegl1:i386, libgl1-mesa-dri:i386, libvulkan1:i386, mesa-vulkan-drivers:i386
+Description: run Adobe Creative Cloud apps on Linux (CLI, Mud Hut, Collider)
+ The neutron command, the Mud Hut installer and Collider, the app. Neutron's Wine
+ runtime and Microsoft's components are not in this package: "neutron setup", or
+ Set up in Collider, downloads them into your home folder.
+ .
+ You need your own licensed Adobe apps. Neutron contains no Adobe code and is not
+ affiliated with or endorsed by Adobe.
+ .
+ Needs 32-bit libraries: sudo dpkg --add-architecture i386

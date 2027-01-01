@@ -125,7 +125,7 @@ symlinkJoin {
       folder when you run `neutron setup`; removing the package leaves them there (run `neutron uninstall` first).
     '';
     homepage = "https://neutronproject.org";
-    license = with lib.licenses; [ lgpl21Only asl20 ];   # CLI LGPL-2.1; Mud Hut and Collider Apache-2.0
+    license = with lib.licenses; [ lgpl21Plus asl20 ];   # CLI LGPL-2.1 or later; Mud Hut and Collider Apache-2.0
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
     platforms = [ "x86_64-linux" ];
     mainProgram = "neutron-collider";

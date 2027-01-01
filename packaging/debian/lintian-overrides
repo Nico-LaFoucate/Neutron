@@ -1,0 +1,9 @@
+# Neutron's released files, unchanged, from our own repository and not from Debian's archive.
+neutron-collider: dir-or-file-in-opt *
+neutron-collider: embedded-library *
+neutron-collider: hardening-no-pie *
+neutron-collider: library-not-linked-against-libc *
+neutron-collider: no-manual-page *
+neutron-collider: script-not-executable *
+neutron-collider: shared-library-lacks-prerequisites *
+neutron-collider: unstripped-binary-or-object *

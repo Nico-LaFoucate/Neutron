@@ -1,0 +1,22 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Neutron
+Source: https://github.com/Nico-LaFoucate/Neutron
+Comment: Assembled from the files released at github.com/Nico-LaFoucate (Neutron, Mud-Hut, Collider).
+ .
+ /opt/neutron-collider also holds the libraries that Collider was built with (WebKitGTK, GTK and what they
+ need), unchanged from Ubuntu 24.04 except for a two-byte fix in WebKitGTK. Their licenses and source code:
+ https://packages.ubuntu.com/noble/
+
+Files: *
+Copyright: the Neutron authors
+License: LGPL-2.1+
+
+Files: usr/bin/mudhut opt/neutron-collider/*
+Copyright: the Neutron authors
+License: Apache-2.0
+
+License: LGPL-2.1+
+ On Debian systems, the full text is in /usr/share/common-licenses/LGPL-2.1.
+
+License: Apache-2.0
+ On Debian systems, the full text is in /usr/share/common-licenses/Apache-2.0.

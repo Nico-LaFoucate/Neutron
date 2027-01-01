@@ -1,0 +1,18 @@
+# Maintainer: Neutron Project <https://neutronproject.org>
+# The public key of Neutron's own pacman repository. A new signing key reaches everyone through an update of this package.
+# Built by ../../repo/build-repo-packages.sh, which puts neutron.gpg and neutron-trusted beside this file.
+pkgname=neutron-keyring
+pkgver=${KEYRING_VERSION:?}
+pkgrel=1
+pkgdesc="The key that signs Neutron's package repository"
+arch=('any')
+url="https://neutronproject.org"
+license=('LGPL-2.1-or-later')
+options=('!debug')
+install=neutron-keyring.install
+source=(neutron.gpg neutron-trusted)
+sha256sums=('SKIP' 'SKIP')
+
+package() {
+  install -Dm644 -t "$pkgdir/usr/share/pacman/keyrings" neutron.gpg neutron-trusted
+}
