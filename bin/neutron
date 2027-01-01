@@ -362,12 +362,33 @@ def boot_gpu_vendor(sysfs="/sys/class/drm"):
     return None
 
 
-def nvidia_render_offload(gpus, boot_vendor):
+def monitor_gpu_vendors(sysfs="/sys/class/drm"):
+    """PCI vendors of the GPUs that have a monitor connected (a laptop's own screen counts, also with the lid closed).
+    Empty when no connector says "connected" or none can be read. Reading `status` does not wake or probe the GPU."""
+    vendors = set()
+    for path in glob.glob(os.path.join(sysfs, "card[0-9]*-*", "status")):
+        card = os.path.basename(os.path.dirname(path)).split("-", 1)[0]
+        try:
+            with open(path) as f:
+                if f.read().strip() != "connected":
+                    continue
+            with open(os.path.join(sysfs, card, "device", "vendor")) as f:
+                vendors.add(f.read().strip().lower())
+        except OSError:
+            continue
+    return vendors
+
+
+def nvidia_render_offload(gpus, boot_vendor, monitors=()):
     """True when NVIDIA must render for a desktop another vendor's GPU drives (PRIME render offload):
     a hybrid machine whose boot GPU is not the NVIDIA one. A desktop that runs its monitors on NVIDIA
     with the CPU's iGPU also enabled boots on NVIDIA and keeps the NVIDIA-only environment. With no
-    boot_vga anywhere, a hybrid machine is assumed to be a laptop."""
-    return nvidia_hybrid(gpus) and boot_vendor != NVIDIA_PCI_VENDOR
+    boot_vga anywhere, a hybrid machine is assumed to be a laptop.
+    `monitors` = monitor_gpu_vendors(). One that boots on NVIDIA but has every monitor on the other GPU offloads too
+    (GitHub Neutron#123, 2027-01-01: RTX 5070 as the boot GPU, all monitors on an RX 6400, KDE Wayland: After Effects'
+    Composition viewer stayed black until __NV_PRIME_RENDER_OFFLOAD=1 was set by hand)."""
+    return nvidia_hybrid(gpus) and (boot_vendor != NVIDIA_PCI_VENDOR or
+                                    bool(monitors) and NVIDIA_PCI_VENDOR not in monitors)
 
 
 NVIDIA_PROC_GPUS = "/proc/driver/nvidia/gpus"   # one entry per GPU NVIDIA's own driver has bound
@@ -629,10 +650,10 @@ def _apply_gl_vendor_env(env, gpus):
     # Wine's EGL got no configs at all ("Failed to get any configs from eglChooseConfig"), so no
     # OpenGL context, and Premiere's CUDA renderer never delivered a frame: black Program
     # Monitor, Export never opened. Only hybrid machines whose desktop runs on the other GPU get
-    # it (nvidia_render_offload); NVIDIA-only machines, and desktops that boot on NVIDIA with an
-    # iGPU also enabled, keep the environment they were tested with (it was harmless on
+    # it (nvidia_render_offload); NVIDIA-only machines, and desktops that boot on NVIDIA and have a monitor on
+    # it with an iGPU also enabled, keep the environment they were tested with (it was harmless on
     # NVIDIA-only too, 2026-10-13).
-    if nvidia_render_offload(gpus, boot_gpu_vendor()):
+    if nvidia_render_offload(gpus, boot_gpu_vendor(), monitor_gpu_vendors()):
         env.setdefault("__NV_PRIME_RENDER_OFFLOAD", "1")
     return True
 
