@@ -6,14 +6,14 @@
 # build.sh builds it for our own repository; build.sh --aur writes the folder for the AUR (neutron-collider-bin).
 
 pkgname=neutron-collider
-pkgver=1.0.0beta66
+pkgver=1.0.0beta67
 pkgrel=1
-_cli=1.0.0-beta.66
+_cli=1.0.0-beta.67
 _mudhut=0.3.17
-_collider=0.1.27
-_sha_cli=d99944b7ee6b8465d1ba6c7bb1d1a2877a97d45b4033dddf73d16a9522d0cc65
+_collider=0.1.28
+_sha_cli=f65ef72df1a667bc325081a45a70305bd4f3232e59a4f6006ad5b2b12c73c89f
 _sha_mudhut=879bc34e08b4241013603af1c43760b99b9efd0806fff35a26bf36927f22f6f2
-_sha_collider=f0b58874dac9afb3f2d32827936bc2202efc347d04961c6db89010298e98f780
+_sha_collider=91e566c342956eab03619ce817dda290a4a049063b6d4250ab5d8a82939d8c15
 pkgdesc="Neutron: run Adobe Creative Cloud apps on Linux (CLI, Mud Hut, Collider). Not affiliated with Adobe"
 arch=('x86_64')
 url="https://neutronproject.org"

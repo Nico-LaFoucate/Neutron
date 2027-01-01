@@ -4,9 +4,9 @@
     "revision": 1
   },
   "cli": {
-    "version": "1.0.0-beta.66",
-    "url": "https://github.com/Nico-LaFoucate/Neutron/releases/download/v1.0.0-beta.66/neutron",
-    "hash": "sha256-2ZlEt+5rhGXRumx7sdGih3qX1FtAM93fc9FqlSLQzGU="
+    "version": "1.0.0-beta.67",
+    "url": "https://github.com/Nico-LaFoucate/Neutron/releases/download/v1.0.0-beta.67/neutron",
+    "hash": "sha256-9l73LfGmZ7wyUIGkWnAwW9TzIy5ZpPYAatWysSxzyJ8="
   },
   "mudhut": {
     "version": "0.3.17",
@@ -14,8 +14,8 @@
     "hash": "sha256-h5vDTgi0JBATYDrxxDdguZue/QgG//NaJr82kn8i9vI="
   },
   "collider": {
-    "version": "0.1.27",
-    "url": "https://github.com/Nico-LaFoucate/Collider/releases/download/v0.1.27/Collider-x86_64.AppImage",
-    "hash": "sha256-8LWIdNrJr7Py0ygnk2vCIC78NH0ElhxtuJAQKY6Y94A="
+    "version": "0.1.28",
+    "url": "https://github.com/Nico-LaFoucate/Collider/releases/download/v0.1.28/Collider-x86_64.AppImage",
+    "hash": "sha256-keVmw0KVbqsDYZzoF92ikKSgSQY7bUJQq12KgpOdjBU="
   }
 }
