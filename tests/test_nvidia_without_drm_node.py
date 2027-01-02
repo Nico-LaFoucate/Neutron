@@ -262,7 +262,7 @@ class LaunchLogHeader(Base):
 
     def test_launch_uses_it(self):
         import inspect
-        self.assertIn("launch_log_gpus(gpus, env, boot_gpu_vendor())", inspect.getsource(N.cmd_launch))
+        self.assertIn("launch_log_gpus(gpus, env, boot_gpu_vendor(), desktop_gpu_vendor()", inspect.getsource(N.cmd_launch))
 
 
 class Doctor(unittest.TestCase):
