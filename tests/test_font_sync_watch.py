@@ -128,8 +128,88 @@ class Watch(unittest.TestCase):
             with mock.patch.dict(os.environ, {N.FONT_SYNC_GATE: "0"}):
                 N._start_font_sync_watch(self.prefix, 1)
             self.assertEqual(start.call_count, 0)
+            # never synced: an open app must not get every font at once; first_font_sync does it at the next start
+            N._start_font_sync_watch(self.prefix, 1)
+            self.assertEqual(start.call_count, 0)
+            self.listing()
             N._start_font_sync_watch(self.prefix, 1)
             self.assertEqual(start.call_count, 1)
+
+    # --- the first sync, before the app ---
+
+    def sync_dir(self, *parts):
+        d = os.path.join(self.prefix, "drive_c", "users", "artist", "AppData", "Roaming", "Adobe", "CoreSync", "plugins",
+                         "livetype", *parts)
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def listing(self, *fonts):
+        """Core Sync's list: (id, expired) each."""
+        with open(os.path.join(self.sync_dir("c"), "entitlements.xml"), "w") as f:
+            f.write("<typekitSyncState><fonts>%s</fonts></typekitSyncState>" % "".join(
+                "<font><id>%s</id><properties><installState>OS</installState><expiredAt>%s</expiredAt></properties></font>"
+                % (i, "2026-01-01" if old else "") for i, old in fonts))
+
+    def font(self, fid, folder="r"):
+        open(os.path.join(self.sync_dir(folder), fid), "w").close()
+
+    def install(self, signed_in=True):
+        base = os.path.join(self.prefix, "drive_c", "Program Files (x86)")
+        for parts in (("Common Files", "Adobe", "Adobe Desktop Common", "ADS", "Adobe Desktop Service.exe"),
+                      ("Adobe", "Adobe Sync", "CoreSync", "CoreSync.exe")):
+            f = os.path.join(base, *parts)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, "w").close()
+        oobe = os.path.join(self.prefix, "drive_c", "users", "artist", "AppData", "Local", "Adobe", "OOBE")
+        os.makedirs(oobe, exist_ok=True)
+        open(os.path.join(oobe, "com.adobe.acc.container.default.prefs"), "w").close()
+        if signed_in:
+            open(os.path.join(oobe, "com.adobe.acc.0123456789ABCDEF01234567@AdobeID.prefs"), "w").close()
+
+    def first(self, *steps, watch_for=3.0):
+        self.later(*steps)
+        with mock.patch.object(N, "_start_adobe_daemons") as start:
+            got = N.first_font_sync("wine", self.prefix, {}, poll=0.02, watch_for=watch_for)
+        self.assertEqual([os.path.basename(d) for d in start.call_args.args[3]], ["Adobe Desktop Service.exe"])
+        return got
+
+    def test_first_sync_is_due_once_when_signed_in(self):
+        self.assertFalse(N.first_font_sync_due(self.prefix))            # no Adobe service
+        self.install(signed_in=False)
+        self.assertFalse(N.first_font_sync_due(self.prefix))            # never signed in
+        self.install()
+        self.assertTrue(N.first_font_sync_due(self.prefix))
+        with mock.patch.dict(os.environ, {N.FONT_SYNC_GATE: "0"}):
+            self.assertFalse(N.first_font_sync_due(self.prefix))
+        self.listing()
+        self.assertFalse(N.first_font_sync_due(self.prefix))            # synced before
+
+    def test_first_sync_waits_for_every_file(self):
+        self.install()
+        self.write(START + CORE + DATA)
+        got = self.first((0.3, lambda: self.listing(("1", False), ("2", False), ("3", True))),
+                         (0.1, lambda: self.font("1")), (0.2, lambda: self.font("2", "w")))
+        self.assertEqual(got, "synced")
+        self.assertTrue(os.path.isfile(os.path.join(self.sync_dir("w"), "2")))
+        self.assertEqual(self.killed, [(CORESYNC, signal.SIGTERM)])
+
+    def test_first_sync_offline_is_tried_again_a_day_later(self):
+        self.install()
+        self.assertEqual(self.first(watch_for=0.2), "no answer")
+        self.assertFalse(N.first_font_sync_due(self.prefix))
+        mark, day = os.path.join(self.prefix, N.FONT_FIRST_SYNC_MARK), 86400
+        os.utime(mark, (time.time() - day - 5,) * 2)
+        self.assertTrue(N.first_font_sync_due(self.prefix))
+
+    def test_first_sync_switched_off_by_the_user(self):
+        self.install()
+        self.write(START + DATA + CORE + OFF)
+        t = time.monotonic()
+        self.assertEqual(self.first(), "off")
+        self.assertLess(time.monotonic() - t, 1)
+        mark = os.path.join(self.prefix, N.FONT_FIRST_SYNC_MARK)
+        os.utime(mark, (time.time() - 2 * 86400,) * 2)
+        self.assertFalse(N.first_font_sync_due(self.prefix))            # not every day
 
 
 if __name__ == "__main__":
