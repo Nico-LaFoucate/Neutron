@@ -27,6 +27,7 @@ DATA = "01/01/27 | [INFO] | ADCS | fetchAndDispatchUserContextData: Complete - d
 ON = "01/01/27 | [INFO] | ADCS | Send Update Preferences to LiveType: ON\n"
 OFF = ON.replace("ON\n", "OFF\n")
 ADS, CORESYNC, OTHER = 101, 102, 103
+NEW, OLD = ("/r/neutron-wine-%s/bin/wine" % v for v in ("11.10-284", "11.10-279.1"))
 
 
 class State(unittest.TestCase):
@@ -121,18 +122,20 @@ class Watch(unittest.TestCase):
                  os.path.join(base, "Adobe", "Adobe Sync", "CoreSync", "CoreSync.exe")]
         with mock.patch.object(N, "_start_detached_watch") as start:
             for n, f in enumerate(files):
-                N._start_font_sync_watch(self.prefix, 1)
+                N._start_font_sync_watch(self.prefix, 1, NEW)
                 self.assertEqual(start.call_count, 0, n)
                 os.makedirs(os.path.dirname(f))
                 open(f, "w").close()
             with mock.patch.dict(os.environ, {N.FONT_SYNC_GATE: "0"}):
-                N._start_font_sync_watch(self.prefix, 1)
+                N._start_font_sync_watch(self.prefix, 1, NEW)
             self.assertEqual(start.call_count, 0)
             # never synced: an open app must not get every font at once; first_font_sync does it at the next start
-            N._start_font_sync_watch(self.prefix, 1)
+            N._start_font_sync_watch(self.prefix, 1, NEW)
             self.assertEqual(start.call_count, 0)
             self.listing()
-            N._start_font_sync_watch(self.prefix, 1)
+            N._start_font_sync_watch(self.prefix, 1, OLD)
+            self.assertEqual(start.call_count, 0)
+            N._start_font_sync_watch(self.prefix, 1, NEW)
             self.assertEqual(start.call_count, 1)
 
     # --- the first sync, before the app ---
@@ -174,15 +177,17 @@ class Watch(unittest.TestCase):
         return got
 
     def test_first_sync_is_due_once_when_signed_in(self):
-        self.assertFalse(N.first_font_sync_due(self.prefix))            # no Adobe service
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))            # no Adobe service
         self.install(signed_in=False)
-        self.assertFalse(N.first_font_sync_due(self.prefix))            # never signed in
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))            # never signed in
         self.install()
-        self.assertTrue(N.first_font_sync_due(self.prefix))
+        self.assertTrue(N.first_font_sync_due(self.prefix, NEW))
+        self.assertTrue(N.first_font_sync_due(self.prefix, "/src/wine/bin/wine"))
+        self.assertFalse(N.first_font_sync_due(self.prefix, OLD))       # its downloads fail after the first font
         with mock.patch.dict(os.environ, {N.FONT_SYNC_GATE: "0"}):
-            self.assertFalse(N.first_font_sync_due(self.prefix))
+            self.assertFalse(N.first_font_sync_due(self.prefix, NEW))
         self.listing()
-        self.assertFalse(N.first_font_sync_due(self.prefix))            # synced before
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))            # synced before
 
     def test_first_sync_waits_for_every_file(self):
         self.install()
@@ -196,10 +201,10 @@ class Watch(unittest.TestCase):
     def test_first_sync_offline_is_tried_again_a_day_later(self):
         self.install()
         self.assertEqual(self.first(watch_for=0.2), "no answer")
-        self.assertFalse(N.first_font_sync_due(self.prefix))
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))
         mark, day = os.path.join(self.prefix, N.FONT_FIRST_SYNC_MARK), 86400
         os.utime(mark, (time.time() - day - 5,) * 2)
-        self.assertTrue(N.first_font_sync_due(self.prefix))
+        self.assertTrue(N.first_font_sync_due(self.prefix, NEW))
 
     def test_first_sync_switched_off_by_the_user(self):
         self.install()
@@ -209,7 +214,7 @@ class Watch(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 1)
         mark = os.path.join(self.prefix, N.FONT_FIRST_SYNC_MARK)
         os.utime(mark, (time.time() - 2 * 86400,) * 2)
-        self.assertFalse(N.first_font_sync_due(self.prefix))            # not every day
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))            # not every day
 
 
 if __name__ == "__main__":

@@ -8002,8 +8002,15 @@ def watch_font_sync(prefix, pid, poll=0.5, watch_for=FONT_SYNC_WATCH_FOR, settle
     return "no answer"
 
 
-def _font_sync_possible(prefix):
-    """Adobe's font service and Core Sync are installed in `prefix`, and the helper is not switched off."""
+FONT_SYNC_MIN_RUNTIME = (11, 10, 284)   # before: winhttp kept a redirect's server, every download after the first failed
+
+
+def _font_sync_possible(prefix, wine):
+    """Adobe's font service and Core Sync are installed in `prefix`, `wine` can download the fonts (a runtime without a
+    number counts: a dev build), and the helper is not switched off."""
+    version = runtime_version_of(wine)
+    if version and version < FONT_SYNC_MIN_RUNTIME:
+        return False
     base = os.path.join(prefix, "drive_c", "Program Files (x86)")
     return os.environ.get(FONT_SYNC_GATE) != "0" and all(os.path.isfile(os.path.join(base, *p)) for p in (
         ("Common Files", "Adobe", "Adobe Desktop Common", "ADS", "Adobe Desktop Service.exe"),
@@ -8025,10 +8032,10 @@ def _font_sync_dir(prefix):
                         "plugins", "livetype")
 
 
-def first_font_sync_due(prefix):
+def first_font_sync_due(prefix, wine):
     """Signed in to Adobe, but Core Sync has never listed this prefix's Adobe Fonts."""
     user = prefix_user(prefix)
-    if (not user or not _font_sync_possible(prefix)
+    if (not user or not _font_sync_possible(prefix, wine)
             or os.path.isfile(os.path.join(_font_sync_dir(prefix), "c", "entitlements.xml"))):
         return False
     oobe = os.path.join(prefix, "drive_c", "users", user, "AppData", "Local", "Adobe", "OOBE")
@@ -8085,10 +8092,10 @@ def first_font_sync(wine, prefix, env, poll=0.5, watch_for=None):
     return "no answer"
 
 
-def _start_font_sync_watch(prefix, pid):
+def _start_font_sync_watch(prefix, pid, wine):
     """watch_font_sync in a detached child, one per prefix. Only where Adobe's font service and Core Sync are installed, and
     only after a first sync: without one, switching it on now would bring every font into the open app at once."""
-    if not (_font_sync_possible(prefix) and os.path.isfile(os.path.join(_font_sync_dir(prefix), "c", "entitlements.xml"))):
+    if not (_font_sync_possible(prefix, wine) and os.path.isfile(os.path.join(_font_sync_dir(prefix), "c", "entitlements.xml"))):
         return
     _start_detached_watch("font-sync-" + _prefix_slug(prefix), "Adobe Fonts sync watch",
                           lambda: watch_font_sync(prefix, pid))
@@ -12453,7 +12460,7 @@ def cmd_launch(args):
 
     # A signed-in prefix whose Adobe Fonts were never fetched: once, before the app (first_font_sync). Best-effort.
     try:
-        if not program and first_font_sync_due(prefix) and not any(is_app for _, _, is_app in _prefix_procs(prefix)):
+        if not program and first_font_sync_due(prefix, wine) and not any(is_app for _, _, is_app in _prefix_procs(prefix)):
             log("Adobe Fonts: fetching your activated fonts for the first time, before the app starts (up to %d s)"
                 % FONT_FIRST_SYNC_FOR)
             log("Adobe Fonts: first sync: %s" % first_font_sync(wine, prefix, env))
@@ -12717,7 +12724,7 @@ def cmd_launch(args):
           **({"notice": "; ".join(_notices)} if _notices else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
     if not program:
-        _start_font_sync_watch(prefix, pid)
+        _start_font_sync_watch(prefix, pid, wine)
     # Not for Wine's own tools (`prefix winecfg` / `prefix regedit`), which are no recorded program.
     if (program and not program.get("link") and not program.get("tool")
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
@@ -12747,7 +12754,7 @@ def _console_session(args, proc, profile, program, prefix, env, log_path, log_fh
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
         _start_program_scheme_watch(prefix, args.app[len("program-"):], proc.pid)
     if not program:
-        _start_font_sync_watch(prefix, proc.pid)
+        _start_font_sync_watch(prefix, proc.pid, wine)
 
     def handoff():
         # A program's Start-menu entry may be a launcher that starts the program and exits 0 (as cmd_launch).
