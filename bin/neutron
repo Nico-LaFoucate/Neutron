@@ -7857,6 +7857,90 @@ def ensure_cloud_fonts(wine, prefix):
     return len(added), len(removed)
 
 
+# Adobe Fonts syncing is switched on by Adobe Desktop Service at the moment Core Sync reports in, and only if the
+# account data is there by then. It starts Core Sync first and fetches the data from the network meanwhile, so the two
+# race. Core Sync is up in 0.3 s here and wins: the service does nothing, syncing stays off and a font the user
+# activates never arrives (GitHub Neutron#99, 2027-01-01). The Creative Cloud app would switch it on later; Neutron runs
+# without it. So when the race was lost, Core Sync is ended ONCE after the data has arrived. The service starts it
+# again by itself within seconds and then decides as it would have: ON, or OFF for a user who turned syncing off.
+# Nothing is being transferred at that moment, because syncing is not on yet. Lab: on in 8 of 8 starts.
+# The service's log is the only place that tells; with other wording (another version) nothing is done.
+FONT_SYNC_GATE = "NEUTRON_FONT_SYNC_START"
+FONT_SYNC_WATCH_FOR = 180       # seconds
+_ADS_EXE = "adobe desktop service.exe"
+
+
+def font_sync_state(text):
+    """What Adobe Desktop Service's log says about its latest start: "decided" (it sent ON or OFF), "missed" (Core Sync
+    reported in, the account data is there, nothing was sent) or None (too early to tell)."""
+    session = text.rsplit("START Adobe Desktop Service", 1)[-1]
+    if "Send Update Preferences to LiveType: " in session:
+        return "decided"
+    if "Inside coreSyncLaunched" in session and "fetchAndDispatchUserContextData: Complete" in session:
+        return "missed"
+    return None
+
+
+def watch_font_sync(prefix, pid, poll=0.5, watch_for=FONT_SYNC_WATCH_FOR, settle=1.0):
+    """End Core Sync once if Adobe Desktop Service missed switching Adobe Fonts syncing on (see FONT_SYNC_GATE). Runs
+    until the service has decided, the app (pid) is gone or `watch_for` seconds are over. Returns what happened."""
+    path = os.path.join(prefix, "drive_c", "users", prefix_user(prefix) or "", "AppData", "Local", "Temp",
+                        "CreativeCloud", "ACC", "ACC.log")
+
+    def running(name):
+        return [p for p, _, _ in _prefix_procs(prefix) if os.path.basename(_proc_win_exe(p)).lower() == name]
+
+    def read():
+        """The log from `skip` on; from its beginning when it was started afresh meanwhile."""
+        try:
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                f.seek(skip if size >= skip else 0)
+                return f.read().decode("utf-16-le", "replace")
+        except OSError:
+            return ""
+
+    # An earlier start's lines say nothing about a service that is not running yet.
+    skip = 0
+    if not running(_ADS_EXE):
+        try:
+            skip = os.path.getsize(path) & ~1
+        except OSError:
+            pass
+    started, end = _proc_start_time(pid), time.monotonic() + watch_for
+    while time.monotonic() < end:
+        state = font_sync_state(read())
+        if state == "missed":
+            time.sleep(settle)                              # the report and its answer are a few ms apart
+            state = font_sync_state(read())
+        if state == "decided":
+            return state
+        if state == "missed" and running(_ADS_EXE):
+            victims = running("coresync.exe")
+            for p in victims:
+                try:
+                    os.kill(p, signal.SIGTERM)
+                except OSError:
+                    pass
+            if victims:
+                return "restarted"
+        if started is None or _proc_start_time(pid) != started:
+            return "app closed"
+        time.sleep(poll)
+    return "no answer"
+
+
+def _start_font_sync_watch(prefix, pid):
+    """watch_font_sync in a detached child, one per prefix. Only where Adobe's font service and Core Sync are installed."""
+    base = os.path.join(prefix, "drive_c", "Program Files (x86)")
+    if os.environ.get(FONT_SYNC_GATE) == "0" or not all(os.path.isfile(os.path.join(base, *p)) for p in (
+            ("Common Files", "Adobe", "Adobe Desktop Common", "ADS", "Adobe Desktop Service.exe"),
+            ("Adobe", "Adobe Sync", "CoreSync", "CoreSync.exe"))):
+        return
+    _start_detached_watch("font-sync-" + _prefix_slug(prefix), "Adobe Fonts sync watch",
+                          lambda: watch_font_sync(prefix, pid))
+
+
 def ensure_lightroom_system_dpi(wine, prefix):
     """Give Lightroom Classic in `prefix` Windows' "System" high-DPI override (see LRC_LAYERS_FLAGS).
 
@@ -12470,6 +12554,8 @@ def cmd_launch(args):
           "pid": pid, "gpu_mode": gpu_mode, "display": display_mode,
           **({"notice": "; ".join(_notices)} if _notices else {}),
           "neutron_wine": is_neutron, "log": log_path}, args.json)
+    if not program:
+        _start_font_sync_watch(prefix, pid)
     # Not for Wine's own tools (`prefix winecfg` / `prefix regedit`), which are no recorded program.
     if (program and not program.get("link") and not program.get("tool")
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
@@ -12498,6 +12584,8 @@ def _console_session(args, proc, profile, program, prefix, env, log_path, log_fh
     if (program and not program.get("link") and not program.get("tool")
             and env.get("NEUTRON_PROGRAM_SCHEME_WATCH") != "0"):
         _start_program_scheme_watch(prefix, args.app[len("program-"):], proc.pid)
+    if not program:
+        _start_font_sync_watch(prefix, proc.pid)
 
     def handoff():
         # A program's Start-menu entry may be a launcher that starts the program and exits 0 (as cmd_launch).
@@ -18346,19 +18434,17 @@ def watch_program_schemes(prefix, prog_id, pid, poll=_SCHEME_WATCH_POLL, after_e
             return
 
 
-def _start_program_scheme_watch(prefix, prog_id, pid):
-    """watch_program_schemes in a detached child, one per program and prefix (a second launch, e.g. the copy a link
-    starts, finds the first one's lock). The caller returns at once: a menu launch or Collider never waits for it."""
+def _start_detached_watch(lock_name, what, watch):
+    """Run `watch()` in a detached child, one per `lock_name` (a second one finds the first one's lock and ends). The
+    caller returns at once: a menu launch or Collider never waits for it. `what` names it in the log."""
     import fcntl
-    if _proc_start_time(pid) is None:                       # nothing running to watch
-        return
     try:
         lock_dir = os.path.join(NEUTRON_DATA_DIR, "run")
         os.makedirs(lock_dir, exist_ok=True)
-        fd = os.open(os.path.join(lock_dir, "scheme-watch-%s-%s.lock" % (_prefix_slug(prefix), prog_id)),
+        fd = os.open(os.path.join(lock_dir, lock_name + ".lock"),
                      os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as e:
-        log("program URL scheme watch not started: %s" % e)
+        log("%s not started: %s" % (what, e))
         return
     sys.stdout.flush()
     sys.stderr.flush()
@@ -18366,7 +18452,7 @@ def _start_program_scheme_watch(prefix, prog_id, pid):
         child = os.fork()
     except OSError as e:
         os.close(fd)
-        log("program URL scheme watch not started: %s" % e)
+        log("%s not started: %s" % (what, e))
         return
     if child:
         os.close(fd)
@@ -18385,11 +18471,20 @@ def _start_program_scheme_watch(prefix, prog_id, pid):
                 except OSError:                             # the listing's own, closed by now
                     pass
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        watch_program_schemes(prefix, prog_id, pid)
+        watch()
     except BaseException:
         pass
     finally:
         os._exit(0)
+
+
+def _start_program_scheme_watch(prefix, prog_id, pid):
+    """watch_program_schemes in a detached child, one per program and prefix (a second launch is e.g. the copy a link
+    starts)."""
+    if _proc_start_time(pid) is None:                       # nothing running to watch
+        return
+    _start_detached_watch("scheme-watch-%s-%s" % (_prefix_slug(prefix), prog_id), "program URL scheme watch",
+                          lambda: watch_program_schemes(prefix, prog_id, pid))
 
 
 def _system_reg_value(prefix, key, name):
