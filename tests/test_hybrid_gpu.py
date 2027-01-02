@@ -15,7 +15,10 @@ import importlib.machinery
 import importlib.util
 import os
 import shutil
+import socket
+import struct
 import tempfile
+import threading
 import unittest
 
 _CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "neutron")
@@ -181,6 +184,95 @@ class RenderOffload(unittest.TestCase):
         gpus, boot, mon = N.drm_gpus(), N.boot_gpu_vendor(), N.monitor_gpu_vendors()
         self.assertEqual(N.nvidia_render_offload(gpus, boot, mon), N.nvidia_hybrid(gpus) and
                          (boot != N.NVIDIA_PCI_VENDOR or bool(mon) and N.NVIDIA_PCI_VENDOR not in mon))
+
+    def test_the_desktop_drawing_on_the_other_gpu_offloads_with_a_monitor_on_each(self):
+        # Neutron#123 as it really was: NVIDIA boots and has HDMI-A-1, the RX 6400 has DP-4 and HDMI-A-2
+        self.t.card("card0", "0x1002", "amdgpu", boot_vga=0).card("card1", "0x10de", "nvidia", boot_vga=1)
+        self.t.monitor("card0-DP-4").monitor("card0-HDMI-A-2").monitor("card1-HDMI-A-1")
+        args = N.drm_gpus(self.t.root), N.boot_gpu_vendor(self.t.root), N.monitor_gpu_vendors(self.t.root)
+        self.assertFalse(N.nvidia_render_offload(*args))
+        self.assertTrue(N.nvidia_render_offload(*args, desktop="0x1002"))
+        self.assertFalse(N.nvidia_render_offload(*args, desktop="0x10de"))
+
+    def test_a_desktop_on_nvidia_does_not_switch_a_laptops_offload_off(self):
+        self.t.card("card0", "0x8086", "i915", boot_vga=1).card("card1", "0x10de", "nvidia", boot_vga=0)
+        self.assertTrue(N.nvidia_render_offload(N.drm_gpus(self.t.root), "0x8086", desktop="0x10de"))
+
+    def test_nvidia_only_never_offloads_whatever_the_desktop_says(self):
+        self.assertFalse(N.nvidia_render_offload([("0x10de", "nvidia")], "0x10de", desktop="0x1002"))
+
+
+class DesktopGpu(unittest.TestCase):
+    """desktop_gpu_vendor against a small Wayland server of our own."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="neutron-wl-")
+        dev = os.path.join(self.dir, "char", "226:129", "device")
+        os.makedirs(dev)
+        with open(os.path.join(dev, "vendor"), "w") as f:
+            f.write("0x1002\n")
+        self.old = {k: os.environ.get(k) for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")}
+        os.environ.update(WAYLAND_DISPLAY="wl-test", XDG_RUNTIME_DIR=self.dir)
+
+    def tearDown(self):
+        for k, v in self.old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        shutil.rmtree(self.dir)
+
+    def ask(self, version=4, answer=True, dev=os.makedev(226, 129), chunk=65536, timeout=1.0):
+        def msg(obj, event, body=b""):
+            return struct.pack("=II", obj, (8 + len(body)) << 16 | event) + body
+
+        def glob(number, name, ver):
+            raw = name + b"\0"
+            return msg(2, 0, struct.pack("=II", number, len(raw)) + raw + b"\0" * (-len(raw) % 4) + struct.pack("=I", ver))
+
+        def serve():
+            c, _ = server.accept()
+            with c:
+                self.asked = c.recv(4096)
+                out = glob(1, b"wl_compositor", 6) + (glob(7, b"zwp_linux_dmabuf_v1", version) if version else b"") + \
+                    glob(9, b"wl_shm", 1) + msg(3, 0, struct.pack("=I", 1))
+                for i in range(0, len(out), chunk):
+                    c.sendall(out[i:i + chunk])
+                if version >= 4:
+                    self.bound = c.recv(4096)
+                    if answer:
+                        with open(os.devnull) as table:
+                            socket.send_fds(c, [msg(5, 1, struct.pack("=I", 16))], [table.fileno()])
+                        c.sendall(msg(5, 2, struct.pack("=IQ", 8, dev)) + msg(5, 0))
+                c.recv(1)                                       # until the client hangs up
+
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(os.path.join(self.dir, "wl-test"))
+            server.listen(1)
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            before = len(os.listdir("/proc/self/fd"))
+            got = N.desktop_gpu_vendor(timeout=timeout, dev_char=os.path.join(self.dir, "char"))
+            t.join(5)
+            self.assertLessEqual(len(os.listdir("/proc/self/fd")), before)      # the table's fd is closed again
+        os.unlink(os.path.join(self.dir, "wl-test"))
+        return got
+
+    def test_the_announced_card(self):
+        self.assertEqual(self.ask(), "0x1002")
+        self.assertEqual(self.bound, struct.pack("=IIII", 2, 44 << 16, 7, 20) + b"zwp_linux_dmabuf_v1\0" +
+                         struct.pack("=II", 4, 4) + struct.pack("=III", 4, 12 << 16 | 2, 5))
+
+    def test_an_answer_in_small_pieces(self):
+        self.assertEqual(self.ask(chunk=5), "0x1002")
+
+    def test_no_answer(self):
+        self.assertIsNone(self.ask(version=3))                  # too old to say
+        self.assertIsNone(self.ask(version=0))                  # not offered
+        self.assertIsNone(self.ask(answer=False, timeout=0.2))  # silent: given up in time
+        self.assertIsNone(self.ask(dev=os.makedev(1, 1)))       # a card /sys does not know
+
+    def test_no_desktop(self):
+        self.assertIsNone(N.desktop_gpu_vendor())
+        del os.environ["WAYLAND_DISPLAY"]
+        self.assertIsNone(N.desktop_gpu_vendor())
 
 
 if __name__ == "__main__":

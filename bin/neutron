@@ -379,16 +379,82 @@ def monitor_gpu_vendors(sysfs="/sys/class/drm"):
     return vendors
 
 
-def nvidia_render_offload(gpus, boot_vendor, monitors=()):
+def desktop_gpu_vendor(timeout=1.0, dev_char="/sys/dev/char"):
+    """PCI vendor of the GPU the Wayland desktop draws with, as the desktop itself announces it to every program
+    (linux-dmabuf feedback, `main_device`), or None: no Wayland desktop, no answer in time, a desktop too old to say.
+    This is the value NVIDIA's EGL goes by when it decides whether it needs render offload. Only asks; opens no window."""
+    import socket
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return None
+    path = name if os.path.isabs(name) else os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "", name)
+    fds, buf = [], b""
+    registry, sync, dmabuf, feedback = 2, 3, 4, 5          # our object ids; 1 is always the display
+    end = time.monotonic() + timeout
+
+    def request(obj, opcode, args=b""):
+        return struct.pack("=II", obj, (len(args) + 8) << 16 | opcode) + args
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            s.sendall(request(1, 1, struct.pack("=I", registry)) + request(1, 0, struct.pack("=I", sync)))
+            while time.monotonic() < end:
+                s.settimeout(max(0.01, end - time.monotonic()))
+                data, new, _, _ = socket.recv_fds(s, 65536, 8)
+                fds += new
+                if not data:
+                    return None
+                buf += data
+                while len(buf) >= 8:
+                    obj, word = struct.unpack_from("=II", buf)
+                    size, event = word >> 16, word & 0xffff
+                    if size < 8:
+                        return None
+                    if len(buf) < size:
+                        break
+                    body, buf = buf[8:size], buf[size:]
+                    if obj == 1 and event == 0:                                 # wl_display.error
+                        return None
+                    if obj == registry and event == 0:                          # wl_registry.global
+                        number, length = struct.unpack_from("=II", body)
+                        version, = struct.unpack_from("=I", body, 8 + (length + 3 & ~3))
+                        if body[8:8 + length] == b"zwp_linux_dmabuf_v1\0" and version >= 4:
+                            s.sendall(request(registry, 0, struct.pack("=II", number, length) + body[8:8 + (length + 3 & ~3)]
+                                              + struct.pack("=II", 4, dmabuf))
+                                      + request(dmabuf, 2, struct.pack("=I", feedback)))      # get_default_feedback
+                            registry = -1
+                    elif obj == sync and registry != -1:                        # the list is over: not offered
+                        return None
+                    elif obj == feedback and event == 2:                        # main_device: a dev_t in an array
+                        if struct.unpack_from("=I", body)[0] != 8:
+                            return None
+                        dev, = struct.unpack_from("=Q", body, 4)
+                        with open(os.path.join(dev_char, "%d:%d" % (os.major(dev), os.minor(dev)), "device", "vendor")) as f:
+                            return f.read().strip().lower()
+    except (OSError, ValueError, struct.error):
+        pass
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return None
+
+
+def nvidia_render_offload(gpus, boot_vendor, monitors=(), desktop=None):
     """True when NVIDIA must render for a desktop another vendor's GPU drives (PRIME render offload):
     a hybrid machine whose boot GPU is not the NVIDIA one. A desktop that runs its monitors on NVIDIA
     with the CPU's iGPU also enabled boots on NVIDIA and keeps the NVIDIA-only environment. With no
     boot_vga anywhere, a hybrid machine is assumed to be a laptop.
     `monitors` = monitor_gpu_vendors(). One that boots on NVIDIA but has every monitor on the other GPU offloads too
     (GitHub Neutron#123, 2027-01-01: RTX 5070 as the boot GPU, all monitors on an RX 6400, KDE Wayland: After Effects'
-    Composition viewer stayed black until __NV_PRIME_RENDER_OFFLOAD=1 was set by hand)."""
+    Composition viewer stayed black until __NV_PRIME_RENDER_OFFLOAD=1 was set by hand).
+    `desktop` = desktop_gpu_vendor(). A desktop that says it draws on the other GPU offloads whatever the cables say: that
+    machine turned out to have a monitor on each card. One that says NVIDIA does not switch the other rules off
+    (offload was harmless there)."""
     return nvidia_hybrid(gpus) and (boot_vendor != NVIDIA_PCI_VENDOR or
-                                    bool(monitors) and NVIDIA_PCI_VENDOR not in monitors)
+                                    bool(monitors) and NVIDIA_PCI_VENDOR not in monitors or
+                                    desktop not in (None, NVIDIA_PCI_VENDOR))
 
 
 NVIDIA_PROC_GPUS = "/proc/driver/nvidia/gpus"   # one entry per GPU NVIDIA's own driver has bound
@@ -653,16 +719,18 @@ def _apply_gl_vendor_env(env, gpus):
     # it (nvidia_render_offload); NVIDIA-only machines, and desktops that boot on NVIDIA and have a monitor on
     # it with an iGPU also enabled, keep the environment they were tested with (it was harmless on
     # NVIDIA-only too, 2026-10-13).
-    if nvidia_render_offload(gpus, boot_gpu_vendor(), monitor_gpu_vendors()):
+    if nvidia_render_offload(gpus, boot_gpu_vendor(), monitor_gpu_vendors(),
+                             desktop_gpu_vendor() if nvidia_hybrid(gpus) else None):
         env.setdefault("__NV_PRIME_RENDER_OFFLOAD", "1")
     return True
 
 
-def launch_log_gpus(gpus, env, boot):
+def launch_log_gpus(gpus, env, boot, desktop=None):
     """The launch log header's `gpus` value: the DRM GPUs, the boot GPU on a multi-GPU machine, and what the launch
     chose for them (PRIME render offload, a device filter, an NVIDIA GPU without a DRM node and why)."""
     return (", ".join("%s %s" % g for g in gpus) or "(none found)") + \
         ("  (boot %s)" % boot if boot and len(gpus) > 1 else "") + \
+        ("  (desktop draws on %s)" % desktop if desktop and len(gpus) > 1 else "") + \
         ("  (hybrid: __NV_PRIME_RENDER_OFFLOAD=%s)" % env["__NV_PRIME_RENDER_OFFLOAD"]
          if "__NV_PRIME_RENDER_OFFLOAD" in env else "") + \
         ("  (NVIDIA GPU without a DRM node, nvidia-drm not loaded: OpenGL and DirectX on the display GPU)"
@@ -12527,7 +12595,7 @@ def cmd_launch(args):
             # provenance into the file itself, before the child inherits the fd.
             _gates = " ".join("%s=%s" % (k, v) for k, v in sorted(env.items())
                               if k.startswith("NEUTRON_")) or "(none)"
-            _gpus = launch_log_gpus(gpus, env, boot_gpu_vendor())
+            _gpus = launch_log_gpus(gpus, env, boot_gpu_vendor(), desktop_gpu_vendor() if len(gpus) > 1 else None)
             # ⛔ Report the runtime we RESOLVED, never NEUTRON_WINE_VERSION. That variable is what
             # was ASKED FOR; the binary is what ran. Caught in testing 2026-08-26 when a scratch
             # XDG_DATA_HOME moved the runtimes directory, resolution fell through to the dev build
