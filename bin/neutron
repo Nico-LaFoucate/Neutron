@@ -8017,14 +8017,17 @@ def _font_sync_possible(prefix, wine):
         ("Adobe", "Adobe Sync", "CoreSync", "CoreSync.exe")))
 
 
-# The very first sync of a prefix brings every font the user ever activated at once. Arriving in an open app, one that
-# the app also ships (Myriad Pro and about 40 more) leaves Adobe's text engine with a wrong glyph cache: InCopy 2027 froze
-# in 4 of 5 lab runs and Photoshop 2027 crashed (2027-01-01). So that first sync is done before the app starts, by
-# Adobe's service alone: 19 s in the lab, once per prefix. An app start without it never ends Core Sync (see below).
-FONT_FIRST_SYNC_MARK = ".neutron-font-sync"
-FONT_FIRST_SYNC_FOR = 40        # seconds, then the app starts anyway
-FONT_FIRST_SYNC_AGAIN = 86400   # seconds until a first sync that brought nothing (offline, say) is tried again, and with
-FONT_FIRST_SYNC_OFF = 30 * 86400                        # syncing switched off in the account's settings
+# A first sync brings every font the user ever activated at once. Arriving in an open app, one that the app also ships
+# (Myriad Pro and about 40 more) leaves Adobe's text engine with a wrong glyph cache: InCopy 2027 froze in 4 of 5 lab runs
+# and Photoshop 2027 crashed (2027-01-01). So fonts that are missing are fetched before the app starts, by Adobe's service
+# alone: 19 s for 11 fonts in the lab, once per prefix. The same when Core Sync's list is there but files are not: older
+# runtimes failed every download after the first (GitHub Neutron#99: 292 fonts listed).
+FONT_FIRST_SYNC_MARK = ".neutron-font-sync"     # what was still missing after the last try, or "off"; its age = when
+FONT_FIRST_SYNC_FOR = 40        # seconds until the list is there, then the app starts anyway
+FONT_FIRST_SYNC_MOST = 180      # seconds in all, as long as fonts keep arriving ...
+FONT_FIRST_SYNC_QUIET = 8       # ... with no longer pause than this
+FONT_FIRST_SYNC_AGAIN = 86400   # seconds until a sync that left something missing is tried again, and when nothing would
+FONT_FIRST_SYNC_SAME = 30 * 86400       # change: syncing is off in the account's settings, or the same files are missing
 
 
 def _font_sync_dir(prefix):
@@ -8032,64 +8035,83 @@ def _font_sync_dir(prefix):
                         "plugins", "livetype")
 
 
+def _missing_cloud_fonts(prefix):
+    """Ids of the fonts on Core Sync's list whose file is neither in r/ nor in w/, sorted; None without a readable list."""
+    import xml.etree.ElementTree as ET
+    base = _font_sync_dir(prefix)
+    try:
+        fonts = list(ET.parse(os.path.join(base, "c", "entitlements.xml")).getroot().iter("font"))
+    except (OSError, ET.ParseError):
+        return None
+    ids = {(f.findtext("id") or "").strip() for f in fonts if not (f.findtext("properties/expiredAt") or "").strip()}
+    return sorted(i for i in ids if i and not any(os.path.isfile(os.path.join(base, d, i)) for d in "rw"))
+
+
 def first_font_sync_due(prefix, wine):
-    """Signed in to Adobe, but Core Sync has never listed this prefix's Adobe Fonts."""
+    """Signed in to Adobe, and fonts on the account's list are missing here (or there is no list yet)."""
     user = prefix_user(prefix)
-    if (not user or not _font_sync_possible(prefix, wine)
-            or os.path.isfile(os.path.join(_font_sync_dir(prefix), "c", "entitlements.xml"))):
+    if not user or not _font_sync_possible(prefix, wine):
+        return False
+    missing = _missing_cloud_fonts(prefix)
+    if missing == []:
         return False
     oobe = os.path.join(prefix, "drive_c", "users", user, "AppData", "Local", "Adobe", "OOBE")
     try:
         # com.adobe.acc.<account id>.prefs: written for a signed-in account only
         if not any(re.fullmatch(r"com\.adobe\.acc\.[0-9A-Fa-f]{16,}[^.]*\.prefs", n) for n in os.listdir(oobe)):
             return False
-        tried = os.stat(os.path.join(prefix, FONT_FIRST_SYNC_MARK))     # holds "off" when that was the answer, or nothing
-        return not 0 <= time.time() - tried.st_mtime < (FONT_FIRST_SYNC_OFF if tried.st_size else FONT_FIRST_SYNC_AGAIN)
-    except FileNotFoundError:
-        return os.path.isdir(oobe)
     except OSError:
         return False
-
-
-def _font_sync_complete(prefix):
-    """Core Sync's list is there and so is every font file it names (r/ or w/)."""
-    import xml.etree.ElementTree as ET
-    base = _font_sync_dir(prefix)
     try:
-        fonts = list(ET.parse(os.path.join(base, "c", "entitlements.xml")).getroot().iter("font"))
-    except (OSError, ET.ParseError):
-        return False
-    return all(os.path.isfile(os.path.join(base, "r", i)) or os.path.isfile(os.path.join(base, "w", i))
-               for i in ((f.findtext("id") or "").strip() for f in fonts
-                         if not (f.findtext("properties/expiredAt") or "").strip()))
+        with open(os.path.join(prefix, FONT_FIRST_SYNC_MARK)) as f:
+            last, age = f.read().split(), time.time() - os.fstat(f.fileno()).st_mtime
+    except (OSError, ValueError):
+        return True
+    return not 0 <= age < (FONT_FIRST_SYNC_SAME if last and last in (["off"], missing) else FONT_FIRST_SYNC_AGAIN)
 
 
-def first_font_sync(wine, prefix, env, poll=0.5, watch_for=None):
-    """Let Adobe's service fetch the user's Adobe Fonts before the app starts (see FONT_FIRST_SYNC_FOR). Returns what
-    happened: "synced", "off" (the user's own setting), "no answer"."""
-    mark = os.path.join(prefix, FONT_FIRST_SYNC_MARK)
-    try:
-        open(mark, "w").close()                             # its age: when this was last tried
-    except OSError:
-        pass
-    end = time.monotonic() + (FONT_FIRST_SYNC_FOR if watch_for is None else watch_for)
-    _start_adobe_daemons(prefix, wine, env, ADOBE_DAEMONS[:1])
-    watch_font_sync(prefix, os.getpid(), poll=poll, watch_for=end - time.monotonic())
-    log_file = _ads_log(prefix)
-    while time.monotonic() < end:
-        if _font_sync_complete(prefix):
-            return "synced"
+def first_font_sync(wine, prefix, env, poll=0.5, watch_for=None, quiet=FONT_FIRST_SYNC_QUIET, most=None):
+    """Let Adobe's service fetch the missing Adobe Fonts before the app starts (see above). Returns what happened: "synced",
+    "N fonts missing", "off" (the user's own setting), "no answer"."""
+    def note(text):
         try:
-            with open(log_file, "rb") as f:
-                session = f.read().decode("utf-16-le", "replace").rsplit("START Adobe Desktop Service", 1)[-1]
-            if session.rpartition("Send Update Preferences to LiveType: ")[2].startswith("OFF"):
-                with open(mark, "w") as f:
-                    f.write("off\n")
-                return "off"
+            with open(os.path.join(prefix, FONT_FIRST_SYNC_MARK), "w") as f:
+                f.write(text + "\n")
         except OSError:
             pass
+
+    note("")
+    start = time.monotonic()
+    end = start + (FONT_FIRST_SYNC_FOR if watch_for is None else watch_for)
+    last = start + (FONT_FIRST_SYNC_MOST if most is None else most)
+    _start_adobe_daemons(prefix, wine, env, ADOBE_DAEMONS[:1])
+    state = watch_font_sync(prefix, os.getpid(), poll=poll, watch_for=end - time.monotonic())
+    before, changed = None, time.monotonic()
+    while state != "no answer":
+        now, missing = time.monotonic(), _missing_cloud_fonts(prefix)
+        if missing == []:
+            return "synced"
+        if missing != before:
+            before, changed = missing, now
+        try:
+            with open(_ads_log(prefix), "rb") as f:
+                session = f.read().decode("utf-16-le", "replace").rsplit("START Adobe Desktop Service", 1)[-1]
+            answer = session.rpartition("Send Update Preferences to LiveType: ")[2][:3]
+        except OSError:
+            answer = ""
+        if answer == "OFF":
+            note("off")
+            return "off"
+        # The list may still grow or stay as it is for a while after "ON": a pause counts from there or from the last font.
+        if missing is None and now >= end or missing and (now - changed >= max(quiet, 0) and now - start >= 2 * quiet
+                                                         or now >= last):
+            break
         time.sleep(poll)
-    return "no answer"
+    missing = _missing_cloud_fonts(prefix)
+    if missing == []:
+        return "synced"
+    note(" ".join(missing or ()))
+    return "%d fonts missing" % len(missing) if missing else "no answer"
 
 
 def _start_font_sync_watch(prefix, pid, wine):
@@ -12458,10 +12480,10 @@ def cmd_launch(args):
     except Exception as e:
         log("browser color setting not written (%s)" % e)
 
-    # A signed-in prefix whose Adobe Fonts were never fetched: once, before the app (first_font_sync). Best-effort.
+    # A signed-in prefix with Adobe Fonts that are not here yet: before the app (first_font_sync). Best-effort.
     try:
         if not program and first_font_sync_due(prefix, wine) and not any(is_app for _, _, is_app in _prefix_procs(prefix)):
-            log("Adobe Fonts: fetching your activated fonts for the first time, before the app starts (up to %d s)"
+            log("Adobe Fonts: fetching the ones missing here before the app starts (up to %d s, longer with many fonts)"
                 % FONT_FIRST_SYNC_FOR)
             log("Adobe Fonts: first sync: %s" % first_font_sync(wine, prefix, env))
     except Exception as e:

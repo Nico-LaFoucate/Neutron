@@ -169,10 +169,10 @@ class Watch(unittest.TestCase):
         if signed_in:
             open(os.path.join(oobe, "com.adobe.acc.0123456789ABCDEF01234567@AdobeID.prefs"), "w").close()
 
-    def first(self, *steps, watch_for=3.0):
+    def first(self, *steps, watch_for=3.0, quiet=0.4, most=5.0):
         self.later(*steps)
         with mock.patch.object(N, "_start_adobe_daemons") as start:
-            got = N.first_font_sync("wine", self.prefix, {}, poll=0.02, watch_for=watch_for)
+            got = N.first_font_sync("wine", self.prefix, {}, poll=0.02, watch_for=watch_for, quiet=quiet, most=most)
         self.assertEqual([os.path.basename(d) for d in start.call_args.args[3]], ["Adobe Desktop Service.exe"])
         return got
 
@@ -197,6 +197,40 @@ class Watch(unittest.TestCase):
         self.assertEqual(got, "synced")
         self.assertTrue(os.path.isfile(os.path.join(self.sync_dir("w"), "2")))
         self.assertEqual(self.killed, [(CORESYNC, signal.SIGTERM)])
+
+    def test_files_missing_from_an_old_list_are_fetched(self):
+        """Neutron#99: the list names 292 fonts, older runtimes got only the first files."""
+        self.install()
+        self.listing(("1", False), ("2", False), ("3", False))
+        self.font("1")
+        self.assertTrue(N.first_font_sync_due(self.prefix, NEW))
+        self.write(START + CORE + DATA)
+        self.assertEqual(self.first((0.2, lambda: self.font("2")), (0.3, lambda: self.font("3"))), "synced")
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))
+
+    def test_a_font_that_never_arrives_does_not_cost_every_start(self):
+        self.install()
+        self.listing(("1", False), ("2", False), ("3", False))
+        self.write(START + CORE + DATA)
+        t = time.monotonic()
+        self.assertEqual(self.first((0.2, lambda: self.font("1")), (0.3, lambda: self.font("3"))), "1 fonts missing")
+        self.assertLess(time.monotonic() - t, 2.5)
+        mark = os.path.join(self.prefix, N.FONT_FIRST_SYNC_MARK)
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))
+        os.utime(mark, (time.time() - 2 * 86400,) * 2)
+        self.assertFalse(N.first_font_sync_due(self.prefix, NEW))       # the same one is missing
+        self.listing(("1", False), ("2", False), ("3", False), ("4", False))
+        self.assertTrue(N.first_font_sync_due(self.prefix, NEW))        # another one: a day is enough
+
+    def test_many_fonts_get_more_time_while_they_arrive(self):
+        self.install()
+        self.listing(*((str(i), False) for i in range(8)))
+        self.write(START + CORE + DATA)
+        steps = [(0.2, lambda i=i: self.font(str(i))) for i in range(8)]
+        self.assertEqual(self.first(*steps, watch_for=0.6), "synced")
+        for i in range(8):
+            os.remove(os.path.join(self.sync_dir("r"), str(i)))
+        self.assertEqual(self.first(*steps, watch_for=0.6, most=1.0).split(" ", 1)[1], "fonts missing")
 
     def test_first_sync_offline_is_tried_again_a_day_later(self):
         self.install()
